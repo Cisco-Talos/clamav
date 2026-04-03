@@ -84,6 +84,12 @@
 void (*action)(const action_source_t *) = NULL;
 unsigned int notmoved = 0, notremoved = 0;
 
+#ifdef _WIN32
+#define ACTION_COUNTER_INC(counter) InterlockedIncrement((volatile LONG *)&(counter))
+#else
+#define ACTION_COUNTER_INC(counter) __sync_add_and_fetch(&(counter), 1)
+#endif
+
 static char *actarget;
 static int targlen;
 #ifndef _WIN32
@@ -3588,7 +3594,7 @@ static void action_move(const action_source_t *source)
 
     if ((NULL == source) || (NULL == action_filename)) {
         logg(LOGG_ERROR, "Can't move file '%s'\n", filename);
-        notmoved++;
+        ACTION_COUNTER_INC(notmoved);
         goto done;
     }
 
@@ -3601,7 +3607,7 @@ static void action_move(const action_source_t *source)
                 logg(LOGG_ERROR, "Can't move file '%s': quarantine destination '%s' is unavailable\n", filename, actarget);
             }
             (void)action_unlink_dest_at(nuname);
-            notmoved++;
+            ACTION_COUNTER_INC(notmoved);
             goto done;
         }
         if (0 != traverse_unlink(action_filename, source->scan_fd, &source_stat)) {
@@ -3614,7 +3620,7 @@ static void action_move(const action_source_t *source)
             if (EAGAIN != unlink_errno) {
                 (void)action_unlink_dest_at(nuname);
             }
-            notmoved++;
+            ACTION_COUNTER_INC(notmoved);
         } else if (show_action_path) {
             logg(LOGG_INFO, "%s (real path: '%s'): moved to '%s'\n", filename, action_filename, nuname);
         } else {
@@ -3644,7 +3650,7 @@ static void action_move(const action_source_t *source)
                 logg(LOGG_ERROR, "Can't move file '%s': quarantine destination '%s' is unavailable\n", filename, actarget);
             }
         }
-        notmoved++;
+        ACTION_COUNTER_INC(notmoved);
         if (nuname) {
 #ifndef _WIN32
             action_unlink_dest_at(nuname);
@@ -3663,7 +3669,7 @@ static void action_move(const action_source_t *source)
             } else {
                 logg(LOGG_ERROR, "Can't move file '%s': quarantine destination '%s' is unavailable\n", filename, actarget);
             }
-            notmoved++;
+            ACTION_COUNTER_INC(notmoved);
 #ifndef _WIN32
             action_unlink_dest_at(nuname);
 #else
@@ -3694,7 +3700,7 @@ static void action_move(const action_source_t *source)
                 logg(LOGG_ERROR, "Can't unlink '%s' after copy. Error: %lu\n", filename, delete_error);
             }
 #endif
-            notmoved++;
+            ACTION_COUNTER_INC(notmoved);
         } else {
             if (show_action_path) {
                 logg(LOGG_INFO, "%s (real path: '%s'): moved to '%s'\n", filename, action_filename, nuname);
@@ -3724,7 +3730,7 @@ static void action_copy(const action_source_t *source)
 
     if ((NULL == source) || (NULL == action_filename)) {
         logg(LOGG_ERROR, "Can't copy file '%s'\n", filename);
-        notmoved++;
+        ACTION_COUNTER_INC(notmoved);
         return;
     }
 
@@ -3748,7 +3754,7 @@ static void action_copy(const action_source_t *source)
                 logg(LOGG_ERROR, "Can't copy file '%s': quarantine destination '%s' is unavailable\n", filename, actarget);
             }
         }
-        notmoved++;
+        ACTION_COUNTER_INC(notmoved);
         if (nuname) {
 #ifndef _WIN32
             action_unlink_dest_at(nuname);
@@ -3766,7 +3772,7 @@ static void action_copy(const action_source_t *source)
         } else {
             logg(LOGG_ERROR, "Can't copy file '%s': quarantine destination '%s' is unavailable\n", filename, actarget);
         }
-        notmoved++;
+        ACTION_COUNTER_INC(notmoved);
 #ifndef _WIN32
         action_unlink_dest_at(nuname);
 #else
@@ -3798,7 +3804,7 @@ static void action_remove(const action_source_t *source)
 
     if ((NULL == source) || (NULL == action_filename)) {
         logg(LOGG_ERROR, "Can't remove file '%s'\n", filename);
-        notremoved++;
+        ACTION_COUNTER_INC(notremoved);
         goto done;
     }
 
@@ -3817,7 +3823,7 @@ static void action_remove(const action_source_t *source)
         } else {
             logg(LOGG_ERROR, "Can't remove file '%s'\n", filename);
         }
-        notremoved++;
+        ACTION_COUNTER_INC(notremoved);
     } else {
         if (show_action_path) {
             logg(LOGG_INFO, "%s (real path: '%s'): Removed.\n", filename, action_filename);
