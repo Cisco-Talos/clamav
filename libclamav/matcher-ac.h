@@ -159,7 +159,7 @@ static inline void *cli_ac_patt_storage(const struct cli_ac_patt *patt)
 struct cli_ac_list {
     struct cli_ac_patt *me;
     union {
-        struct cli_ac_node *node;
+        uint32_t node; /* while building: index of the owning node */
         struct cli_ac_list *next;
     };
     struct cli_ac_list *next_same;
@@ -175,13 +175,20 @@ struct cli_ac_list_block {
     struct cli_ac_list lists[];
 };
 
+/* Trie nodes live in one array per matcher (root->ac_nodes_arr, node 0 is the
+ * root) and refer to each other by index. Every non-leaf node owns 256
+ * transitions in root->ac_trans, starting at index node->trans. After
+ * cli_ac_buildtrie() the transitions form a complete automaton: each entry
+ * is the index of the next node. */
+#define AC_NO_NODE 0xffffffffu
 struct cli_ac_node {
     struct cli_ac_list *list;
-    struct cli_ac_node **trans, *fail;
+    uint32_t trans; /* first of the node's 256 transitions, AC_NO_NODE for leaves */
+    uint32_t fail;  /* index of the fail node, AC_NO_NODE for the root */
 };
 
-#define IS_LEAF(node) (!node->trans)
-#define IS_FINAL(node) (!!node->list)
+#define IS_LEAF(node) ((node)->trans == AC_NO_NODE)
+#define IS_FINAL(node) (!!(node)->list)
 
 struct cli_ac_result {
     const char *virname;

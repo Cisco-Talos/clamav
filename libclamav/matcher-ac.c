@@ -105,7 +105,7 @@ struct cli_ac_patt_ext *cli_ac_patt_ext(void *mempool, struct cli_ac_patt *patt)
     return patt->ext;
 }
 
-static inline int insert_list(struct cli_matcher *root, struct cli_ac_patt *pattern, struct cli_ac_node *pt)
+static inline int insert_list(struct cli_matcher *root, struct cli_ac_patt *pattern, uint32_t pt)
 {
     struct cli_ac_list *new;
     struct cli_ac_list_block *block = root->ac_listblocks;
@@ -246,8 +246,8 @@ static int patt_cmp_fn(const struct cli_ac_patt *a, const struct cli_ac_patt *b)
 
 static int sort_list_fn(const void *a, const void *b)
 {
-    const struct cli_ac_node *node_a = (*(const struct cli_ac_list **)a)->node;
-    const struct cli_ac_node *node_b = (*(const struct cli_ac_list **)b)->node;
+    uint32_t node_a                  = (*(const struct cli_ac_list **)a)->node;
+    uint32_t node_b                  = (*(const struct cli_ac_list **)b)->node;
     const struct cli_ac_patt *patt_a = (*(const struct cli_ac_list **)a)->me;
     const struct cli_ac_patt *patt_b = (*(const struct cli_ac_list **)b)->me;
     int res;
@@ -429,10 +429,10 @@ static void ac_shift_pattern_prefix(struct cli_ac_patt *pattern, uint16_t ppos)
     pattern->length[2] -= pattern->prefix_length[2];
 }
 
-static inline void link_node_lists(struct cli_ac_list **listtable, unsigned int nentries)
+static inline void link_node_lists(struct cli_matcher *root, struct cli_ac_list **listtable, unsigned int nentries)
 {
     struct cli_ac_list *prev = listtable[0];
-    struct cli_ac_node *node = prev->node;
+    struct cli_ac_node *node = &root->ac_nodes_arr[prev->node];
     unsigned int i, nheads = 1;
 
     /* Link equal patterns in the next_same list (entries are already sorted by partno asc) */
@@ -465,7 +465,7 @@ static inline void link_node_lists(struct cli_ac_list **listtable, unsigned int 
 
 static void link_lists(struct cli_matcher *root)
 {
-    struct cli_ac_node *curnode;
+    uint32_t curnode;
     unsigned int i, grouplen;
 
     if (!root->ac_lists || !root->ac_listtable)
@@ -477,7 +477,7 @@ static void link_lists(struct cli_matcher *root)
     curnode = root->ac_listtable[0]->node;
     for (i = 1, grouplen = 1; i <= root->ac_lists; i++, grouplen++) {
         if (i == root->ac_lists || root->ac_listtable[i]->node != curnode) {
-            link_node_lists(&root->ac_listtable[i - grouplen], grouplen);
+            link_node_lists(root, &root->ac_listtable[i - grouplen], grouplen);
             if (i < root->ac_lists) {
                 grouplen = 0;
                 curnode  = root->ac_listtable[i]->node;
@@ -486,103 +486,79 @@ static void link_lists(struct cli_matcher *root)
     }
 }
 
-/**
- * @brief Inserts newly malloced trans node in the array of nodes to be freed on
- * cleanup.  There is no verification that the added node is not already in the
- * list, so that is up to the caller.
- *
- * @param root      The matcher root.
- * @param trans     The trans node to be tracked.
- * @return bool
- */
-static bool store_trans_node(struct cli_matcher *root, struct cli_ac_node **trans)
+/* Append a node; it gets 256 transitions unless it is a leaf. Returns the
+ * index of the new node, or AC_NO_NODE if out of memory. Pointers into
+ * root->ac_nodes_arr and root->ac_trans are invalid after this call. */
+static uint32_t ac_new_node(struct cli_matcher *root, bool leaf)
 {
-    bool bRet = false;
+    struct cli_ac_node *node;
 
-    if (root->trans_cnt + 1 > root->trans_capacity) {
-        size_t newCapacity        = root->trans_capacity + 1024;
-        struct cli_ac_node ***ret = MPOOL_REALLOC(root->mempool, root->trans_array, newCapacity * sizeof(struct cli_ac_node **));
-        if (NULL == ret) {
-            cli_errmsg("cli_ac_addpatt: Can't allocate memory for cleanup storage of trans\n");
-            goto done;
+    if (root->ac_nodes == root->ac_nodes_capacity) {
+        uint32_t capacity = root->ac_nodes_capacity ? root->ac_nodes_capacity + root->ac_nodes_capacity / 2 : 64;
+        struct cli_ac_node *nodes;
+
+        if (capacity <= root->ac_nodes_capacity || capacity >= AC_NO_NODE) {
+            cli_errmsg("cli_ac_addpatt: Too many AC nodes\n");
+            return AC_NO_NODE;
         }
-        root->trans_capacity = newCapacity;
-        root->trans_array    = ret;
+        nodes = cli_max_realloc(root->ac_nodes_arr, (size_t)capacity * sizeof(*nodes));
+        if (!nodes) {
+            cli_errmsg("cli_ac_addpatt: Can't allocate memory for AC node\n");
+            return AC_NO_NODE;
+        }
+        root->ac_nodes_arr      = nodes;
+        root->ac_nodes_capacity = capacity;
     }
 
-    root->trans_array[root->trans_cnt++] = trans;
+    node        = &root->ac_nodes_arr[root->ac_nodes];
+    node->list  = NULL;
+    node->trans = AC_NO_NODE;
+    node->fail  = AC_NO_NODE;
 
-    bRet = true;
-done:
-    return bRet;
+    if (!leaf) {
+        if (root->ac_trans_used + 256 > root->ac_trans_capacity) {
+            uint32_t capacity = root->ac_trans_capacity ? root->ac_trans_capacity + root->ac_trans_capacity / 2 : 4 * 256;
+            uint32_t *trans;
+
+            capacity -= capacity % 256;
+            if (capacity <= root->ac_trans_capacity || capacity > (uint32_t)(AC_NO_NODE - 256)) {
+                cli_errmsg("cli_ac_addpatt: Too many AC transitions\n");
+                return AC_NO_NODE;
+            }
+            trans = cli_max_realloc(root->ac_trans, (size_t)capacity * sizeof(*trans));
+            if (!trans) {
+                cli_errmsg("cli_ac_addpatt: Can't allocate memory for AC transitions\n");
+                return AC_NO_NODE;
+            }
+            root->ac_trans          = trans;
+            root->ac_trans_capacity = capacity;
+        }
+        node->trans = root->ac_trans_used;
+        memset(&root->ac_trans[node->trans], 0xff, 256 * sizeof(uint32_t)); /* AC_NO_NODE */
+        root->ac_trans_used += 256;
+    }
+
+    return root->ac_nodes++;
 }
 
-/**
- * @brief Frees all trans nodes for cleanup.
- * cleanup.
- *
- * @param root      The matcher root.
- */
-static void free_trans_nodes(struct cli_matcher *root)
+/* Give a leaf node its 256 transitions. */
+static int ac_add_trans(struct cli_matcher *root, uint32_t pt)
 {
-    uint32_t i = 0;
+    uint32_t tmp = ac_new_node(root, false), trans;
 
-    for (i = 0; i < root->trans_cnt; i++) {
-        MPOOL_FREE(root->mempool, root->trans_array[i]);
-    }
-
-    MPOOL_FREE(root->mempool, root->trans_array);
-    root->trans_array    = NULL;
-    root->trans_cnt      = 0;
-    root->trans_capacity = 0;
+    if (tmp == AC_NO_NODE)
+        return CL_EMEM;
+    /* take the transitions of the temporary node and drop it */
+    trans = root->ac_nodes_arr[tmp].trans;
+    root->ac_nodes--;
+    root->ac_nodes_arr[pt].trans = trans;
+    return CL_SUCCESS;
 }
 
-static inline struct cli_ac_node *add_new_node(struct cli_matcher *root, uint16_t i, uint16_t len)
+static int cli_ac_addpatt_recursive(struct cli_matcher *root, struct cli_ac_patt *pattern, uint32_t pt, uint16_t i, uint16_t len)
 {
-    struct cli_ac_node *new;
-    struct cli_ac_node **newtable;
-
-    new = (struct cli_ac_node *)MPOOL_CALLOC(root->mempool, 1, sizeof(struct cli_ac_node));
-    if (!new) {
-        cli_errmsg("cli_ac_addpatt: Can't allocate memory for AC node\n");
-        return NULL;
-    }
-
-    if (i != len - 1) {
-        new->trans = (struct cli_ac_node **)MPOOL_CALLOC(root->mempool, 256, sizeof(struct cli_ac_node *));
-        if (!new->trans) {
-            cli_errmsg("cli_ac_addpatt: Can't allocate memory for new->trans\n");
-            MPOOL_FREE(root->mempool, new);
-            return NULL;
-        }
-
-        if (!store_trans_node(root, new->trans)) {
-            /* Error printed in store_trans_node */
-            MPOOL_FREE(root->mempool, new);
-            return NULL;
-        }
-    }
-
-    root->ac_nodes++;
-    newtable = MPOOL_REALLOC(root->mempool, root->ac_nodetable, root->ac_nodes * sizeof(struct cli_ac_node *));
-    if (!newtable) {
-        root->ac_nodes--;
-        cli_errmsg("cli_ac_addpatt: Can't realloc ac_nodetable\n");
-        if (new->trans)
-            MPOOL_FREE(root->mempool, new->trans);
-        MPOOL_FREE(root->mempool, new);
-        return NULL;
-    }
-
-    root->ac_nodetable                     = newtable;
-    root->ac_nodetable[root->ac_nodes - 1] = new;
-
-    return new;
-}
-
-static int cli_ac_addpatt_recursive(struct cli_matcher *root, struct cli_ac_patt *pattern, struct cli_ac_node *pt, uint16_t i, uint16_t len)
-{
-    struct cli_ac_node *next;
+    uint32_t next;
+    unsigned char c;
     int ret;
 
     /* last node, insert pattern here (base case)*/
@@ -591,42 +567,36 @@ static int cli_ac_addpatt_recursive(struct cli_matcher *root, struct cli_ac_patt
     }
 
     /* if current node has no trans table, generate one */
-    if (!pt->trans) {
-        pt->trans = (struct cli_ac_node **)MPOOL_CALLOC(root->mempool, 256, sizeof(struct cli_ac_node *));
-        if (!pt->trans) {
-            cli_errmsg("cli_ac_addpatt: Can't allocate memory for pt->trans\n");
-            return CL_EMEM;
-        }
-        if (!store_trans_node(root, pt->trans)) {
-            /* Error printed in store_trans_node */
-            return CL_EMEM;
-        }
+    if (IS_LEAF(&root->ac_nodes_arr[pt])) {
+        if ((ret = ac_add_trans(root, pt)) != CL_SUCCESS)
+            return ret;
     }
 
     /* if pattern is nocase, we need to enumerate all the combinations if applicable
      * it's why this function was re-written to be recursive
      */
-    if ((pattern->sigopts & ACPATT_OPTION_NOCASE) && (cli_ac_patt_sym(pattern, 0, i) & 0xff) < 0x80 && isalpha((unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff))) {
-        next = pt->trans[CLI_NOCASEI((unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff))];
-        if (!next)
-            next = add_new_node(root, i, len);
-        if (!next)
-            return CL_EMEM;
-        else
-            pt->trans[CLI_NOCASEI((unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff))] = next;
+    c = (unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff);
+    if ((pattern->sigopts & ACPATT_OPTION_NOCASE) && c < 0x80 && isalpha(c)) {
+        next = root->ac_trans[root->ac_nodes_arr[pt].trans + CLI_NOCASEI(c)];
+        if (next == AC_NO_NODE) {
+            next = ac_new_node(root, i == len - 1);
+            if (next == AC_NO_NODE)
+                return CL_EMEM;
+            root->ac_trans[root->ac_nodes_arr[pt].trans + CLI_NOCASEI(c)] = next;
+        }
 
         if ((ret = cli_ac_addpatt_recursive(root, pattern, next, i + 1, len)) != CL_SUCCESS)
             return ret;
     }
 
     /* normal transition, also enumerates the 'normal' nocase */
-    next = pt->trans[(unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff)];
-    if (!next)
-        next = add_new_node(root, i, len);
-    if (!next)
-        return CL_EMEM;
-    else
-        pt->trans[(unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff)] = next;
+    next = root->ac_trans[root->ac_nodes_arr[pt].trans + c];
+    if (next == AC_NO_NODE) {
+        next = ac_new_node(root, i == len - 1);
+        if (next == AC_NO_NODE)
+            return CL_EMEM;
+        root->ac_trans[root->ac_nodes_arr[pt].trans + c] = next;
+    }
 
     return cli_ac_addpatt_recursive(root, pattern, next, i + 1, len);
 }
@@ -663,145 +633,121 @@ cl_error_t cli_ac_addpatt(struct cli_matcher *root, struct cli_ac_patt *pattern)
 
     pattern->depth = len;
 
-    return cli_ac_addpatt_recursive(root, pattern, root->ac_root, 0, len);
+    return cli_ac_addpatt_recursive(root, pattern, 0, 0, len);
 }
 
-struct bfs_list {
-    struct cli_ac_node *node;
-    struct bfs_list *next;
-};
-
-static int bfs_enqueue(struct bfs_list **bfs, struct bfs_list **last, struct cli_ac_node *n)
+/* The steps below mirror the pointer-based construction this replaced, with
+ * node indices; AC_NO_NODE takes the place of a NULL pointer. */
+static int ac_maketrans(struct cli_matcher *root)
 {
-    struct bfs_list *new;
+    struct cli_ac_node *nodes = root->ac_nodes_arr;
+    uint32_t *T               = root->ac_trans;
+    uint32_t *queue, qhead = 0, qtail = 0;
+    uint32_t node, child, fail;
+    int i;
 
-    new = (struct bfs_list *)malloc(sizeof(struct bfs_list));
-    if (!new) {
-        cli_errmsg("bfs_enqueue: Can't allocate memory for bfs_list\n");
+#define AC_N(x) (&nodes[(x)])
+#define AC_T(x, c) (T[nodes[(x)].trans + (c)])
+
+    /* every node is queued at most once per pass */
+    queue = cli_max_malloc((size_t)root->ac_nodes * sizeof(*queue));
+    if (!queue) {
+        cli_errmsg("ac_maketrans: Can't allocate memory for the node queue\n");
         return CL_EMEM;
     }
 
-    new->next = NULL;
-    new->node = n;
-
-    if (*last) {
-        (*last)->next = new;
-        *last         = new;
-    } else {
-        *bfs = *last = new;
-    }
-
-    return CL_SUCCESS;
-}
-
-static struct cli_ac_node *bfs_dequeue(struct bfs_list **bfs, struct bfs_list **last)
-{
-    struct bfs_list *lpt;
-    struct cli_ac_node *pt;
-
-    if (!(lpt = *bfs)) {
-        return NULL;
-    } else {
-        *bfs = (*bfs)->next;
-        pt   = lpt->node;
-
-        if (lpt == *last)
-            *last = NULL;
-
-        free(lpt);
-        return pt;
-    }
-}
-
-static int ac_maketrans(struct cli_matcher *root)
-{
-    struct bfs_list *bfs = NULL, *bfs_last = NULL;
-    struct cli_ac_node *ac_root = root->ac_root, *child, *node, *fail;
-    int i, ret;
-
     for (i = 0; i < 256; i++) {
-        node = ac_root->trans[i];
-        if (!node) {
-            ac_root->trans[i] = ac_root;
+        node = AC_T(0, i);
+        if (node == AC_NO_NODE) {
+            AC_T(0, i) = 0;
         } else {
-            node->fail = ac_root;
-            if ((ret = bfs_enqueue(&bfs, &bfs_last, node)))
-                return ret;
+            AC_N(node)->fail = 0;
+            queue[qtail++]   = node;
         }
     }
 
-    while ((node = bfs_dequeue(&bfs, &bfs_last))) {
-        if (IS_LEAF(node)) {
-            struct cli_ac_node *failtarget = node->fail;
+    while (qhead < qtail) {
+        node = queue[qhead++];
+        if (IS_LEAF(AC_N(node))) {
+            uint32_t failtarget = AC_N(node)->fail;
 
-            while (NULL != failtarget && (IS_LEAF(failtarget) || !IS_FINAL(failtarget)))
-                failtarget = failtarget->fail;
+            while (AC_NO_NODE != failtarget && (IS_LEAF(AC_N(failtarget)) || !IS_FINAL(AC_N(failtarget))))
+                failtarget = AC_N(failtarget)->fail;
 
-            if (NULL != failtarget)
-                node->fail = failtarget;
+            if (AC_NO_NODE != failtarget)
+                AC_N(node)->fail = failtarget;
 
             continue;
         }
 
         for (i = 0; i < 256; i++) {
-            child = node->trans[i];
-            if (child) {
-                fail = node->fail;
+            child = AC_T(node, i);
+            if (child != AC_NO_NODE) {
+                fail = AC_N(node)->fail;
 
-                while (IS_LEAF(fail) || !fail->trans[i])
-                    fail = fail->fail;
+                while (IS_LEAF(AC_N(fail)) || AC_T(fail, i) == AC_NO_NODE)
+                    fail = AC_N(fail)->fail;
 
-                child->fail = fail->trans[i];
+                AC_N(child)->fail = AC_T(fail, i);
 
-                if ((ret = bfs_enqueue(&bfs, &bfs_last, child)) != 0)
-                    return ret;
+                if (qtail == root->ac_nodes) {
+                    free(queue);
+                    return CL_EMALFDB;
+                }
+                queue[qtail++] = child;
             }
         }
     }
 
-    bfs = bfs_last = NULL;
+    qhead = qtail = 0;
     for (i = 0; i < 256; i++) {
-        node = ac_root->trans[i];
-        if (node != ac_root) {
-            if ((ret = bfs_enqueue(&bfs, &bfs_last, node)))
-                return ret;
+        node = AC_T(0, i);
+        if (node != 0) {
+            queue[qtail++] = node;
         }
     }
 
-    while ((node = bfs_dequeue(&bfs, &bfs_last))) {
-        if (IS_LEAF(node))
+    while (qhead < qtail) {
+        node = queue[qhead++];
+        if (IS_LEAF(AC_N(node)))
             continue;
         for (i = 0; i < 256; i++) {
-            child = node->trans[i];
-            if (!child || (!IS_FINAL(child) && IS_LEAF(child))) {
-                struct cli_ac_node *failtarget = node->fail;
+            child = AC_T(node, i);
+            if (child == AC_NO_NODE || (!IS_FINAL(AC_N(child)) && IS_LEAF(AC_N(child)))) {
+                uint32_t failtarget = AC_N(node)->fail;
 
-                while (IS_LEAF(failtarget) || !failtarget->trans[i])
-                    failtarget = failtarget->fail;
+                while (IS_LEAF(AC_N(failtarget)) || AC_T(failtarget, i) == AC_NO_NODE)
+                    failtarget = AC_N(failtarget)->fail;
 
-                failtarget     = failtarget->trans[i];
-                node->trans[i] = failtarget;
-            } else if (IS_FINAL(child) && IS_LEAF(child)) {
+                AC_T(node, i) = AC_T(failtarget, i);
+            } else if (IS_FINAL(AC_N(child)) && IS_LEAF(AC_N(child))) {
                 struct cli_ac_list *list;
 
-                list = child->list;
+                list = AC_N(child)->list;
                 if (list) {
                     while (list->next)
                         list = list->next;
 
-                    list->next = child->fail->list;
+                    list->next = AC_N(AC_N(child)->fail)->list;
                 } else {
-                    child->list = child->fail->list;
+                    AC_N(child)->list = AC_N(AC_N(child)->fail)->list;
                 }
 
-                child->trans = child->fail->trans;
+                AC_N(child)->trans = AC_N(AC_N(child)->fail)->trans;
             } else {
-                if ((ret = bfs_enqueue(&bfs, &bfs_last, child)) != 0)
-                    return ret;
+                if (qtail == root->ac_nodes) {
+                    free(queue);
+                    return CL_EMALFDB;
+                }
+                queue[qtail++] = child;
             }
         }
     }
 
+#undef AC_N
+#undef AC_T
+
+    free(queue);
     return CL_SUCCESS;
 }
 
@@ -810,7 +756,7 @@ cl_error_t cli_ac_buildtrie(struct cli_matcher *root)
     if (!root)
         return CL_EMALFDB;
 
-    if (!(root->ac_root)) {
+    if (!(root->ac_nodes_arr)) {
         cli_dbgmsg("cli_ac_buildtrie: AC pattern matcher is not initialised\n");
         return CL_SUCCESS;
     }
@@ -825,6 +771,22 @@ cl_error_t cli_ac_buildtrie(struct cli_matcher *root)
     root->ac_listtable          = NULL;
     root->ac_listtable_capacity = 0;
 
+    /* No more nodes will be added: release the unused capacity. */
+    if (root->ac_nodes < root->ac_nodes_capacity) {
+        struct cli_ac_node *nodes = cli_max_realloc(root->ac_nodes_arr, (size_t)root->ac_nodes * sizeof(*nodes));
+        if (nodes) {
+            root->ac_nodes_arr      = nodes;
+            root->ac_nodes_capacity = root->ac_nodes;
+        }
+    }
+    if (root->ac_trans_used < root->ac_trans_capacity) {
+        uint32_t *trans = cli_max_realloc(root->ac_trans, (size_t)root->ac_trans_used * sizeof(*trans));
+        if (trans) {
+            root->ac_trans          = trans;
+            root->ac_trans_capacity = root->ac_trans_used;
+        }
+    }
+
     return ac_maketrans(root);
 }
 
@@ -834,16 +796,13 @@ cl_error_t cli_ac_init(struct cli_matcher *root, uint8_t mindepth, uint8_t maxde
     assert(root->mempool && "mempool must be initialized");
 #endif
 
-    root->ac_root = (struct cli_ac_node *)MPOOL_CALLOC(root->mempool, 1, sizeof(struct cli_ac_node));
-    if (!root->ac_root) {
+    root->ac_nodes = 0;
+    if (0 != ac_new_node(root, false)) { /* the root, node 0 */
         cli_errmsg("cli_ac_init: Can't allocate memory for ac_root\n");
-        return CL_EMEM;
-    }
-
-    root->ac_root->trans = (struct cli_ac_node **)MPOOL_CALLOC(root->mempool, 256, sizeof(struct cli_ac_node *));
-    if (!root->ac_root->trans) {
-        cli_errmsg("cli_ac_init: Can't allocate memory for ac_root->trans\n");
-        MPOOL_FREE(root->mempool, root->ac_root);
+        free(root->ac_nodes_arr);
+        free(root->ac_trans);
+        root->ac_nodes_arr = NULL;
+        root->ac_trans     = NULL;
         return CL_EMEM;
     }
 
@@ -854,8 +813,10 @@ cl_error_t cli_ac_init(struct cli_matcher *root, uint8_t mindepth, uint8_t maxde
         root->filter = MPOOL_MALLOC(root->mempool, sizeof(*root->filter));
         if (!root->filter) {
             cli_errmsg("cli_ac_init: Can't allocate memory for ac_root->filter\n");
-            MPOOL_FREE(root->mempool, root->ac_root->trans);
-            MPOOL_FREE(root->mempool, root->ac_root);
+            free(root->ac_nodes_arr);
+            free(root->ac_trans);
+            root->ac_nodes_arr = NULL;
+            root->ac_trans     = NULL;
             return CL_EMEM;
         }
         filter_init(root->filter);
@@ -942,24 +903,19 @@ void cli_ac_free(struct cli_matcher *root)
     root->ac_listtable          = NULL;
     root->ac_listtable_capacity = 0;
 
-    for (i = 0; i < root->ac_nodes; i++) {
-        MPOOL_FREE(root->mempool, root->ac_nodetable[i]);
-    }
+    free(root->ac_nodes_arr);
+    root->ac_nodes_arr      = NULL;
+    root->ac_nodes          = 0;
+    root->ac_nodes_capacity = 0;
 
-    if (root->ac_nodetable) {
-        MPOOL_FREE(root->mempool, root->ac_nodetable);
-    }
-
-    if (root->ac_root) {
-        MPOOL_FREE(root->mempool, root->ac_root->trans);
-        MPOOL_FREE(root->mempool, root->ac_root);
-    }
+    free(root->ac_trans);
+    root->ac_trans          = NULL;
+    root->ac_trans_used     = 0;
+    root->ac_trans_capacity = 0;
 
     if (root->filter) {
         MPOOL_FREE(root->mempool, root->filter);
     }
-
-    free_trans_nodes(root);
 }
 
 /*
@@ -2094,7 +2050,8 @@ cl_error_t cli_ac_scanbuff(
     unsigned int mode,
     cli_ctx *ctx)
 {
-    struct cli_ac_node *current;
+    const struct cli_ac_node *current, *nodes;
+    const uint32_t *trans;
     struct cli_ac_list *pattN, *ptN;
     struct cli_ac_patt *patt, *pt;
     uint32_t i, bp, exptoff[2], realoff, matchstart, matchend;
@@ -2106,7 +2063,7 @@ cl_error_t cli_ac_scanbuff(
     cl_error_t rc;
     cl_error_t ret;
 
-    if (!root->ac_root)
+    if (!root->ac_nodes_arr)
         return CL_CLEAN;
 
     if (!mdata && (root->ac_partsigs || root->ac_lsigs || root->ac_reloff_num)) {
@@ -2114,13 +2071,15 @@ cl_error_t cli_ac_scanbuff(
         return CL_ENULLARG;
     }
 
-    current = root->ac_root;
+    nodes   = root->ac_nodes_arr;
+    trans   = root->ac_trans;
+    current = &nodes[0];
 
     for (i = 0; i < length; i++) {
-        current = current->trans[buffer[i]];
+        current = &nodes[trans[current->trans + buffer[i]]];
 
         if (UNLIKELY(IS_FINAL(current))) {
-            struct cli_ac_list *faillist = current->fail->list;
+            struct cli_ac_list *faillist = nodes[current->fail].list;
             pattN                        = current->list;
             while (pattN) {
                 patt = pattN->me;
