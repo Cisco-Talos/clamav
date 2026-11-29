@@ -372,7 +372,7 @@ static cl_error_t hm_store_add_name(struct cli_hm_store *store, const char *viru
                 ncap += ncap / 2;
             if (ncap > HM_NAME_MAX)
                 ncap = HM_NAME_MAX;
-            if (!(n = cli_max_realloc(store->names, ncap)))
+            if (!(n = cli_safer_realloc(store->names, ncap)))
                 return CL_EMEM;
             store->names     = n;
             store->names_cap = ncap;
@@ -443,7 +443,11 @@ cl_error_t hm_addhash_bin(struct cl_engine *engine, hash_purpose_t purpose, cons
     t = &store->tables[type];
     if (t->count == t->capacity) {
         size_t ncap = t->capacity ? t->capacity + t->capacity / 2 : 64;
-        uint8_t *n  = cli_max_realloc(t->recs, ncap * t->stride);
+        uint8_t *n  = NULL;
+        /* Signature databases are trusted input: grow without the CLI_MAX_ALLOCATION cap meant for
+         * scanned data, so that large hash databases keep loading (only overflow is checked). */
+        if (ncap <= SIZE_MAX / t->stride)
+            n = cli_safer_realloc(t->recs, ncap * t->stride);
         if (!n) {
             cli_errmsg("hm_addhash_bin: failed to grow hash table to %zu entries\n", ncap);
             return CL_EMEM;
@@ -838,7 +842,7 @@ cl_error_t hm_flush(struct cli_matcher *root)
             return ret;
 
         if (!store->use_file && t->count < t->capacity) {
-            uint8_t *n = cli_max_realloc(t->recs, t->count * t->stride);
+            uint8_t *n = cli_safer_realloc(t->recs, t->count * t->stride);
             if (n) {
                 t->recs     = n;
                 t->capacity = t->count;
@@ -855,7 +859,7 @@ cl_error_t hm_flush(struct cli_matcher *root)
             return ret;
 #endif
     } else if (store->names_len && store->names_len < store->names_cap) {
-        char *n = cli_max_realloc(store->names, store->names_len);
+        char *n = cli_safer_realloc(store->names, store->names_len);
         if (n) {
             store->names     = n;
             store->names_cap = store->names_len;
