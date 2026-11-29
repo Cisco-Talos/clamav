@@ -103,8 +103,14 @@ static int check_removal(const char *root, const char *nested, const char *leaf)
         goto out;
     }
 
+    remaining = 4;
     if (onas_ht_add_hierarchy(ht, nested) != CL_SUCCESS ||
-        onas_ht_rm_hierarchy(ht, nested, strlen(nested), 0) != CL_SUCCESS ||
+        check_tree(ht, root, &remaining) || remaining != 0) {
+        fprintf(stderr, "Directory hierarchy is incorrect after re-adding\n");
+        goto out;
+    }
+
+    if (onas_ht_rm_hierarchy(ht, nested, strlen(nested), 0) != CL_SUCCESS ||
         onas_ht_get(ht, nested, strlen(nested), NULL) == CL_SUCCESS ||
         onas_ht_get(ht, leaf, strlen(leaf), NULL) == CL_SUCCESS) {
         fprintf(stderr, "Re-added directory hierarchy did not cleanly remove\n");
@@ -149,7 +155,8 @@ int main(void)
     }
 
     if (check_hierarchy(root, added) || check_hierarchy(trailing, added) ||
-        check_removal(root, nested, leaf)) {
+        check_removal(root, nested, leaf) ||
+        check_removal(trailing, nested, leaf)) {
         goto out;
     }
     ret = 0;

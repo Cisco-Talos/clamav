@@ -628,6 +628,26 @@ inline static int onas_get_dirname_idx(const char *pathname, size_t len)
     return idx;
 }
 
+/* FTS can retain the trailing slash on an explicitly included root,
+ * while the parent path derived from a child omits it. */
+static int onas_ht_get_parent(struct onas_ht *ht, const char *path, size_t len, struct onas_element **elem)
+{
+    int ret = onas_ht_get(ht, path, len, elem);
+
+    if (ret == CL_EARG && path[len - 1] != '/') {
+        char *with_slash = malloc(len + 2);
+        if (!with_slash) return CL_EMEM;
+
+        memcpy(with_slash, path, len);
+        with_slash[len]     = '/';
+        with_slash[len + 1] = '\0';
+        ret = onas_ht_get(ht, with_slash, len + 1, elem);
+        free(with_slash);
+    }
+
+    return ret;
+}
+
 /**
  * @brief Emancipates the specified child from the specified parent directory, typical done after a delete or move event
  *
@@ -649,7 +669,7 @@ int onas_ht_rm_child(struct onas_ht *ht, const char *prntpath, size_t prntlen, c
 
     if (idx <= 0) return CL_SUCCESS;
 
-    if (onas_ht_get(ht, prntpath, prntlen, &elem) != CL_SUCCESS) return CL_EARG;
+    if (onas_ht_get_parent(ht, prntpath, prntlen, &elem) != CL_SUCCESS) return CL_EARG;
 
     hnode = elem->data;
 
@@ -679,7 +699,7 @@ int onas_ht_add_child(struct onas_ht *ht, const char *prntpath, size_t prntlen, 
 
     if (idx <= 0) return CL_SUCCESS;
 
-    if (onas_ht_get(ht, prntpath, prntlen, &elem)) return CL_EARG;
+    if (onas_ht_get_parent(ht, prntpath, prntlen, &elem) != CL_SUCCESS) return CL_EARG;
     hnode = elem->data;
 
     return onas_add_hashnode_child(hnode, &(childpath[idx]));
