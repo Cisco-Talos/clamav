@@ -819,7 +819,7 @@ int onas_ht_rm_hierarchy(struct onas_ht *ht, const char *pathname, size_t len, i
             snprintf(child_path, size, "%s%s", hnode->pathname, curr->dirname);
         else
             snprintf(child_path, size, "%s/%s", hnode->pathname, curr->dirname);
-        onas_ht_rm_hierarchy(ht, child_path, size, level + 1);
+        onas_ht_rm_hierarchy(ht, child_path, strlen(child_path), level + 1);
         free(child_path);
     }
 

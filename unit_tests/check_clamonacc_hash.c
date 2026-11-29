@@ -78,6 +78,45 @@ out:
     return ret;
 }
 
+static int check_removal(const char *root, const char *nested, const char *leaf)
+{
+    struct onas_ht *ht = NULL;
+    unsigned int remaining = 2;
+    int ret = 1;
+
+    if (onas_ht_init(&ht, 1024) != CL_SUCCESS || onas_ht_add_hierarchy(ht, root) != CL_SUCCESS) {
+        goto out;
+    }
+
+    if (onas_ht_rm_hierarchy(ht, nested, strlen(nested), 0) != CL_SUCCESS) {
+        fprintf(stderr, "Could not remove directory hierarchy: %s\n", nested);
+        goto out;
+    }
+    if (onas_ht_get(ht, nested, strlen(nested), NULL) == CL_SUCCESS ||
+        onas_ht_get(ht, leaf, strlen(leaf), NULL) == CL_SUCCESS) {
+        fprintf(stderr, "Removed directory hierarchy still has hash entries: %s\n", nested);
+        goto out;
+    }
+
+    if (check_tree(ht, root, &remaining) || remaining != 0) {
+        fprintf(stderr, "Directory hierarchy is incorrect after removal\n");
+        goto out;
+    }
+
+    if (onas_ht_add_hierarchy(ht, nested) != CL_SUCCESS ||
+        onas_ht_rm_hierarchy(ht, nested, strlen(nested), 0) != CL_SUCCESS ||
+        onas_ht_get(ht, nested, strlen(nested), NULL) == CL_SUCCESS ||
+        onas_ht_get(ht, leaf, strlen(leaf), NULL) == CL_SUCCESS) {
+        fprintf(stderr, "Re-added directory hierarchy did not cleanly remove\n");
+        goto out;
+    }
+    ret = 0;
+
+out:
+    onas_free_ht(ht);
+    return ret;
+}
+
 int main(void)
 {
     char root[] = "/tmp/clamav-ddd-XXXXXX";
@@ -109,7 +148,8 @@ int main(void)
         goto out;
     }
 
-    if (check_hierarchy(root, added) || check_hierarchy(trailing, added)) {
+    if (check_hierarchy(root, added) || check_hierarchy(trailing, added) ||
+        check_removal(root, nested, leaf)) {
         goto out;
     }
     ret = 0;
