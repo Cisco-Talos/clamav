@@ -89,30 +89,62 @@ static char boundary[256] = {
 
 // clang-format on
 
-static inline int insert_list(struct cli_matcher *root, struct cli_ac_patt *pattern, struct cli_ac_node *pt)
+const struct cli_ac_patt_ext cli_ac_patt_ext_default = {
+    NULL, NULL, NULL, 0, 0, {0, 0, 0}, {CLI_MATCH_IGNORE, CLI_MATCH_IGNORE}, {0, 0}, {0, 0}, 0};
+
+struct cli_ac_patt_ext *cli_ac_patt_ext(void *mempool, struct cli_ac_patt *patt)
+{
+    if (!patt->ext) {
+        patt->ext = MPOOL_MALLOC((mpool_t *)mempool, sizeof(*patt->ext));
+        if (!patt->ext) {
+            cli_errmsg("cli_ac_patt_ext: Can't allocate memory for pattern data\n");
+            return NULL;
+        }
+        *patt->ext = cli_ac_patt_ext_default;
+    }
+    return patt->ext;
+}
+
+static inline int insert_list(struct cli_matcher *root, struct cli_ac_patt *pattern, uint32_t pt)
 {
     struct cli_ac_list *new;
-    struct cli_ac_list **newtable;
+    struct cli_ac_list_block *block = root->ac_listblocks;
 
-    new = (struct cli_ac_list *)MPOOL_CALLOC(root->mempool, 1, sizeof(struct cli_ac_list));
-    if (!new) {
-        cli_errmsg("cli_ac_addpatt: Can't allocate memory for list node\n");
-        return CL_EMEM;
+    if (root->ac_lists == root->ac_listtable_capacity) {
+        uint32_t capacity = root->ac_listtable_capacity ? root->ac_listtable_capacity + root->ac_listtable_capacity / 2 : 1024;
+        struct cli_ac_list **newtable;
+
+        if (capacity <= root->ac_listtable_capacity) {
+            cli_errmsg("cli_ac_addpatt: Too many list entries\n");
+            return CL_EMEM;
+        }
+        newtable = cli_max_realloc(root->ac_listtable, (size_t)capacity * sizeof(struct cli_ac_list *));
+        if (!newtable) {
+            cli_errmsg("cli_ac_addpatt: Can't realloc ac_listtable\n");
+            return CL_EMEM;
+        }
+        root->ac_listtable          = newtable;
+        root->ac_listtable_capacity = capacity;
     }
+
+    if (!block || block->used == block->capacity) {
+        uint32_t entries = block ? MIN(2 * block->capacity, AC_LIST_BLOCK_MAX) : AC_LIST_BLOCK_MIN;
+
+        block = cli_max_calloc(1, sizeof(*block) + (size_t)entries * sizeof(struct cli_ac_list));
+        if (!block) {
+            cli_errmsg("cli_ac_addpatt: Can't allocate memory for list nodes\n");
+            return CL_EMEM;
+        }
+        block->capacity     = entries;
+        block->next         = root->ac_listblocks;
+        root->ac_listblocks = block;
+    }
+
+    new       = &block->lists[block->used++];
     new->me   = pattern;
     new->node = pt;
 
-    root->ac_lists++;
-    newtable = MPOOL_REALLOC(root->mempool, root->ac_listtable, root->ac_lists * sizeof(struct cli_ac_list *));
-    if (!newtable) {
-        root->ac_lists--;
-        cli_errmsg("cli_ac_addpatt: Can't realloc ac_listtable\n");
-        MPOOL_FREE(root->mempool, new);
-        return CL_EMEM;
-    }
-
-    root->ac_listtable                     = newtable;
-    root->ac_listtable[root->ac_lists - 1] = new;
+    root->ac_listtable[root->ac_lists++] = new;
     return CL_SUCCESS;
 }
 
@@ -122,14 +154,40 @@ static inline int insert_list(struct cli_matcher *root, struct cli_ac_patt *patt
         if (uia > uib) return +1;  \
     } while (0)
 
+/* Compare n symbols of the patterns (prefix = 0) or prefixes (prefix = 1) of
+ * a and b, ordered as memcmp() orders their 16-bit representations. */
+static int ac_symcmp(const struct cli_ac_patt *a, const struct cli_ac_patt *b, int prefix, size_t n)
+{
+    size_t i;
+
+    size_t offa = prefix ? a->prefix_length[0] : 0, offb = prefix ? b->prefix_length[0] : 0;
+
+    if (!a->bytes8 && !b->bytes8)
+        return memcmp(a->pattern - offa, b->pattern - offb, n * sizeof(uint16_t));
+    if (a->bytes8 && b->bytes8) /* the high byte of every symbol is 0 */
+        return memcmp(a->pattern8 - offa, b->pattern8 - offb, n);
+
+    for (i = 0; i < n; i++) {
+        uint16_t sa = cli_ac_patt_sym(a, prefix, i), sb = cli_ac_patt_sym(b, prefix, i);
+        int res;
+
+        if (sa == sb)
+            continue;
+        res = memcmp(&sa, &sb, sizeof(sa));
+        return res;
+    }
+    return 0;
+}
+
 static int patt_cmp_fn(const struct cli_ac_patt *a, const struct cli_ac_patt *b)
 {
+    const struct cli_ac_patt_ext *xa = cli_ac_ext(a), *xb = cli_ac_ext(b);
     unsigned int i;
     int res;
     RETURN_RES_IF_NE(a->length[0], b->length[0]);
     RETURN_RES_IF_NE(a->prefix_length[0], b->prefix_length[0]);
-    RETURN_RES_IF_NE(a->ch[0], b->ch[0]);
-    RETURN_RES_IF_NE(a->ch[1], b->ch[1]);
+    RETURN_RES_IF_NE(xa->ch[0], xb->ch[0]);
+    RETURN_RES_IF_NE(xa->ch[1], xb->ch[1]);
     RETURN_RES_IF_NE(a->boundary, b->boundary);
 
     /*
@@ -138,24 +196,24 @@ static int patt_cmp_fn(const struct cli_ac_patt *a, const struct cli_ac_patt *b)
      * is zero, so don't call memcmp if the length is zero.
      */
     if (a->length[0] > 0) {
-        res = memcmp(a->pattern, b->pattern, a->length[0] * sizeof(uint16_t));
+        res = ac_symcmp(a, b, 0, a->length[0]);
         if (res) {
             return res;
         }
     }
     if (a->prefix_length[0] > 0) {
-        res = memcmp(a->prefix, b->prefix, a->prefix_length[0] * sizeof(uint16_t));
+        res = ac_symcmp(a, b, 1, a->prefix_length[0]);
         if (res) {
             return res;
         }
     }
 
-    RETURN_RES_IF_NE(a->special, b->special);
-    if (!a->special && !b->special)
+    RETURN_RES_IF_NE(xa->special, xb->special);
+    if (!xa->special && !xb->special)
         return 0;
 
-    for (i = 0; i < a->special; i++) {
-        struct cli_ac_special *spcl_a = a->special_table[i], *spcl_b = b->special_table[i];
+    for (i = 0; i < xa->special; i++) {
+        struct cli_ac_special *spcl_a = xa->special_table[i], *spcl_b = xb->special_table[i];
 
         RETURN_RES_IF_NE(spcl_a->num, spcl_b->num);
         RETURN_RES_IF_NE(spcl_a->negative, spcl_b->negative);
@@ -188,8 +246,8 @@ static int patt_cmp_fn(const struct cli_ac_patt *a, const struct cli_ac_patt *b)
 
 static int sort_list_fn(const void *a, const void *b)
 {
-    const struct cli_ac_node *node_a = (*(const struct cli_ac_list **)a)->node;
-    const struct cli_ac_node *node_b = (*(const struct cli_ac_list **)b)->node;
+    uint32_t node_a                  = (*(const struct cli_ac_list **)a)->node;
+    uint32_t node_b                  = (*(const struct cli_ac_list **)b)->node;
     const struct cli_ac_patt *patt_a = (*(const struct cli_ac_list **)a)->me;
     const struct cli_ac_patt *patt_b = (*(const struct cli_ac_list **)b)->me;
     int res;
@@ -346,18 +404,18 @@ static bool ac_select_repeated_prefix_exact_window(const uint16_t *pattern, uint
 
 static void ac_shift_pattern_prefix(struct cli_ac_patt *pattern, uint16_t ppos)
 {
+    uint16_t *prefix = pattern->pattern;
     uint16_t i;
     uint16_t j;
 
-    pattern->prefix           = pattern->pattern;
     pattern->prefix_length[0] = ppos;
     for (i = 0, j = 0; i < pattern->prefix_length[0]; i++) {
-        if ((pattern->prefix[i] & CLI_MATCH_WILDCARD) == CLI_MATCH_SPECIAL)
+        if ((prefix[i] & CLI_MATCH_WILDCARD) == CLI_MATCH_SPECIAL)
             pattern->special_pattern++;
 
-        if ((pattern->prefix[i] & CLI_MATCH_METADATA) == CLI_MATCH_SPECIAL) {
-            pattern->prefix_length[1] += pattern->special_table[j]->len[0];
-            pattern->prefix_length[2] += pattern->special_table[j]->len[1];
+        if ((prefix[i] & CLI_MATCH_METADATA) == CLI_MATCH_SPECIAL) {
+            pattern->prefix_length[1] += pattern->ext->special_table[j]->len[0];
+            pattern->prefix_length[2] += pattern->ext->special_table[j]->len[1];
             j++;
         } else {
             pattern->prefix_length[1]++;
@@ -365,16 +423,16 @@ static void ac_shift_pattern_prefix(struct cli_ac_patt *pattern, uint16_t ppos)
         }
     }
 
-    pattern->pattern = &pattern->prefix[ppos];
+    pattern->pattern = &prefix[ppos];
     pattern->length[0] -= pattern->prefix_length[0];
     pattern->length[1] -= pattern->prefix_length[1];
     pattern->length[2] -= pattern->prefix_length[2];
 }
 
-static inline void link_node_lists(struct cli_ac_list **listtable, unsigned int nentries)
+static inline void link_node_lists(struct cli_matcher *root, struct cli_ac_list **listtable, unsigned int nentries)
 {
     struct cli_ac_list *prev = listtable[0];
-    struct cli_ac_node *node = prev->node;
+    struct cli_ac_node *node = &root->ac_nodes_arr[prev->node];
     unsigned int i, nheads = 1;
 
     /* Link equal patterns in the next_same list (entries are already sorted by partno asc) */
@@ -407,10 +465,10 @@ static inline void link_node_lists(struct cli_ac_list **listtable, unsigned int 
 
 static void link_lists(struct cli_matcher *root)
 {
-    struct cli_ac_node *curnode;
+    uint32_t curnode;
     unsigned int i, grouplen;
 
-    if (!root->ac_lists)
+    if (!root->ac_lists || !root->ac_listtable)
         return;
 
     /* Group the list by owning node, pattern equality and sort by partno */
@@ -419,7 +477,7 @@ static void link_lists(struct cli_matcher *root)
     curnode = root->ac_listtable[0]->node;
     for (i = 1, grouplen = 1; i <= root->ac_lists; i++, grouplen++) {
         if (i == root->ac_lists || root->ac_listtable[i]->node != curnode) {
-            link_node_lists(&root->ac_listtable[i - grouplen], grouplen);
+            link_node_lists(root, &root->ac_listtable[i - grouplen], grouplen);
             if (i < root->ac_lists) {
                 grouplen = 0;
                 curnode  = root->ac_listtable[i]->node;
@@ -428,103 +486,79 @@ static void link_lists(struct cli_matcher *root)
     }
 }
 
-/**
- * @brief Inserts newly malloced trans node in the array of nodes to be freed on
- * cleanup.  There is no verification that the added node is not already in the
- * list, so that is up to the caller.
- *
- * @param root      The matcher root.
- * @param trans     The trans node to be tracked.
- * @return bool
- */
-static bool store_trans_node(struct cli_matcher *root, struct cli_ac_node **trans)
+/* Append a node; it gets 256 transitions unless it is a leaf. Returns the
+ * index of the new node, or AC_NO_NODE if out of memory. Pointers into
+ * root->ac_nodes_arr and root->ac_trans are invalid after this call. */
+static uint32_t ac_new_node(struct cli_matcher *root, bool leaf)
 {
-    bool bRet = false;
+    struct cli_ac_node *node;
 
-    if (root->trans_cnt + 1 > root->trans_capacity) {
-        size_t newCapacity        = root->trans_capacity + 1024;
-        struct cli_ac_node ***ret = MPOOL_REALLOC(root->mempool, root->trans_array, newCapacity * sizeof(struct cli_ac_node **));
-        if (NULL == ret) {
-            cli_errmsg("cli_ac_addpatt: Can't allocate memory for cleanup storage of trans\n");
-            goto done;
+    if (root->ac_nodes == root->ac_nodes_capacity) {
+        uint32_t capacity = root->ac_nodes_capacity ? root->ac_nodes_capacity + root->ac_nodes_capacity / 2 : 64;
+        struct cli_ac_node *nodes;
+
+        if (capacity <= root->ac_nodes_capacity || capacity >= AC_NO_NODE) {
+            cli_errmsg("cli_ac_addpatt: Too many AC nodes\n");
+            return AC_NO_NODE;
         }
-        root->trans_capacity = newCapacity;
-        root->trans_array    = ret;
+        nodes = cli_max_realloc(root->ac_nodes_arr, (size_t)capacity * sizeof(*nodes));
+        if (!nodes) {
+            cli_errmsg("cli_ac_addpatt: Can't allocate memory for AC node\n");
+            return AC_NO_NODE;
+        }
+        root->ac_nodes_arr      = nodes;
+        root->ac_nodes_capacity = capacity;
     }
 
-    root->trans_array[root->trans_cnt++] = trans;
+    node        = &root->ac_nodes_arr[root->ac_nodes];
+    node->list  = NULL;
+    node->trans = AC_NO_NODE;
+    node->fail  = AC_NO_NODE;
 
-    bRet = true;
-done:
-    return bRet;
+    if (!leaf) {
+        if (root->ac_trans_used + 256 > root->ac_trans_capacity) {
+            uint32_t capacity = root->ac_trans_capacity ? root->ac_trans_capacity + root->ac_trans_capacity / 2 : 4 * 256;
+            uint32_t *trans;
+
+            capacity -= capacity % 256;
+            if (capacity <= root->ac_trans_capacity || capacity > (uint32_t)(AC_NO_NODE - 256)) {
+                cli_errmsg("cli_ac_addpatt: Too many AC transitions\n");
+                return AC_NO_NODE;
+            }
+            trans = cli_max_realloc(root->ac_trans, (size_t)capacity * sizeof(*trans));
+            if (!trans) {
+                cli_errmsg("cli_ac_addpatt: Can't allocate memory for AC transitions\n");
+                return AC_NO_NODE;
+            }
+            root->ac_trans          = trans;
+            root->ac_trans_capacity = capacity;
+        }
+        node->trans = root->ac_trans_used;
+        memset(&root->ac_trans[node->trans], 0xff, 256 * sizeof(uint32_t)); /* AC_NO_NODE */
+        root->ac_trans_used += 256;
+    }
+
+    return root->ac_nodes++;
 }
 
-/**
- * @brief Frees all trans nodes for cleanup.
- * cleanup.
- *
- * @param root      The matcher root.
- */
-static void free_trans_nodes(struct cli_matcher *root)
+/* Give a leaf node its 256 transitions. */
+static int ac_add_trans(struct cli_matcher *root, uint32_t pt)
 {
-    uint32_t i = 0;
+    uint32_t tmp = ac_new_node(root, false), trans;
 
-    for (i = 0; i < root->trans_cnt; i++) {
-        MPOOL_FREE(root->mempool, root->trans_array[i]);
-    }
-
-    MPOOL_FREE(root->mempool, root->trans_array);
-    root->trans_array    = NULL;
-    root->trans_cnt      = 0;
-    root->trans_capacity = 0;
+    if (tmp == AC_NO_NODE)
+        return CL_EMEM;
+    /* take the transitions of the temporary node and drop it */
+    trans = root->ac_nodes_arr[tmp].trans;
+    root->ac_nodes--;
+    root->ac_nodes_arr[pt].trans = trans;
+    return CL_SUCCESS;
 }
 
-static inline struct cli_ac_node *add_new_node(struct cli_matcher *root, uint16_t i, uint16_t len)
+static int cli_ac_addpatt_recursive(struct cli_matcher *root, struct cli_ac_patt *pattern, uint32_t pt, uint16_t i, uint16_t len)
 {
-    struct cli_ac_node *new;
-    struct cli_ac_node **newtable;
-
-    new = (struct cli_ac_node *)MPOOL_CALLOC(root->mempool, 1, sizeof(struct cli_ac_node));
-    if (!new) {
-        cli_errmsg("cli_ac_addpatt: Can't allocate memory for AC node\n");
-        return NULL;
-    }
-
-    if (i != len - 1) {
-        new->trans = (struct cli_ac_node **)MPOOL_CALLOC(root->mempool, 256, sizeof(struct cli_ac_node *));
-        if (!new->trans) {
-            cli_errmsg("cli_ac_addpatt: Can't allocate memory for new->trans\n");
-            MPOOL_FREE(root->mempool, new);
-            return NULL;
-        }
-
-        if (!store_trans_node(root, new->trans)) {
-            /* Error printed in store_trans_node */
-            MPOOL_FREE(root->mempool, new);
-            return NULL;
-        }
-    }
-
-    root->ac_nodes++;
-    newtable = MPOOL_REALLOC(root->mempool, root->ac_nodetable, root->ac_nodes * sizeof(struct cli_ac_node *));
-    if (!newtable) {
-        root->ac_nodes--;
-        cli_errmsg("cli_ac_addpatt: Can't realloc ac_nodetable\n");
-        if (new->trans)
-            MPOOL_FREE(root->mempool, new->trans);
-        MPOOL_FREE(root->mempool, new);
-        return NULL;
-    }
-
-    root->ac_nodetable                     = newtable;
-    root->ac_nodetable[root->ac_nodes - 1] = new;
-
-    return new;
-}
-
-static int cli_ac_addpatt_recursive(struct cli_matcher *root, struct cli_ac_patt *pattern, struct cli_ac_node *pt, uint16_t i, uint16_t len)
-{
-    struct cli_ac_node *next;
+    uint32_t next;
+    unsigned char c;
     int ret;
 
     /* last node, insert pattern here (base case)*/
@@ -533,42 +567,36 @@ static int cli_ac_addpatt_recursive(struct cli_matcher *root, struct cli_ac_patt
     }
 
     /* if current node has no trans table, generate one */
-    if (!pt->trans) {
-        pt->trans = (struct cli_ac_node **)MPOOL_CALLOC(root->mempool, 256, sizeof(struct cli_ac_node *));
-        if (!pt->trans) {
-            cli_errmsg("cli_ac_addpatt: Can't allocate memory for pt->trans\n");
-            return CL_EMEM;
-        }
-        if (!store_trans_node(root, pt->trans)) {
-            /* Error printed in store_trans_node */
-            return CL_EMEM;
-        }
+    if (IS_LEAF(&root->ac_nodes_arr[pt])) {
+        if ((ret = ac_add_trans(root, pt)) != CL_SUCCESS)
+            return ret;
     }
 
     /* if pattern is nocase, we need to enumerate all the combinations if applicable
      * it's why this function was re-written to be recursive
      */
-    if ((pattern->sigopts & ACPATT_OPTION_NOCASE) && (pattern->pattern[i] & 0xff) < 0x80 && isalpha((unsigned char)(pattern->pattern[i] & 0xff))) {
-        next = pt->trans[CLI_NOCASEI((unsigned char)(pattern->pattern[i] & 0xff))];
-        if (!next)
-            next = add_new_node(root, i, len);
-        if (!next)
-            return CL_EMEM;
-        else
-            pt->trans[CLI_NOCASEI((unsigned char)(pattern->pattern[i] & 0xff))] = next;
+    c = (unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff);
+    if ((pattern->sigopts & ACPATT_OPTION_NOCASE) && c < 0x80 && isalpha(c)) {
+        next = root->ac_trans[root->ac_nodes_arr[pt].trans + CLI_NOCASEI(c)];
+        if (next == AC_NO_NODE) {
+            next = ac_new_node(root, i == len - 1);
+            if (next == AC_NO_NODE)
+                return CL_EMEM;
+            root->ac_trans[root->ac_nodes_arr[pt].trans + CLI_NOCASEI(c)] = next;
+        }
 
         if ((ret = cli_ac_addpatt_recursive(root, pattern, next, i + 1, len)) != CL_SUCCESS)
             return ret;
     }
 
     /* normal transition, also enumerates the 'normal' nocase */
-    next = pt->trans[(unsigned char)(pattern->pattern[i] & 0xff)];
-    if (!next)
-        next = add_new_node(root, i, len);
-    if (!next)
-        return CL_EMEM;
-    else
-        pt->trans[(unsigned char)(pattern->pattern[i] & 0xff)] = next;
+    next = root->ac_trans[root->ac_nodes_arr[pt].trans + c];
+    if (next == AC_NO_NODE) {
+        next = ac_new_node(root, i == len - 1);
+        if (next == AC_NO_NODE)
+            return CL_EMEM;
+        root->ac_trans[root->ac_nodes_arr[pt].trans + c] = next;
+    }
 
     return cli_ac_addpatt_recursive(root, pattern, next, i + 1, len);
 }
@@ -580,7 +608,7 @@ cl_error_t cli_ac_addpatt(struct cli_matcher *root, struct cli_ac_patt *pattern)
     uint16_t i;
 
     for (i = 0; i < len; i++) {
-        if (pattern->pattern[i] & CLI_MATCH_WILDCARD) {
+        if (cli_ac_patt_sym(pattern, 0, i) & CLI_MATCH_WILDCARD) {
             len = i;
             break;
         }
@@ -605,145 +633,121 @@ cl_error_t cli_ac_addpatt(struct cli_matcher *root, struct cli_ac_patt *pattern)
 
     pattern->depth = len;
 
-    return cli_ac_addpatt_recursive(root, pattern, root->ac_root, 0, len);
+    return cli_ac_addpatt_recursive(root, pattern, 0, 0, len);
 }
 
-struct bfs_list {
-    struct cli_ac_node *node;
-    struct bfs_list *next;
-};
-
-static int bfs_enqueue(struct bfs_list **bfs, struct bfs_list **last, struct cli_ac_node *n)
+/* The steps below mirror the pointer-based construction this replaced, with
+ * node indices; AC_NO_NODE takes the place of a NULL pointer. */
+static int ac_maketrans(struct cli_matcher *root)
 {
-    struct bfs_list *new;
+    struct cli_ac_node *nodes = root->ac_nodes_arr;
+    uint32_t *T               = root->ac_trans;
+    uint32_t *queue, qhead = 0, qtail = 0;
+    uint32_t node, child, fail;
+    int i;
 
-    new = (struct bfs_list *)malloc(sizeof(struct bfs_list));
-    if (!new) {
-        cli_errmsg("bfs_enqueue: Can't allocate memory for bfs_list\n");
+#define AC_N(x) (&nodes[(x)])
+#define AC_T(x, c) (T[nodes[(x)].trans + (c)])
+
+    /* every node is queued at most once per pass */
+    queue = cli_max_malloc((size_t)root->ac_nodes * sizeof(*queue));
+    if (!queue) {
+        cli_errmsg("ac_maketrans: Can't allocate memory for the node queue\n");
         return CL_EMEM;
     }
 
-    new->next = NULL;
-    new->node = n;
-
-    if (*last) {
-        (*last)->next = new;
-        *last         = new;
-    } else {
-        *bfs = *last = new;
-    }
-
-    return CL_SUCCESS;
-}
-
-static struct cli_ac_node *bfs_dequeue(struct bfs_list **bfs, struct bfs_list **last)
-{
-    struct bfs_list *lpt;
-    struct cli_ac_node *pt;
-
-    if (!(lpt = *bfs)) {
-        return NULL;
-    } else {
-        *bfs = (*bfs)->next;
-        pt   = lpt->node;
-
-        if (lpt == *last)
-            *last = NULL;
-
-        free(lpt);
-        return pt;
-    }
-}
-
-static int ac_maketrans(struct cli_matcher *root)
-{
-    struct bfs_list *bfs = NULL, *bfs_last = NULL;
-    struct cli_ac_node *ac_root = root->ac_root, *child, *node, *fail;
-    int i, ret;
-
     for (i = 0; i < 256; i++) {
-        node = ac_root->trans[i];
-        if (!node) {
-            ac_root->trans[i] = ac_root;
+        node = AC_T(0, i);
+        if (node == AC_NO_NODE) {
+            AC_T(0, i) = 0;
         } else {
-            node->fail = ac_root;
-            if ((ret = bfs_enqueue(&bfs, &bfs_last, node)))
-                return ret;
+            AC_N(node)->fail = 0;
+            queue[qtail++]   = node;
         }
     }
 
-    while ((node = bfs_dequeue(&bfs, &bfs_last))) {
-        if (IS_LEAF(node)) {
-            struct cli_ac_node *failtarget = node->fail;
+    while (qhead < qtail) {
+        node = queue[qhead++];
+        if (IS_LEAF(AC_N(node))) {
+            uint32_t failtarget = AC_N(node)->fail;
 
-            while (NULL != failtarget && (IS_LEAF(failtarget) || !IS_FINAL(failtarget)))
-                failtarget = failtarget->fail;
+            while (AC_NO_NODE != failtarget && (IS_LEAF(AC_N(failtarget)) || !IS_FINAL(AC_N(failtarget))))
+                failtarget = AC_N(failtarget)->fail;
 
-            if (NULL != failtarget)
-                node->fail = failtarget;
+            if (AC_NO_NODE != failtarget)
+                AC_N(node)->fail = failtarget;
 
             continue;
         }
 
         for (i = 0; i < 256; i++) {
-            child = node->trans[i];
-            if (child) {
-                fail = node->fail;
+            child = AC_T(node, i);
+            if (child != AC_NO_NODE) {
+                fail = AC_N(node)->fail;
 
-                while (IS_LEAF(fail) || !fail->trans[i])
-                    fail = fail->fail;
+                while (IS_LEAF(AC_N(fail)) || AC_T(fail, i) == AC_NO_NODE)
+                    fail = AC_N(fail)->fail;
 
-                child->fail = fail->trans[i];
+                AC_N(child)->fail = AC_T(fail, i);
 
-                if ((ret = bfs_enqueue(&bfs, &bfs_last, child)) != 0)
-                    return ret;
+                if (qtail == root->ac_nodes) {
+                    free(queue);
+                    return CL_EMALFDB;
+                }
+                queue[qtail++] = child;
             }
         }
     }
 
-    bfs = bfs_last = NULL;
+    qhead = qtail = 0;
     for (i = 0; i < 256; i++) {
-        node = ac_root->trans[i];
-        if (node != ac_root) {
-            if ((ret = bfs_enqueue(&bfs, &bfs_last, node)))
-                return ret;
+        node = AC_T(0, i);
+        if (node != 0) {
+            queue[qtail++] = node;
         }
     }
 
-    while ((node = bfs_dequeue(&bfs, &bfs_last))) {
-        if (IS_LEAF(node))
+    while (qhead < qtail) {
+        node = queue[qhead++];
+        if (IS_LEAF(AC_N(node)))
             continue;
         for (i = 0; i < 256; i++) {
-            child = node->trans[i];
-            if (!child || (!IS_FINAL(child) && IS_LEAF(child))) {
-                struct cli_ac_node *failtarget = node->fail;
+            child = AC_T(node, i);
+            if (child == AC_NO_NODE || (!IS_FINAL(AC_N(child)) && IS_LEAF(AC_N(child)))) {
+                uint32_t failtarget = AC_N(node)->fail;
 
-                while (IS_LEAF(failtarget) || !failtarget->trans[i])
-                    failtarget = failtarget->fail;
+                while (IS_LEAF(AC_N(failtarget)) || AC_T(failtarget, i) == AC_NO_NODE)
+                    failtarget = AC_N(failtarget)->fail;
 
-                failtarget     = failtarget->trans[i];
-                node->trans[i] = failtarget;
-            } else if (IS_FINAL(child) && IS_LEAF(child)) {
+                AC_T(node, i) = AC_T(failtarget, i);
+            } else if (IS_FINAL(AC_N(child)) && IS_LEAF(AC_N(child))) {
                 struct cli_ac_list *list;
 
-                list = child->list;
+                list = AC_N(child)->list;
                 if (list) {
                     while (list->next)
                         list = list->next;
 
-                    list->next = child->fail->list;
+                    list->next = AC_N(AC_N(child)->fail)->list;
                 } else {
-                    child->list = child->fail->list;
+                    AC_N(child)->list = AC_N(AC_N(child)->fail)->list;
                 }
 
-                child->trans = child->fail->trans;
+                AC_N(child)->trans = AC_N(AC_N(child)->fail)->trans;
             } else {
-                if ((ret = bfs_enqueue(&bfs, &bfs_last, child)) != 0)
-                    return ret;
+                if (qtail == root->ac_nodes) {
+                    free(queue);
+                    return CL_EMALFDB;
+                }
+                queue[qtail++] = child;
             }
         }
     }
 
+#undef AC_N
+#undef AC_T
+
+    free(queue);
     return CL_SUCCESS;
 }
 
@@ -752,7 +756,7 @@ cl_error_t cli_ac_buildtrie(struct cli_matcher *root)
     if (!root)
         return CL_EMALFDB;
 
-    if (!(root->ac_root)) {
+    if (!(root->ac_nodes_arr)) {
         cli_dbgmsg("cli_ac_buildtrie: AC pattern matcher is not initialised\n");
         return CL_SUCCESS;
     }
@@ -761,6 +765,27 @@ cl_error_t cli_ac_buildtrie(struct cli_matcher *root)
         cli_dbgmsg("Using filter for trie %d\n", root->type);
 
     link_lists(root);
+
+    /* The table was only needed to sort and link the lists. */
+    free(root->ac_listtable);
+    root->ac_listtable          = NULL;
+    root->ac_listtable_capacity = 0;
+
+    /* No more nodes will be added: release the unused capacity. */
+    if (root->ac_nodes < root->ac_nodes_capacity) {
+        struct cli_ac_node *nodes = cli_max_realloc(root->ac_nodes_arr, (size_t)root->ac_nodes * sizeof(*nodes));
+        if (nodes) {
+            root->ac_nodes_arr      = nodes;
+            root->ac_nodes_capacity = root->ac_nodes;
+        }
+    }
+    if (root->ac_trans_used < root->ac_trans_capacity) {
+        uint32_t *trans = cli_max_realloc(root->ac_trans, (size_t)root->ac_trans_used * sizeof(*trans));
+        if (trans) {
+            root->ac_trans          = trans;
+            root->ac_trans_capacity = root->ac_trans_used;
+        }
+    }
 
     return ac_maketrans(root);
 }
@@ -771,16 +796,13 @@ cl_error_t cli_ac_init(struct cli_matcher *root, uint8_t mindepth, uint8_t maxde
     assert(root->mempool && "mempool must be initialized");
 #endif
 
-    root->ac_root = (struct cli_ac_node *)MPOOL_CALLOC(root->mempool, 1, sizeof(struct cli_ac_node));
-    if (!root->ac_root) {
+    root->ac_nodes = 0;
+    if (0 != ac_new_node(root, false)) { /* the root, node 0 */
         cli_errmsg("cli_ac_init: Can't allocate memory for ac_root\n");
-        return CL_EMEM;
-    }
-
-    root->ac_root->trans = (struct cli_ac_node **)MPOOL_CALLOC(root->mempool, 256, sizeof(struct cli_ac_node *));
-    if (!root->ac_root->trans) {
-        cli_errmsg("cli_ac_init: Can't allocate memory for ac_root->trans\n");
-        MPOOL_FREE(root->mempool, root->ac_root);
+        free(root->ac_nodes_arr);
+        free(root->ac_trans);
+        root->ac_nodes_arr = NULL;
+        root->ac_trans     = NULL;
         return CL_EMEM;
     }
 
@@ -791,8 +813,10 @@ cl_error_t cli_ac_init(struct cli_matcher *root, uint8_t mindepth, uint8_t maxde
         root->filter = MPOOL_MALLOC(root->mempool, sizeof(*root->filter));
         if (!root->filter) {
             cli_errmsg("cli_ac_init: Can't allocate memory for ac_root->filter\n");
-            MPOOL_FREE(root->mempool, root->ac_root->trans);
-            MPOOL_FREE(root->mempool, root->ac_root);
+            free(root->ac_nodes_arr);
+            free(root->ac_trans);
+            root->ac_nodes_arr = NULL;
+            root->ac_trans     = NULL;
             return CL_EMEM;
         }
         filter_init(root->filter);
@@ -813,11 +837,11 @@ static void ac_free_special(struct cli_ac_patt *p)
     struct cli_ac_special *a1;
     struct cli_alt_node *b1, *b2;
 
-    if (!p->special)
+    if (!p->ext || !p->ext->special)
         return;
 
-    for (i = 0; i < p->special; i++) {
-        a1 = p->special_table[i];
+    for (i = 0; i < p->ext->special; i++) {
+        a1 = p->ext->special_table[i];
         if (a1->type == AC_SPECIAL_ALT_CHAR) {
             MPOOL_FREE(mempool, (a1->alt).byte);
         } else if (a1->type == AC_SPECIAL_ALT_STR_FIXED) {
@@ -835,7 +859,9 @@ static void ac_free_special(struct cli_ac_patt *p)
         }
         MPOOL_FREE(mempool, a1);
     }
-    MPOOL_FREE(mempool, p->special_table);
+    MPOOL_FREE(mempool, p->ext->special_table);
+    p->ext->special_table = NULL;
+    p->ext->special       = 0;
 }
 
 void cli_ac_free(struct cli_matcher *root)
@@ -845,15 +871,16 @@ void cli_ac_free(struct cli_matcher *root)
 
     for (i = 0; i < root->ac_patterns; i++) {
         patt = root->ac_pattable[i];
-        MPOOL_FREE(root->mempool, patt->prefix ? patt->prefix : patt->pattern);
-        if (!(patt->lsigid[0] == 1)) {
-            /* Don't free the virname for patterns lsigs (normal or yara).
-               For lsigs, we store the virname in lsig->virname, not in each ac-pattern.
-               TODO: never store the virname in the ac pattern and only store it per-signature, not per-pattern. */
-            MPOOL_FREE(root->mempool, patt->virname);
-        }
-        if (patt->special) {
+        MPOOL_FREE(root->mempool, cli_ac_patt_storage(patt));
+        if (patt->ext) {
+            if (!(patt->lsigid[0] == 1)) {
+                /* Don't free the virname for patterns lsigs (normal or yara).
+                   For lsigs, we store the virname in lsig->virname, not in each ac-pattern.
+                   TODO: never store the virname in the ac pattern and only store it per-signature, not per-pattern. */
+                MPOOL_FREE(root->mempool, patt->ext->virname);
+            }
             mpool_ac_free_special(root->mempool, patt);
+            MPOOL_FREE(root->mempool, patt->ext);
         }
         MPOOL_FREE(root->mempool, patt);
     }
@@ -866,32 +893,29 @@ void cli_ac_free(struct cli_matcher *root)
         MPOOL_FREE(root->mempool, root->ac_reloff);
     }
 
-    for (i = 0; i < root->ac_lists; i++) {
-        MPOOL_FREE(root->mempool, root->ac_listtable[i]);
+    while (root->ac_listblocks) {
+        struct cli_ac_list_block *next = root->ac_listblocks->next;
+        free(root->ac_listblocks);
+        root->ac_listblocks = next;
     }
 
-    if (root->ac_listtable) {
-        MPOOL_FREE(root->mempool, root->ac_listtable);
-    }
+    free(root->ac_listtable);
+    root->ac_listtable          = NULL;
+    root->ac_listtable_capacity = 0;
 
-    for (i = 0; i < root->ac_nodes; i++) {
-        MPOOL_FREE(root->mempool, root->ac_nodetable[i]);
-    }
+    free(root->ac_nodes_arr);
+    root->ac_nodes_arr      = NULL;
+    root->ac_nodes          = 0;
+    root->ac_nodes_capacity = 0;
 
-    if (root->ac_nodetable) {
-        MPOOL_FREE(root->mempool, root->ac_nodetable);
-    }
-
-    if (root->ac_root) {
-        MPOOL_FREE(root->mempool, root->ac_root->trans);
-        MPOOL_FREE(root->mempool, root->ac_root);
-    }
+    free(root->ac_trans);
+    root->ac_trans          = NULL;
+    root->ac_trans_used     = 0;
+    root->ac_trans_capacity = 0;
 
     if (root->filter) {
         MPOOL_FREE(root->mempool, root->filter);
     }
-
-    free_trans_nodes(root);
 }
 
 /*
@@ -1260,7 +1284,7 @@ inline static int ac_findmatch_special(const unsigned char *buffer, uint32_t off
     uint16_t j, b = buffer[bp];
     uint16_t wc;
     uint32_t subbp;
-    struct cli_ac_special *special = pattern->special_table[specialcnt];
+    struct cli_ac_special *special = pattern->ext->special_table[specialcnt];
     struct cli_alt_node *alt       = NULL;
 
     match = special->negative;
@@ -1377,19 +1401,36 @@ static int ac_backward_match_branch(const unsigned char *buffer, uint32_t bp, ui
     uint32_t filestart;
 
     /* backwards (prefix) validation, determines start */
-    if (pattern->prefix && pattern->prefix_length[0]) {
+    if (pattern->prefix_length[0]) {
         match = 1;
 
-        for (i = pp; 1; i--) {
-            AC_MATCH_CHAR(pattern->prefix[i], buffer[bp], 1);
-            if (!match)
-                return 0;
+        if (pattern->bytes8) {
+            const uint8_t *prefix8 = pattern->pattern8 - pattern->prefix_length[0];
 
-            /* needs to perform check before decrement due to unsignedness */
-            if (i == 0 || bp == 0)
-                break;
+            for (i = pp; 1; i--) {
+                if (prefix8[i] != buffer[bp])
+                    return 0;
 
-            bp--;
+                /* needs to perform check before decrement due to unsignedness */
+                if (i == 0 || bp == 0)
+                    break;
+
+                bp--;
+            }
+        } else {
+            const uint16_t *prefix = pattern->pattern - pattern->prefix_length[0];
+
+            for (i = pp; 1; i--) {
+                AC_MATCH_CHAR(prefix[i], buffer[bp], 1);
+                if (!match)
+                    return 0;
+
+                /* needs to perform check before decrement due to unsignedness */
+                if (i == 0 || bp == 0)
+                    break;
+
+                bp--;
+            }
         }
 
         *start    = bp;
@@ -1440,14 +1481,16 @@ static int ac_backward_match_branch(const unsigned char *buffer, uint32_t bp, ui
      * Compare the complete tag: negation tags share bits with
      * CLI_MATCH_IGNORE but must still be verified after a gap.
      */
-    if ((pattern->ch[0] & CLI_MATCH_METADATA) != CLI_MATCH_IGNORE) {
-        if (pattern->ch_mindist[0] + (uint32_t)1 > bp)
+    if (pattern->ext && (pattern->ext->ch[0] & CLI_MATCH_METADATA) != CLI_MATCH_IGNORE) {
+        const struct cli_ac_patt_ext *x = pattern->ext;
+
+        if (x->ch_mindist[0] + (uint32_t)1 > bp)
             return 0;
 
-        bp -= pattern->ch_mindist[0] + 1;
-        for (i = pattern->ch_mindist[0]; i <= pattern->ch_maxdist[0]; i++) {
+        bp -= x->ch_mindist[0] + 1;
+        for (i = x->ch_mindist[0]; i <= x->ch_maxdist[0]; i++) {
             match = 1;
-            AC_MATCH_CHAR(pattern->ch[0], buffer[bp], 1);
+            AC_MATCH_CHAR(x->ch[0], buffer[bp], 1);
             if (match)
                 break;
 
@@ -1474,12 +1517,21 @@ static int ac_forward_match_branch(const unsigned char *buffer, uint32_t bp, uin
     match = 1;
 
     /* forward (pattern) validation; determines end */
-    for (i = pp; i < pattern->length[0] && bp < length; i++) {
-        AC_MATCH_CHAR(pattern->pattern[i], buffer[bp], 0);
-        if (!match)
-            return 0;
+    if (pattern->bytes8) {
+        for (i = pp; i < pattern->length[0] && bp < length; i++) {
+            if (pattern->pattern8[i] != buffer[bp])
+                return 0;
 
-        bp++;
+            bp++;
+        }
+    } else {
+        for (i = pp; i < pattern->length[0] && bp < length; i++) {
+            AC_MATCH_CHAR(pattern->pattern[i], buffer[bp], 0);
+            if (!match)
+                return 0;
+
+            bp++;
+        }
     }
     *end = bp;
 
@@ -1523,15 +1575,17 @@ static int ac_forward_match_branch(const unsigned char *buffer, uint32_t bp, uin
      * Compare the complete tag: negation tags share bits with
      * CLI_MATCH_IGNORE but must still be verified after a gap.
      */
-    if ((pattern->ch[1] & CLI_MATCH_METADATA) != CLI_MATCH_IGNORE) {
-        bp += pattern->ch_mindist[1];
+    if (pattern->ext && (pattern->ext->ch[1] & CLI_MATCH_METADATA) != CLI_MATCH_IGNORE) {
+        const struct cli_ac_patt_ext *x = pattern->ext;
 
-        for (i = pattern->ch_mindist[1]; i <= pattern->ch_maxdist[1]; i++) {
+        bp += x->ch_mindist[1];
+
+        for (i = x->ch_mindist[1]; i <= x->ch_maxdist[1]; i++) {
             if (bp >= length)
                 return 0;
 
             match = 1;
-            AC_MATCH_CHAR(pattern->ch[1], buffer[bp], 0);
+            AC_MATCH_CHAR(x->ch[1], buffer[bp], 0);
             if (match)
                 break;
 
@@ -1719,12 +1773,16 @@ cl_error_t cli_ac_caloff(const struct cli_matcher *root, struct cli_ac_data *dat
         data->vinfo = &info->exeinfo.vinfo;
 
     for (i = 0; i < root->ac_reloff_num; i++) {
-        patt = root->ac_reloff[i];
+        uint32_t offdata[4];
+
+        patt       = root->ac_reloff[i];
+        offdata[0] = patt->offtype;
+        memcpy(&offdata[1], cli_ac_ext(patt)->offdata, sizeof(cli_ac_ext(patt)->offdata));
         if (!info) {
             data->offset[patt->offset_min] = CLI_OFF_NONE;
-        } else if (CL_SUCCESS != (ret = cli_caloff(NULL, info, root->type, patt->offdata, &data->offset[patt->offset_min], &data->offset[patt->offset_max]))) {
+        } else if (CL_SUCCESS != (ret = cli_caloff(NULL, info, root->type, offdata, &data->offset[patt->offset_min], &data->offset[patt->offset_max]))) {
             cli_errmsg("cli_ac_caloff: Can't calculate relative offset in signature for %s\n",
-                       patt->virname ? patt->virname : "<logical subsignature>");
+                       cli_ac_ext(patt)->virname ? cli_ac_ext(patt)->virname : "<logical subsignature>");
             return ret;
         } else if ((data->offset[patt->offset_min] != CLI_OFF_NONE) && (data->offset[patt->offset_min] + patt->length[1] > info->fsize)) {
             data->offset[patt->offset_min] = CLI_OFF_NONE;
@@ -1932,8 +1990,8 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
         id = tdb->macro_ptids[subsig_id];
 
         macropt        = root->ac_pattable[id];
-        smin           = macropt->ch_mindist[0];
-        smax           = macropt->ch_maxdist[0];
+        smin           = cli_ac_ext(macropt)->ch_mindist[0];
+        smax           = cli_ac_ext(macropt)->ch_maxdist[0];
         macro_group_id = macropt->sigid;
 
         /* start of last macro match */
@@ -1992,7 +2050,8 @@ cl_error_t cli_ac_scanbuff(
     unsigned int mode,
     cli_ctx *ctx)
 {
-    struct cli_ac_node *current;
+    const struct cli_ac_node *current, *nodes;
+    const uint32_t *trans;
     struct cli_ac_list *pattN, *ptN;
     struct cli_ac_patt *patt, *pt;
     uint32_t i, bp, exptoff[2], realoff, matchstart, matchend;
@@ -2004,7 +2063,7 @@ cl_error_t cli_ac_scanbuff(
     cl_error_t rc;
     cl_error_t ret;
 
-    if (!root->ac_root)
+    if (!root->ac_nodes_arr)
         return CL_CLEAN;
 
     if (!mdata && (root->ac_partsigs || root->ac_lsigs || root->ac_reloff_num)) {
@@ -2012,13 +2071,15 @@ cl_error_t cli_ac_scanbuff(
         return CL_ENULLARG;
     }
 
-    current = root->ac_root;
+    nodes   = root->ac_nodes_arr;
+    trans   = root->ac_trans;
+    current = &nodes[0];
 
     for (i = 0; i < length; i++) {
-        current = current->trans[buffer[i]];
+        current = &nodes[trans[current->trans + buffer[i]]];
 
         if (UNLIKELY(IS_FINAL(current))) {
-            struct cli_ac_list *faillist = current->fail->list;
+            struct cli_ac_list *faillist = nodes[current->fail].list;
             pattN                        = current->list;
             while (pattN) {
                 patt = pattN->me;
@@ -2028,14 +2089,14 @@ cl_error_t cli_ac_scanbuff(
                     continue;
                 }
                 bp = i + 1 - patt->depth;
-                if (patt->offdata[0] != CLI_OFF_VERSION && patt->offdata[0] != CLI_OFF_MACRO && !pattN->next_same && (patt->offset_min != CLI_OFF_ANY) && (!patt->sigid || patt->partno == 1)) {
+                if (patt->offtype != CLI_OFF_VERSION && patt->offtype != CLI_OFF_MACRO && !pattN->next_same && (patt->offset_min != CLI_OFF_ANY) && (!patt->sigid || patt->partno == 1)) {
                     if (patt->offset_min == CLI_OFF_NONE) {
                         pattN = pattN->next;
                         continue;
                     }
                     exptoff[0] = offset + bp - patt->prefix_length[2]; /* lower offset end */
                     exptoff[1] = offset + bp - patt->prefix_length[1]; /* higher offset end */
-                    if (patt->offdata[0] == CLI_OFF_ABSOLUTE) {
+                    if (patt->offtype == CLI_OFF_ABSOLUTE) {
                         if (patt->offset_max < exptoff[0] || patt->offset_min > exptoff[1]) {
                             pattN = pattN->next;
                             continue;
@@ -2061,22 +2122,22 @@ cl_error_t cli_ac_scanbuff(
                         }
 
                         realoff = offset + matchstart;
-                        if (pt->offdata[0] == CLI_OFF_VERSION) {
+                        if (pt->offtype == CLI_OFF_VERSION) {
                             if (false == cli_hashset_contains_maybe_noalloc(mdata->vinfo, realoff)) {
                                 ptN = ptN->next_same;
                                 continue;
                             }
                             cli_dbgmsg("cli_ac_scanbuff: VI match for offset %x\n", realoff);
-                        } else if (pt->offdata[0] == CLI_OFF_MACRO) {
-                            mdata->macro_lastmatch[patt->offdata[1]] = realoff;
-                            ptN                                      = ptN->next_same;
+                        } else if (pt->offtype == CLI_OFF_MACRO) {
+                            mdata->macro_lastmatch[cli_ac_ext(patt)->offdata[0]] = realoff;
+                            ptN                                                  = ptN->next_same;
                             continue;
                         } else if (pt->offset_min != CLI_OFF_ANY && (!pt->sigid || pt->partno == 1)) {
                             if (pt->offset_min == CLI_OFF_NONE) {
                                 ptN = ptN->next_same;
                                 continue;
                             }
-                            if (pt->offdata[0] == CLI_OFF_ABSOLUTE) {
+                            if (pt->offtype == CLI_OFF_ABSOLUTE) {
                                 if (pt->offset_max < realoff || pt->offset_min > realoff) {
                                     ptN = ptN->next_same;
                                     continue;
@@ -2131,12 +2192,12 @@ cl_error_t cli_ac_scanbuff(
                                     if (realoff < offmatrix[pt->partno - 2][j])
                                         found = 0;
 
-                                    if (found && pt->maxdist)
-                                        if (realoff - offmatrix[pt->partno - 2][j] > pt->maxdist)
+                                    if (found && cli_ac_ext(pt)->maxdist)
+                                        if (realoff - offmatrix[pt->partno - 2][j] > cli_ac_ext(pt)->maxdist)
                                             found = 0;
 
-                                    if (found && pt->mindist)
-                                        if (realoff - offmatrix[pt->partno - 2][j] < pt->mindist)
+                                    if (found && cli_ac_ext(pt)->mindist)
+                                        if (realoff - offmatrix[pt->partno - 2][j] < cli_ac_ext(pt)->mindist)
                                             found = 0;
 
                                     if (found)
@@ -2173,7 +2234,7 @@ cl_error_t cli_ac_scanbuff(
                                     if ((pt->type > type || pt->type >= CL_TYPE_SFX || pt->type == CL_TYPE_MSEXE) &&
                                         (pt->rtype == CL_TYPE_ANY || ftype == pt->rtype)) {
 
-                                        cli_dbgmsg("Matched signature for file type %s\n", pt->virname);
+                                        cli_dbgmsg("Matched signature for file type %s\n", cli_ac_ext(pt)->virname);
                                         type = pt->type;
 
                                         if (ftoffset != NULL) {
@@ -2256,8 +2317,8 @@ cl_error_t cli_ac_scanbuff(
                                             cli_errmsg("cli_ac_scanbuff: Can't allocate memory for newres %lu\n", (unsigned long)sizeof(struct cli_ac_result));
                                             return CL_EMEM;
                                         }
-                                        newres->virname    = pt->virname;
-                                        newres->customdata = pt->customdata;
+                                        newres->virname    = cli_ac_ext(pt)->virname;
+                                        newres->customdata = cli_ac_ext(pt)->customdata;
                                         newres->next       = *res;
                                         newres->offset     = (off_t)offmatrix[pt->parts - 1][1];
                                         *res               = newres;
@@ -2266,15 +2327,15 @@ cl_error_t cli_ac_scanbuff(
                                         continue;
                                     } else {
                                         if (ctx && SCAN_ALLMATCHES) {
-                                            ret = cli_append_virus(ctx, (const char *)pt->virname);
+                                            ret = cli_append_virus(ctx, (const char *)cli_ac_ext(pt)->virname);
                                             if (ret == CL_VIRUS) {
                                                 viruses_found = 1;
                                             }
                                         }
                                         if (virname)
-                                            *virname = pt->virname;
+                                            *virname = cli_ac_ext(pt)->virname;
                                         if (customdata)
-                                            *customdata = pt->customdata;
+                                            *customdata = cli_ac_ext(pt)->customdata;
                                         if (!ctx || !SCAN_ALLMATCHES)
                                             return CL_VIRUS;
                                         ptN = ptN->next_same;
@@ -2291,7 +2352,7 @@ cl_error_t cli_ac_scanbuff(
                                 if ((pt->type > type || pt->type >= CL_TYPE_SFX || pt->type == CL_TYPE_MSEXE) &&
                                     (pt->rtype == CL_TYPE_ANY || ftype == pt->rtype)) {
 
-                                    cli_dbgmsg("Matched signature for file type %s at %u\n", pt->virname, realoff);
+                                    cli_dbgmsg("Matched signature for file type %s at %u\n", cli_ac_ext(pt)->virname, realoff);
                                     type = pt->type;
 
                                     if (ftoffset != NULL) {
@@ -2363,8 +2424,8 @@ cl_error_t cli_ac_scanbuff(
                                         cli_errmsg("cli_ac_scanbuff: Can't allocate memory for newres %lu\n", (unsigned long)sizeof(struct cli_ac_result));
                                         return CL_EMEM;
                                     }
-                                    newres->virname    = pt->virname;
-                                    newres->customdata = pt->customdata;
+                                    newres->virname    = cli_ac_ext(pt)->virname;
+                                    newres->customdata = cli_ac_ext(pt)->customdata;
                                     newres->offset     = (off_t)realoff;
                                     newres->next       = *res;
                                     *res               = newres;
@@ -2373,17 +2434,17 @@ cl_error_t cli_ac_scanbuff(
                                     continue;
                                 } else {
                                     if (ctx && SCAN_ALLMATCHES) {
-                                        ret = cli_append_virus(ctx, (const char *)pt->virname);
+                                        ret = cli_append_virus(ctx, (const char *)cli_ac_ext(pt)->virname);
                                         if (ret == CL_VIRUS) {
                                             viruses_found = 1;
                                         }
                                     }
 
                                     if (virname)
-                                        *virname = pt->virname;
+                                        *virname = cli_ac_ext(pt)->virname;
 
                                     if (customdata)
-                                        *customdata = pt->customdata;
+                                        *customdata = cli_ac_ext(pt)->customdata;
 
                                     if (!ctx || !SCAN_ALLMATCHES)
                                         return CL_VIRUS;
@@ -2849,6 +2910,35 @@ inline static int ac_special_altstr(const char *hexpr, uint8_t sigopts, struct c
 }
 
 /* FIXME: clean up the code */
+/* Store a pattern made only of exact bytes (no wildcards, nibbles, negations,
+ * alternatives or nocase symbols) as bytes instead of 16-bit symbols. */
+static cl_error_t ac_patt_to_bytes(struct cli_matcher *root, struct cli_ac_patt *patt)
+{
+    const uint16_t *src = cli_ac_patt_storage(patt);
+    size_t off          = patt->prefix_length[0];
+    size_t n            = off + patt->length[0], i;
+    uint8_t *bytes;
+
+    if (patt->bytes8 || cli_ac_ext(patt)->special || !n)
+        return CL_SUCCESS;
+    for (i = 0; i < n; i++)
+        if ((src[i] & CLI_MATCH_METADATA) != CLI_MATCH_CHAR)
+            return CL_SUCCESS;
+
+    bytes = MPOOL_MALLOC(root->mempool, n);
+    if (!bytes) {
+        cli_errmsg("cli_ac_addsig: Can't allocate memory for pattern\n");
+        return CL_EMEM;
+    }
+    for (i = 0; i < n; i++)
+        bytes[i] = (uint8_t)src[i];
+
+    MPOOL_FREE(root->mempool, (void *)src);
+    patt->pattern8 = bytes + off;
+    patt->bytes8   = 1;
+    return CL_SUCCESS;
+}
+
 cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const char *hexsig, uint8_t sigopts, uint32_t sigid, uint16_t parts, uint16_t partno, uint16_t rtype, uint16_t type, uint32_t mindist, uint32_t maxdist, const char *offset, const uint32_t *lsigid, unsigned int options)
 {
     struct cli_ac_patt *new;
@@ -2858,7 +2948,8 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
     uint8_t wprefix = 0, zprefix = 1, plen = 0, nzplen = 0;
     struct cli_ac_special *newspecial, **newtable;
     int ret, error = CL_SUCCESS;
-    char *virname_copy = NULL;
+    char *virname_copy  = NULL;
+    uint32_t offdata[4] = {0, 0, 0, 0};
 
     if (!root) {
         cli_errmsg("cli_ac_addsig: root == NULL\n");
@@ -2873,16 +2964,20 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
     if ((new = (struct cli_ac_patt *)MPOOL_CALLOC(root->mempool, 1, sizeof(struct cli_ac_patt))) == NULL)
         return CL_EMEM;
 
-    new->rtype      = rtype;
-    new->type       = type;
-    new->sigid      = sigid;
-    new->parts      = parts;
-    new->partno     = partno;
-    new->mindist    = mindist;
-    new->maxdist    = maxdist;
-    new->customdata = NULL;
-    new->ch[0] |= CLI_MATCH_IGNORE;
-    new->ch[1] |= CLI_MATCH_IGNORE;
+    new->rtype  = rtype;
+    new->type   = type;
+    new->sigid  = sigid;
+    new->parts  = parts;
+    new->partno = partno;
+    if (mindist || maxdist) {
+        if (!cli_ac_patt_ext(root->mempool, new)) {
+            MPOOL_FREE(root->mempool, new->ext);
+            MPOOL_FREE(root->mempool, new);
+            return CL_EMEM;
+        }
+        new->ext->mindist = mindist;
+        new->ext->maxdist = maxdist;
+    }
     if (lsigid) {
         new->lsigid[0] = 1;
         memcpy(&new->lsigid[1], lsigid, 2 * sizeof(uint32_t));
@@ -2890,6 +2985,7 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
 
     if (strchr(hexsig, '[')) {
         if (!(hexcpy = cli_safer_strdup(hexsig))) {
+            MPOOL_FREE(root->mempool, new->ext);
             MPOOL_FREE(root->mempool, new);
             return CL_EMEM;
         }
@@ -2939,14 +3035,19 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
                     break;
                 }
 
+                if (!cli_ac_patt_ext(root->mempool, new)) {
+                    free(dec);
+                    error = CL_EMEM;
+                    break;
+                }
                 if ((sigopts & ACPATT_OPTION_NOCASE) && ((*dec & CLI_MATCH_METADATA) == CLI_MATCH_CHAR))
-                    new->ch[i] = CLI_NOCASE(*dec) | CLI_MATCH_NOCASE;
+                    new->ext->ch[i] = CLI_NOCASE(*dec) | CLI_MATCH_NOCASE;
                 else
-                    new->ch[i] = *dec;
+                    new->ext->ch[i] = *dec;
                 free(dec);
-                new->ch_mindist[i] = n1;
-                new->ch_maxdist[i] = n2;
-                hex                = pt2;
+                new->ext->ch_mindist[i] = n1;
+                new->ext->ch_maxdist[i] = n2;
+                hex                     = pt2;
             } else if (strlen(pt2) == 2 || strlen(pt2) == 3) {
                 i   = 1;
                 dec = cli_hex2ui_len(pt2, &decoded_len);
@@ -2956,13 +3057,18 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
                     break;
                 }
 
+                if (!cli_ac_patt_ext(root->mempool, new)) {
+                    free(dec);
+                    error = CL_EMEM;
+                    break;
+                }
                 if ((sigopts & ACPATT_OPTION_NOCASE) && ((*dec & CLI_MATCH_METADATA) == CLI_MATCH_CHAR))
-                    new->ch[i] = CLI_NOCASE(*dec) | CLI_MATCH_NOCASE;
+                    new->ext->ch[i] = CLI_NOCASE(*dec) | CLI_MATCH_NOCASE;
                 else
-                    new->ch[i] = *dec;
+                    new->ext->ch[i] = *dec;
                 free(dec);
-                new->ch_mindist[i] = n1;
-                new->ch_maxdist[i] = n2;
+                new->ext->ch_mindist[i] = n1;
+                new->ext->ch_maxdist[i] = n2;
             } else {
                 error = CL_EMALFDB;
                 break;
@@ -2971,6 +3077,7 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
 
         if (error) {
             free(hexcpy);
+            MPOOL_FREE(root->mempool, new->ext);
             MPOOL_FREE(root->mempool, new);
             return error;
         }
@@ -2978,6 +3085,7 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
         hex = cli_safer_strdup(hex);
         free(hexcpy);
         if (!hex) {
+            MPOOL_FREE(root->mempool, new->ext);
             MPOOL_FREE(root->mempool, new);
             return CL_EMEM;
         }
@@ -2991,12 +3099,14 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
         if (hex) {
             hexcpy = hex;
         } else if (!(hexcpy = cli_safer_strdup(hexsig))) {
+            MPOOL_FREE(root->mempool, new->ext);
             MPOOL_FREE(root->mempool, new);
             return CL_EMEM;
         }
 
         hexnewsz = strlen(hexsig) + 1;
         if (!(hexnew = (char *)calloc(1, hexnewsz))) {
+            MPOOL_FREE(root->mempool, new->ext);
             MPOOL_FREE(root->mempool, new);
             free(hexcpy);
             return CL_EMEM;
@@ -3098,17 +3208,22 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
                 }
             }
             cli_strlcat(hexnew, "()", hexnewsz);
-            new->special++;
-            newtable = (struct cli_ac_special **)MPOOL_REALLOC(root->mempool, new->special_table, new->special * sizeof(struct cli_ac_special *));
+            if (!cli_ac_patt_ext(root->mempool, new)) {
+                MPOOL_FREE(root->mempool, newspecial);
+                error = CL_EMEM;
+                break;
+            }
+            new->ext->special++;
+            newtable = (struct cli_ac_special **)MPOOL_REALLOC(root->mempool, new->ext->special_table, new->ext->special * sizeof(struct cli_ac_special *));
             if (!newtable) {
-                new->special--;
+                new->ext->special--;
                 MPOOL_FREE(root->mempool, newspecial);
                 cli_errmsg("cli_ac_addsig: Can't realloc new->special_table\n");
                 error = CL_EMEM;
                 break;
             }
-            newtable[new->special - 1] = newspecial;
-            new->special_table         = newtable;
+            newtable[new->ext->special - 1] = newspecial;
+            new->ext->special_table         = newtable;
 
             if (!strcmp(pt, "B")) {
                 newspecial->type = AC_SPECIAL_BOUNDARY;
@@ -3132,9 +3247,10 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
 
         if (error) {
             free(hex);
-            if (new->special) {
+            if (new->ext) {
                 mpool_ac_free_special(root->mempool, new);
             }
+            MPOOL_FREE(root->mempool, new->ext);
             MPOOL_FREE(root->mempool, new);
             return error;
         }
@@ -3145,19 +3261,21 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
      */
     new->pattern = CLI_MPOOL_HEX2UI_LEN(root->mempool, hex ? hex : hexsig, &decoded_len);
     if (new->pattern == NULL) {
-        if (new->special)
+        if (new->ext)
             mpool_ac_free_special(root->mempool, new);
 
+        MPOOL_FREE(root->mempool, new->ext);
         MPOOL_FREE(root->mempool, new);
         free(hex);
         return CL_EMALFDB;
     }
 
     if (decoded_len > UINT16_MAX) {
-        if (new->special)
+        if (new->ext)
             mpool_ac_free_special(root->mempool, new);
 
         MPOOL_FREE(root->mempool, new->pattern);
+        MPOOL_FREE(root->mempool, new->ext);
         MPOOL_FREE(root->mempool, new);
         free(hex);
         return CL_EMALFDB;
@@ -3166,10 +3284,11 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
     new->length[0] = (uint16_t)decoded_len;
     if (new->length[0] < root->ac_mindepth) {
         cli_errmsg("cli_ac_addsig: Subpattern in signature is shorter than the minimum depth of the AC trie. (%u < %u)\n", new->length[0], root->ac_mindepth);
-        if (new->special)
+        if (new->ext)
             mpool_ac_free_special(root->mempool, new);
 
         MPOOL_FREE(root->mempool, new->pattern);
+        MPOOL_FREE(root->mempool, new->ext);
         MPOOL_FREE(root->mempool, new);
         free(hex);
         return CL_EMALFDB;
@@ -3179,8 +3298,8 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
         uint16_t metadata = new->pattern[i] & CLI_MATCH_METADATA;
 
         if (metadata == CLI_MATCH_SPECIAL) {
-            new->length[1] += new->special_table[j]->len[0];
-            new->length[2] += new->special_table[j]->len[1];
+            new->length[1] += new->ext->special_table[j]->len[0];
+            new->length[2] += new->ext->special_table[j]->len[1];
             j++;
         } else {
             new->length[1]++;
@@ -3202,10 +3321,8 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
 
     /* TODO - sigopts affect on filters? */
     if (root->filter) {
-        /* so that we can show meaningful messages */
-        new->virname = (char *)virname;
-        ret          = filter_add_acpatt(root->filter, new);
-        new->virname = NULL;
+        /* virname is passed so that we can show meaningful messages */
+        ret = filter_add_acpatt(root->filter, new, virname);
 
         if (ret == -1) {
             cli_warnmsg("cli_ac_addsig: cannot use filter for trie\n");
@@ -3305,6 +3422,7 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
             cli_errmsg("cli_ac_addsig: Can't find a static subpattern of length %u\n", root->ac_mindepth);
             mpool_ac_free_special(root->mempool, new);
             MPOOL_FREE(root->mempool, new->pattern);
+            MPOOL_FREE(root->mempool, new->ext);
             MPOOL_FREE(root->mempool, new);
             return CL_EMALFDB;
         }
@@ -3328,39 +3446,70 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
          */
         virname_copy = CLI_MPOOL_VIRNAME(root->mempool, virname, options & CL_DB_OFFICIAL);
         if (NULL == virname_copy) {
-            MPOOL_FREE(root->mempool, new->prefix ? new->prefix : new->pattern);
+            MPOOL_FREE(root->mempool, cli_ac_patt_storage(new));
             mpool_ac_free_special(root->mempool, new);
+            MPOOL_FREE(root->mempool, new->ext);
             MPOOL_FREE(root->mempool, new);
             return CL_EMEM;
         }
 
-        new->virname = virname_copy;
+        if (!cli_ac_patt_ext(root->mempool, new)) {
+            MPOOL_FREE(root->mempool, virname_copy);
+            MPOOL_FREE(root->mempool, cli_ac_patt_storage(new));
+            mpool_ac_free_special(root->mempool, new);
+            MPOOL_FREE(root->mempool, new->ext);
+            MPOOL_FREE(root->mempool, new);
+            return CL_EMEM;
+        }
+        new->ext->virname = virname_copy;
     }
 
-    ret = cli_caloff(offset, NULL, root->type, new->offdata, &new->offset_min, &new->offset_max);
+    ret = cli_caloff(offset, NULL, root->type, offdata, &new->offset_min, &new->offset_max);
+    if (ret == CL_SUCCESS) {
+        new->offtype = offdata[0];
+        if (offdata[1] || offdata[2] || offdata[3]) {
+            if (!cli_ac_patt_ext(root->mempool, new))
+                ret = CL_EMEM;
+            else
+                memcpy(new->ext->offdata, &offdata[1], sizeof(new->ext->offdata));
+        }
+    }
     if (ret != CL_SUCCESS) {
-        MPOOL_FREE(root->mempool, new->prefix ? new->prefix : new->pattern);
+        MPOOL_FREE(root->mempool, cli_ac_patt_storage(new));
         mpool_ac_free_special(root->mempool, new);
         if (virname_copy) {
             MPOOL_FREE(root->mempool, virname_copy);
         }
+        MPOOL_FREE(root->mempool, new->ext);
+        MPOOL_FREE(root->mempool, new);
+        return ret;
+    }
+
+    if ((ret = ac_patt_to_bytes(root, new))) {
+        MPOOL_FREE(root->mempool, cli_ac_patt_storage(new));
+        if (virname_copy) {
+            MPOOL_FREE(root->mempool, virname_copy);
+        }
+        mpool_ac_free_special(root->mempool, new);
+        MPOOL_FREE(root->mempool, new->ext);
         MPOOL_FREE(root->mempool, new);
         return ret;
     }
 
     if ((ret = cli_ac_addpatt(root, new))) {
-        MPOOL_FREE(root->mempool, new->prefix ? new->prefix : new->pattern);
+        MPOOL_FREE(root->mempool, cli_ac_patt_storage(new));
         if (virname_copy) {
             MPOOL_FREE(root->mempool, virname_copy);
         }
         mpool_ac_free_special(root->mempool, new);
+        MPOOL_FREE(root->mempool, new->ext);
         MPOOL_FREE(root->mempool, new);
         return ret;
     }
 
-    if ((new->offdata[0] != CLI_OFF_ANY) &&
-        (new->offdata[0] != CLI_OFF_ABSOLUTE) &&
-        (new->offdata[0] != CLI_OFF_MACRO)) {
+    if ((new->offtype != CLI_OFF_ANY) &&
+        (new->offtype != CLI_OFF_ABSOLUTE) &&
+        (new->offtype != CLI_OFF_MACRO)) {
 
         root->ac_reloff = (struct cli_ac_patt **)MPOOL_REALLOC2(root->mempool, root->ac_reloff, (root->ac_reloff_num + 1) * sizeof(struct cli_ac_patt *));
         if (!root->ac_reloff) {

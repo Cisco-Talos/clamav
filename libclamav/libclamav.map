@@ -188,6 +188,17 @@ CLAMAV_PRIVATE {
     cli_bm_init;
     cli_bm_scanbuff;
     cli_bm_free;
+    cli_ac_patt_ext;
+    cli_ac_patt_ext_default;
+    hm_addhash_str;
+    cli_hm_scan;
+    cli_hm_scan_wild;
+    cli_hm_have_size;
+    cli_hm_have_wild;
+    cli_hm_have_any;
+    cli_fuse8_build;
+    cli_fuse8_contain;
+    cli_fuse8_free;
     cli_initroots;
     cli_scan_buff;
     cli_scan_fmap;

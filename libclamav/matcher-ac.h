@@ -87,41 +87,108 @@ struct cli_ac_special {
     uint16_t type, negative;
 };
 
-struct cli_ac_patt {
-    uint16_t *pattern, *prefix, length[3], prefix_length[3];
-    uint32_t mindist, maxdist;
-    uint32_t sigid;
-    uint32_t lsigid[3];
-    uint16_t ch[2];
+/* Fields that only a few patterns need. A pattern without one (ext == NULL)
+ * has the values of cli_ac_patt_ext_default: no virname, customdata or
+ * specials, mindist = maxdist = 0, offdata[1..3] = 0, no character anchors
+ * (ch[] = CLI_MATCH_IGNORE). */
+struct cli_ac_patt_ext {
     char *virname;
     void *customdata;
+    struct cli_ac_special **special_table;
+    uint32_t mindist, maxdist;
+    uint32_t offdata[3]; /* offset data following the offset type (offdata[1..3] of cli_caloff()) */
+    uint16_t ch[2];
     uint16_t ch_mindist[2];
     uint16_t ch_maxdist[2];
-    uint16_t parts, partno, special, special_pattern;
-    struct cli_ac_special **special_table;
+    uint16_t special;
+};
+
+extern const struct cli_ac_patt_ext cli_ac_patt_ext_default;
+
+struct cli_ac_patt {
+    /* Pattern symbols: 16-bit values (byte | CLI_MATCH_* metadata), or plain
+     * bytes in pattern8 when bytes8 is set. cli_ac_addsig() stores patterns
+     * made only of CLI_MATCH_CHAR symbols as bytes. The prefix (the symbols
+     * that are matched backwards) is stored right before the pattern:
+     * prefix_length[0] symbols at pattern - prefix_length[0]. Use
+     * cli_ac_patt_sym() to read a symbol in either form. */
+    union {
+        uint16_t *pattern;
+        uint8_t *pattern8;
+    };
+    struct cli_ac_patt_ext *ext;
+    uint32_t sigid;
+    uint32_t lsigid[3];
+    uint32_t offtype; /* offset type (offdata[0] of cli_caloff()) */
+    uint32_t offset_min, offset_max;
+    uint16_t length[3], prefix_length[3];
+    uint16_t parts, partno, special_pattern;
     uint16_t rtype, type;
-    uint32_t offdata[4], offset_min, offset_max;
-    uint32_t boundary;
+    uint16_t boundary;
     uint8_t depth;
     uint8_t sigopts;
+    uint8_t bytes8;
 };
+
+static inline const struct cli_ac_patt_ext *cli_ac_ext(const struct cli_ac_patt *patt)
+{
+    return patt->ext ? patt->ext : &cli_ac_patt_ext_default;
+}
+
+/* The writable extension of a pattern, allocated on first use. */
+struct cli_ac_patt_ext *cli_ac_patt_ext(void *mempool, struct cli_ac_patt *patt);
+
+/* Symbol i of the pattern (prefix = 0) or of the prefix (prefix = 1). */
+static inline uint16_t cli_ac_patt_sym(const struct cli_ac_patt *patt, int prefix, size_t i)
+{
+    size_t off = prefix ? patt->prefix_length[0] : 0;
+
+    if (patt->bytes8)
+        return (patt->pattern8 - off)[i];
+    return (patt->pattern - off)[i];
+}
+
+/* The allocation that holds the prefix and the pattern. */
+static inline void *cli_ac_patt_storage(const struct cli_ac_patt *patt)
+{
+    if (patt->bytes8)
+        return patt->pattern8 - patt->prefix_length[0];
+    return patt->pattern - patt->prefix_length[0];
+}
 
 struct cli_ac_list {
     struct cli_ac_patt *me;
     union {
-        struct cli_ac_node *node;
+        uint32_t node; /* while building: index of the owning node */
         struct cli_ac_list *next;
     };
     struct cli_ac_list *next_same;
 };
 
-struct cli_ac_node {
-    struct cli_ac_list *list;
-    struct cli_ac_node **trans, *fail;
+/* Match list entries are allocated in blocks, not one by one. Blocks start
+ * small and grow to AC_LIST_BLOCK_MAX entries. */
+#define AC_LIST_BLOCK_MIN 32
+#define AC_LIST_BLOCK_MAX 8192
+struct cli_ac_list_block {
+    struct cli_ac_list_block *next;
+    uint32_t used, capacity;
+    struct cli_ac_list lists[];
 };
 
-#define IS_LEAF(node) (!node->trans)
-#define IS_FINAL(node) (!!node->list)
+/* Trie nodes live in one array per matcher (root->ac_nodes_arr, node 0 is the
+ * root) and refer to each other by index. Every non-leaf node owns 256
+ * transitions in root->ac_trans, starting at index node->trans. After
+ * cli_ac_buildtrie() the transitions form a complete automaton: each entry
+ * is the index of the next node. */
+#define AC_NO_NODE 0xffffffffu
+struct cli_ac_node {
+    struct cli_ac_list *list;
+    uint32_t trans; /* first of the node's 256 transitions, AC_NO_NODE for leaves */
+    uint32_t fail;  /* index of the fail node, AC_NO_NODE for the root */
+};
+
+#define IS_LEAF(node) ((node)->trans == AC_NO_NODE)
+#define IS_FINAL(node) (!!(node)->list)
 
 struct cli_ac_result {
     const char *virname;
