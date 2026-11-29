@@ -297,9 +297,9 @@ START_TEST(test_ac_repeated_prefix_does_not_shift_to_repeated_window)
     ck_assert_ptr_nonnull(pattern);
     ck_assert_uint_eq(pattern->prefix_length[0], 2);
     ck_assert_uint_eq(pattern->depth, CLI_DEFAULT_AC_MAXDEPTH);
-    ck_assert_uint_eq(pattern->pattern[0] & 0xff, 0xff);
-    ck_assert_uint_eq(pattern->pattern[1] & 0xff, 0x00);
-    ck_assert_uint_eq(pattern->pattern[2] & 0xff, 0x00);
+    ck_assert_uint_eq(cli_ac_patt_sym(pattern, 0, 0) & 0xff, 0xff);
+    ck_assert_uint_eq(cli_ac_patt_sym(pattern, 0, 1) & 0xff, 0x00);
+    ck_assert_uint_eq(cli_ac_patt_sym(pattern, 0, 2) & 0xff, 0x00);
 
     status = cli_ac_buildtrie(root);
     ck_assert_msg(status == CL_SUCCESS, "cli_ac_buildtrie() failed");

@@ -138,6 +138,29 @@ static inline int insert_list(struct cli_matcher *root, struct cli_ac_patt *patt
         if (uia > uib) return +1;  \
     } while (0)
 
+/* Compare n symbols of the patterns (prefix = 0) or prefixes (prefix = 1) of
+ * a and b, ordered as memcmp() orders their 16-bit representations. */
+static int ac_symcmp(const struct cli_ac_patt *a, const struct cli_ac_patt *b, int prefix, size_t n)
+{
+    size_t i;
+
+    if (!a->bytes8 && !b->bytes8)
+        return memcmp(prefix ? a->prefix : a->pattern, prefix ? b->prefix : b->pattern, n * sizeof(uint16_t));
+    if (a->bytes8 && b->bytes8) /* the high byte of every symbol is 0 */
+        return memcmp(prefix ? a->prefix8 : a->pattern8, prefix ? b->prefix8 : b->pattern8, n);
+
+    for (i = 0; i < n; i++) {
+        uint16_t sa = cli_ac_patt_sym(a, prefix, i), sb = cli_ac_patt_sym(b, prefix, i);
+        int res;
+
+        if (sa == sb)
+            continue;
+        res = memcmp(&sa, &sb, sizeof(sa));
+        return res;
+    }
+    return 0;
+}
+
 static int patt_cmp_fn(const struct cli_ac_patt *a, const struct cli_ac_patt *b)
 {
     unsigned int i;
@@ -154,13 +177,13 @@ static int patt_cmp_fn(const struct cli_ac_patt *a, const struct cli_ac_patt *b)
      * is zero, so don't call memcmp if the length is zero.
      */
     if (a->length[0] > 0) {
-        res = memcmp(a->pattern, b->pattern, a->length[0] * sizeof(uint16_t));
+        res = ac_symcmp(a, b, 0, a->length[0]);
         if (res) {
             return res;
         }
     }
     if (a->prefix_length[0] > 0) {
-        res = memcmp(a->prefix, b->prefix, a->prefix_length[0] * sizeof(uint16_t));
+        res = ac_symcmp(a, b, 1, a->prefix_length[0]);
         if (res) {
             return res;
         }
@@ -564,27 +587,27 @@ static int cli_ac_addpatt_recursive(struct cli_matcher *root, struct cli_ac_patt
     /* if pattern is nocase, we need to enumerate all the combinations if applicable
      * it's why this function was re-written to be recursive
      */
-    if ((pattern->sigopts & ACPATT_OPTION_NOCASE) && (pattern->pattern[i] & 0xff) < 0x80 && isalpha((unsigned char)(pattern->pattern[i] & 0xff))) {
-        next = pt->trans[CLI_NOCASEI((unsigned char)(pattern->pattern[i] & 0xff))];
+    if ((pattern->sigopts & ACPATT_OPTION_NOCASE) && (cli_ac_patt_sym(pattern, 0, i) & 0xff) < 0x80 && isalpha((unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff))) {
+        next = pt->trans[CLI_NOCASEI((unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff))];
         if (!next)
             next = add_new_node(root, i, len);
         if (!next)
             return CL_EMEM;
         else
-            pt->trans[CLI_NOCASEI((unsigned char)(pattern->pattern[i] & 0xff))] = next;
+            pt->trans[CLI_NOCASEI((unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff))] = next;
 
         if ((ret = cli_ac_addpatt_recursive(root, pattern, next, i + 1, len)) != CL_SUCCESS)
             return ret;
     }
 
     /* normal transition, also enumerates the 'normal' nocase */
-    next = pt->trans[(unsigned char)(pattern->pattern[i] & 0xff)];
+    next = pt->trans[(unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff)];
     if (!next)
         next = add_new_node(root, i, len);
     if (!next)
         return CL_EMEM;
     else
-        pt->trans[(unsigned char)(pattern->pattern[i] & 0xff)] = next;
+        pt->trans[(unsigned char)(cli_ac_patt_sym(pattern, 0, i) & 0xff)] = next;
 
     return cli_ac_addpatt_recursive(root, pattern, next, i + 1, len);
 }
@@ -596,7 +619,7 @@ cl_error_t cli_ac_addpatt(struct cli_matcher *root, struct cli_ac_patt *pattern)
     uint16_t i;
 
     for (i = 0; i < len; i++) {
-        if (pattern->pattern[i] & CLI_MATCH_WILDCARD) {
+        if (cli_ac_patt_sym(pattern, 0, i) & CLI_MATCH_WILDCARD) {
             len = i;
             break;
         }
@@ -1403,16 +1426,29 @@ static int ac_backward_match_branch(const unsigned char *buffer, uint32_t bp, ui
     if (pattern->prefix && pattern->prefix_length[0]) {
         match = 1;
 
-        for (i = pp; 1; i--) {
-            AC_MATCH_CHAR(pattern->prefix[i], buffer[bp], 1);
-            if (!match)
-                return 0;
+        if (pattern->bytes8) {
+            for (i = pp; 1; i--) {
+                if (pattern->prefix8[i] != buffer[bp])
+                    return 0;
 
-            /* needs to perform check before decrement due to unsignedness */
-            if (i == 0 || bp == 0)
-                break;
+                /* needs to perform check before decrement due to unsignedness */
+                if (i == 0 || bp == 0)
+                    break;
 
-            bp--;
+                bp--;
+            }
+        } else {
+            for (i = pp; 1; i--) {
+                AC_MATCH_CHAR(pattern->prefix[i], buffer[bp], 1);
+                if (!match)
+                    return 0;
+
+                /* needs to perform check before decrement due to unsignedness */
+                if (i == 0 || bp == 0)
+                    break;
+
+                bp--;
+            }
         }
 
         *start    = bp;
@@ -1497,12 +1533,21 @@ static int ac_forward_match_branch(const unsigned char *buffer, uint32_t bp, uin
     match = 1;
 
     /* forward (pattern) validation; determines end */
-    for (i = pp; i < pattern->length[0] && bp < length; i++) {
-        AC_MATCH_CHAR(pattern->pattern[i], buffer[bp], 0);
-        if (!match)
-            return 0;
+    if (pattern->bytes8) {
+        for (i = pp; i < pattern->length[0] && bp < length; i++) {
+            if (pattern->pattern8[i] != buffer[bp])
+                return 0;
 
-        bp++;
+            bp++;
+        }
+    } else {
+        for (i = pp; i < pattern->length[0] && bp < length; i++) {
+            AC_MATCH_CHAR(pattern->pattern[i], buffer[bp], 0);
+            if (!match)
+                return 0;
+
+            bp++;
+        }
     }
     *end = bp;
 
@@ -2872,6 +2917,38 @@ inline static int ac_special_altstr(const char *hexpr, uint8_t sigopts, struct c
 }
 
 /* FIXME: clean up the code */
+/* Store a pattern made only of exact bytes (no wildcards, nibbles, negations,
+ * alternatives or nocase symbols) as bytes instead of 16-bit symbols. */
+static cl_error_t ac_patt_to_bytes(struct cli_matcher *root, struct cli_ac_patt *patt)
+{
+    const uint16_t *src = patt->prefix ? patt->prefix : patt->pattern;
+    size_t off          = patt->prefix ? (size_t)(patt->pattern - patt->prefix) : 0;
+    size_t n            = off + patt->length[0], i;
+    uint8_t *bytes;
+
+    if (patt->bytes8 || patt->special || !n)
+        return CL_SUCCESS;
+    for (i = 0; i < n; i++)
+        if ((src[i] & CLI_MATCH_METADATA) != CLI_MATCH_CHAR)
+            return CL_SUCCESS;
+
+    bytes = MPOOL_MALLOC(root->mempool, n);
+    if (!bytes) {
+        cli_errmsg("cli_ac_addsig: Can't allocate memory for pattern\n");
+        return CL_EMEM;
+    }
+    for (i = 0; i < n; i++)
+        bytes[i] = (uint8_t)src[i];
+
+    MPOOL_FREE(root->mempool, (void *)src);
+    if (patt->prefix) {
+        patt->prefix8 = bytes;
+    }
+    patt->pattern8 = bytes + off;
+    patt->bytes8   = 1;
+    return CL_SUCCESS;
+}
+
 cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const char *hexsig, uint8_t sigopts, uint32_t sigid, uint16_t parts, uint16_t partno, uint16_t rtype, uint16_t type, uint32_t mindist, uint32_t maxdist, const char *offset, const uint32_t *lsigid, unsigned int options)
 {
     struct cli_ac_patt *new;
@@ -3367,6 +3444,16 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
         if (virname_copy) {
             MPOOL_FREE(root->mempool, virname_copy);
         }
+        MPOOL_FREE(root->mempool, new);
+        return ret;
+    }
+
+    if ((ret = ac_patt_to_bytes(root, new))) {
+        MPOOL_FREE(root->mempool, new->prefix ? new->prefix : new->pattern);
+        if (virname_copy) {
+            MPOOL_FREE(root->mempool, virname_copy);
+        }
+        mpool_ac_free_special(root->mempool, new);
         MPOOL_FREE(root->mempool, new);
         return ret;
     }

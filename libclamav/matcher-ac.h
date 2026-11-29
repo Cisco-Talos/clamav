@@ -88,7 +88,19 @@ struct cli_ac_special {
 };
 
 struct cli_ac_patt {
-    uint16_t *pattern, *prefix, length[3], prefix_length[3];
+    /* Pattern symbols: 16-bit values (byte | CLI_MATCH_* metadata), or plain
+     * bytes in pattern8/prefix8 when bytes8 is set. cli_ac_addsig() stores
+     * patterns made only of CLI_MATCH_CHAR symbols as bytes. Use
+     * cli_ac_patt_sym() to read a symbol in either form. */
+    union {
+        uint16_t *pattern;
+        uint8_t *pattern8;
+    };
+    union {
+        uint16_t *prefix;
+        uint8_t *prefix8;
+    };
+    uint16_t length[3], prefix_length[3];
     uint32_t mindist, maxdist;
     uint32_t sigid;
     uint32_t lsigid[3];
@@ -104,7 +116,16 @@ struct cli_ac_patt {
     uint32_t boundary;
     uint8_t depth;
     uint8_t sigopts;
+    uint8_t bytes8;
 };
+
+/* Symbol i of the pattern (prefix = 0) or of the prefix (prefix = 1). */
+static inline uint16_t cli_ac_patt_sym(const struct cli_ac_patt *patt, int prefix, size_t i)
+{
+    if (patt->bytes8)
+        return prefix ? patt->prefix8[i] : patt->pattern8[i];
+    return prefix ? patt->prefix[i] : patt->pattern[i];
+}
 
 struct cli_ac_list {
     struct cli_ac_patt *me;
