@@ -224,7 +224,7 @@ START_TEST(test_ac_logical_pattern_does_not_keep_borrowed_virname)
     ck_assert_uint_eq(root->ac_patterns, 1);
     ck_assert_msg(root->ac_pattable[0]->lsigid[0] == 1,
                   "pattern was not recorded as a logical subsignature");
-    ck_assert_ptr_null(root->ac_pattable[0]->virname);
+    ck_assert_ptr_null(cli_ac_ext(root->ac_pattable[0])->virname);
 }
 END_TEST
 
@@ -345,15 +345,15 @@ START_TEST(test_ac_native_hex_negation_representation)
     ck_assert_uint_eq(root->ac_patterns, 1);
 
     pattern = root->ac_pattable[0];
-    tokens  = pattern->prefix ? pattern->prefix : pattern->pattern;
+    tokens  = cli_ac_patt_storage(pattern);
 
     /*
      * Each negation must remain one matcher unit and must not allocate the
      * special-alternate representation used by !(...).
      */
     ck_assert_uint_eq(pattern->prefix_length[0] + pattern->length[0], 7);
-    ck_assert_uint_eq(pattern->special, 0);
-    ck_assert_ptr_null(pattern->special_table);
+    ck_assert_uint_eq(cli_ac_ext(pattern)->special, 0);
+    ck_assert_ptr_null(cli_ac_ext(pattern)->special_table);
     ck_assert_uint_eq(tokens[2] & CLI_MATCH_METADATA, CLI_MATCH_NOT_BYTE);
     ck_assert_uint_eq(tokens[3] & CLI_MATCH_METADATA, CLI_MATCH_NOT_NIBBLE_LOW);
     ck_assert_uint_eq(tokens[4] & CLI_MATCH_METADATA, CLI_MATCH_NOT_NIBBLE_HIGH);

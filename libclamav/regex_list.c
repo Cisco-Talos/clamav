@@ -710,12 +710,9 @@ static cl_error_t add_newsuffix(struct regex_matcher *matcher, struct regex_list
     new->sigid      = 0;
     new->parts      = 0;
     new->partno     = 0;
-    new->mindist    = 0;
-    new->maxdist    = 0;
     new->offset_min = CLI_OFF_ANY;
     new->length[0]  = (uint16_t)len;
 
-    new->ch[0] = new->ch[1] |= CLI_MATCH_IGNORE;
     if (new->length[0] > root->maxpatlen)
         root->maxpatlen = new->length[0];
 
@@ -729,8 +726,11 @@ static cl_error_t add_newsuffix(struct regex_matcher *matcher, struct regex_list
         new->pattern[i] = suffix[i]; /*new->pattern is short int* */
     }
 
-    new->customdata = info;
-    new->virname    = NULL;
+    if (!cli_ac_patt_ext(matcher->mempool, new)) {
+        ret = CL_EMEM;
+        goto done;
+    }
+    new->ext->customdata = info;
     if ((ret = cli_ac_addpatt(root, new))) {
         goto done;
     }
@@ -747,6 +747,9 @@ done:
         if (NULL != new) {
             if (NULL != new->pattern) {
                 MPOOL_FREE(matcher->mempool, new->pattern);
+            }
+            if (NULL != new->ext) {
+                MPOOL_FREE(matcher->mempool, new->ext);
             }
             MPOOL_FREE(matcher->mempool, new);
         }
