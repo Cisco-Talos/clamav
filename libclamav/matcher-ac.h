@@ -115,6 +115,16 @@ struct cli_ac_list {
     struct cli_ac_list *next_same;
 };
 
+/* Match list entries are allocated in blocks, not one by one. Blocks start
+ * small and grow to AC_LIST_BLOCK_MAX entries. */
+#define AC_LIST_BLOCK_MIN 32
+#define AC_LIST_BLOCK_MAX 8192
+struct cli_ac_list_block {
+    struct cli_ac_list_block *next;
+    uint32_t used, capacity;
+    struct cli_ac_list lists[];
+};
+
 struct cli_ac_node {
     struct cli_ac_list *list;
     struct cli_ac_node **trans, *fail;

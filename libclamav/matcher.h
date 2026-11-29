@@ -150,7 +150,9 @@ struct cli_matcher {
     uint32_t ac_partsigs, ac_nodes, ac_lists, ac_patterns, ac_lsigs;
     struct cli_ac_lsig **ac_lsigtable;
     struct cli_ac_node *ac_root, **ac_nodetable;
-    struct cli_ac_list **ac_listtable;
+    struct cli_ac_list **ac_listtable; /* only while building, freed by cli_ac_buildtrie() */
+    uint32_t ac_listtable_capacity;
+    struct cli_ac_list_block *ac_listblocks; /* storage of all match list entries */
     struct cli_ac_patt **ac_pattable;
     struct cli_ac_patt **ac_reloff;
     uint32_t ac_reloff_num, ac_absoff_num;

@@ -92,27 +92,43 @@ static char boundary[256] = {
 static inline int insert_list(struct cli_matcher *root, struct cli_ac_patt *pattern, struct cli_ac_node *pt)
 {
     struct cli_ac_list *new;
-    struct cli_ac_list **newtable;
+    struct cli_ac_list_block *block = root->ac_listblocks;
 
-    new = (struct cli_ac_list *)MPOOL_CALLOC(root->mempool, 1, sizeof(struct cli_ac_list));
-    if (!new) {
-        cli_errmsg("cli_ac_addpatt: Can't allocate memory for list node\n");
-        return CL_EMEM;
+    if (root->ac_lists == root->ac_listtable_capacity) {
+        uint32_t capacity = root->ac_listtable_capacity ? root->ac_listtable_capacity + root->ac_listtable_capacity / 2 : 1024;
+        struct cli_ac_list **newtable;
+
+        if (capacity <= root->ac_listtable_capacity) {
+            cli_errmsg("cli_ac_addpatt: Too many list entries\n");
+            return CL_EMEM;
+        }
+        newtable = cli_max_realloc(root->ac_listtable, (size_t)capacity * sizeof(struct cli_ac_list *));
+        if (!newtable) {
+            cli_errmsg("cli_ac_addpatt: Can't realloc ac_listtable\n");
+            return CL_EMEM;
+        }
+        root->ac_listtable          = newtable;
+        root->ac_listtable_capacity = capacity;
     }
+
+    if (!block || block->used == block->capacity) {
+        uint32_t entries = block ? MIN(2 * block->capacity, AC_LIST_BLOCK_MAX) : AC_LIST_BLOCK_MIN;
+
+        block = cli_max_calloc(1, sizeof(*block) + (size_t)entries * sizeof(struct cli_ac_list));
+        if (!block) {
+            cli_errmsg("cli_ac_addpatt: Can't allocate memory for list nodes\n");
+            return CL_EMEM;
+        }
+        block->capacity     = entries;
+        block->next         = root->ac_listblocks;
+        root->ac_listblocks = block;
+    }
+
+    new       = &block->lists[block->used++];
     new->me   = pattern;
     new->node = pt;
 
-    root->ac_lists++;
-    newtable = MPOOL_REALLOC(root->mempool, root->ac_listtable, root->ac_lists * sizeof(struct cli_ac_list *));
-    if (!newtable) {
-        root->ac_lists--;
-        cli_errmsg("cli_ac_addpatt: Can't realloc ac_listtable\n");
-        MPOOL_FREE(root->mempool, new);
-        return CL_EMEM;
-    }
-
-    root->ac_listtable                     = newtable;
-    root->ac_listtable[root->ac_lists - 1] = new;
+    root->ac_listtable[root->ac_lists++] = new;
     return CL_SUCCESS;
 }
 
@@ -410,7 +426,7 @@ static void link_lists(struct cli_matcher *root)
     struct cli_ac_node *curnode;
     unsigned int i, grouplen;
 
-    if (!root->ac_lists)
+    if (!root->ac_lists || !root->ac_listtable)
         return;
 
     /* Group the list by owning node, pattern equality and sort by partno */
@@ -762,6 +778,11 @@ cl_error_t cli_ac_buildtrie(struct cli_matcher *root)
 
     link_lists(root);
 
+    /* The table was only needed to sort and link the lists. */
+    free(root->ac_listtable);
+    root->ac_listtable          = NULL;
+    root->ac_listtable_capacity = 0;
+
     return ac_maketrans(root);
 }
 
@@ -866,13 +887,15 @@ void cli_ac_free(struct cli_matcher *root)
         MPOOL_FREE(root->mempool, root->ac_reloff);
     }
 
-    for (i = 0; i < root->ac_lists; i++) {
-        MPOOL_FREE(root->mempool, root->ac_listtable[i]);
+    while (root->ac_listblocks) {
+        struct cli_ac_list_block *next = root->ac_listblocks->next;
+        free(root->ac_listblocks);
+        root->ac_listblocks = next;
     }
 
-    if (root->ac_listtable) {
-        MPOOL_FREE(root->mempool, root->ac_listtable);
-    }
+    free(root->ac_listtable);
+    root->ac_listtable          = NULL;
+    root->ac_listtable_capacity = 0;
 
     for (i = 0; i < root->ac_nodes; i++) {
         MPOOL_FREE(root->mempool, root->ac_nodetable[i]);
