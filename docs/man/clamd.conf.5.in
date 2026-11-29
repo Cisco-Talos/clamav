@@ -635,6 +635,11 @@ By default, the engine will store an MD5 in a cache of any files that are not fl
 .br
 Default: no
 .TP
+\fBHashStoreMmap BOOL\fR
+Keep the tables of hash signatures (.hdb, .hsb, .mdb, .msb, .imp, .fp, .sfp and their PUA variants) in a temporary file that is memory mapped read-only instead of on the heap. Only a small in-memory filter and the pages touched by lookups then need to stay resident. The file is created in TemporaryDirectory and removed right away.
+.br
+Default: no
+.TP
 \fBCacheSize\fR
 This option allows you to set the number of entries the cache can store. The value should be a square number or will be rounded up to the nearest square number.
 .br

@@ -6138,20 +6138,20 @@ cl_error_t cl_engine_compile(struct cl_engine *engine)
         }
     }
 
-    if (engine->hm_hdb)
-        hm_flush(engine->hm_hdb);
+    if (engine->hm_hdb && CL_SUCCESS != (ret = hm_flush(engine->hm_hdb)))
+        return ret;
     TASK_COMPLETE();
 
-    if (engine->hm_mdb)
-        hm_flush(engine->hm_mdb);
+    if (engine->hm_mdb && CL_SUCCESS != (ret = hm_flush(engine->hm_mdb)))
+        return ret;
     TASK_COMPLETE();
 
-    if (engine->hm_imp)
-        hm_flush(engine->hm_imp);
+    if (engine->hm_imp && CL_SUCCESS != (ret = hm_flush(engine->hm_imp)))
+        return ret;
     TASK_COMPLETE();
 
-    if (engine->hm_fp)
-        hm_flush(engine->hm_fp);
+    if (engine->hm_fp && CL_SUCCESS != (ret = hm_flush(engine->hm_fp)))
+        return ret;
     TASK_COMPLETE();
 
     if ((ret = cli_build_regex_list(engine->phish_allow_list_matcher))) {
