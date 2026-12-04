@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import re
 import socket
+import stat
 import subprocess
 import shutil
 import sys
@@ -101,7 +102,12 @@ class TC(testcase.TestCase):
             # Use LocalSocket for Posix, because that's what check_clamd expects.
             config += '''
                 LocalSocket {localsocket}
-                '''.format(localsocket=TC.clamd_socket)
+                LocalSocketGroup {localsocketgroup}
+                LocalSocketMode 660
+                '''.format(
+                    localsocket=TC.clamd_socket,
+                    localsocketgroup=os.getgid(),
+                )
 
         TC.clamd_config = TC.path_tmp / 'clamd-test.conf'
         TC.clamd_config.write_text(config)
@@ -316,6 +322,12 @@ class TC(testcase.TestCase):
 
         poll = self.proc.poll()
         assert poll == None  # subprocess is alive if poll() returns None
+
+        if operating_system != 'windows':
+            socket_stat = os.stat(TC.clamd_socket)
+            socket_mode = stat.S_IMODE(socket_stat.st_mode)
+            assert socket_mode == 0o660, 'Unexpected local socket mode: {:o}'.format(socket_mode)
+            assert socket_stat.st_gid == os.getgid(), 'Unexpected local socket group: {}'.format(socket_stat.st_gid)
 
         output = self.execute_command('{clamdscan} -p 5 -c {clamd_config}'.format(
             clamdscan=TC.clamdscan, clamd_config=TC.clamd_config))

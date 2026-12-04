@@ -24,6 +24,20 @@
 
 #include "optparser.h"
 
+#ifndef _WIN32
+#include "misc.h"
+
+/**
+ * @brief Create or obtain clamd's local listener.
+ *
+ * For a locally created filesystem socket, socket_path receives the anchored
+ * published identity that the caller must remove with
+ * local_socket_path_remove_recorded() during shutdown. Systemd-provided
+ * sockets leave socket_path uninitialized.
+ */
+int localserver(const struct optstruct *opts, struct local_socket_path *socket_path);
+#else
 int localserver(const struct optstruct *opts);
+#endif
 
 #endif
