@@ -59,6 +59,9 @@
 #include "yara_clam.h"
 #include "yara_exec.h"
 #endif
+#ifdef HAVE_VECTORSCAN
+#include "matcher-hs.h"
+#endif
 
 #ifdef CLI_PERF_LOGGING
 
@@ -116,6 +119,22 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
     struct filter_match_info info;
     uint32_t orig_length, orig_offset;
     const unsigned char *orig_buffer;
+#ifdef HAVE_VECTORSCAN
+    struct cli_hs_result hs;
+
+    /*
+     * Ask the Vectorscan/Hyperscan pre-filter whether BM can match anywhere
+     * in this buffer, and at which positions AC can match. It looks at the
+     * whole (untrimmed) buffer, a superset of what AC and BM scan below.
+     * See matcher-hs.c for why this never changes results.
+     */
+    hs.need    = CLI_HS_NEED_AC | CLI_HS_NEED_BM;
+    hs.nranges = 0;
+    hs.job     = NULL;
+    if (root->hs && mdata) {
+        cli_hs_prefilter(root, buffer, length, offset, &mdata->hs_backoff, &hs);
+    }
+#endif
 
     if (root->filter) {
         if (filter_search_ext(root->filter, buffer, length, &info) == -1) {
@@ -140,7 +159,12 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
     length -= pos;
     buffer += pos;
     offset += pos;
-    if (!root->ac_only) {
+    if (!root->ac_only
+#ifdef HAVE_VECTORSCAN
+        /* BM offset mode keeps state between buffers: never skip it. */
+        && ((hs.need & CLI_HS_NEED_BM) || (root->bm_offmode && offdata))
+#endif
+    ) {
         perf_log_tries(0, 1, length);
         if (root->bm_offmode) {
             /* Don't use prefiltering for BM offset mode, since BM keeps tracks
@@ -151,17 +175,39 @@ static inline cl_error_t matcher_run(const struct cli_matcher *root,
             ret = cli_bm_scanbuff(buffer, length, virname, NULL, root, offset, tinfo, offdata, ctx);
         }
         if (ret != CL_SUCCESS) {
-            if (ret != CL_VIRUS)
+            if (ret != CL_VIRUS) {
+#ifdef HAVE_VECTORSCAN
+                cli_hs_release(&hs);
+#endif
                 return ret;
+            }
             /* else (ret == CL_VIRUS) */
 
             ret = cli_append_virus(ctx, *virname);
-            if (ret != CL_SUCCESS)
+            if (ret != CL_SUCCESS) {
+#ifdef HAVE_VECTORSCAN
+                cli_hs_release(&hs);
+#endif
                 return ret;
+            }
         }
     }
     perf_log_tries(acmode, 0, length);
+#ifdef HAVE_VECTORSCAN
+    if (!(hs.need & CLI_HS_NEED_AC)) {
+        /* No AC sub-pattern can match anywhere in this buffer. */
+        ret = CL_CLEAN;
+    } else if (hs.nranges) {
+        /* Only look at the positions where an AC sub-pattern can match. */
+        hs.nranges = cli_hs_ranges_shift(hs.ranges, hs.nranges, pos);
+        ret        = cli_ac_scanbuff_ranges(buffer, length, virname, NULL, acres, root, mdata, offset, ftype, ftoffset, acmode, ctx, hs.ranges, hs.nranges);
+    } else {
+        ret = cli_ac_scanbuff(buffer, length, virname, NULL, acres, root, mdata, offset, ftype, ftoffset, acmode, ctx);
+    }
+    cli_hs_release(&hs);
+#else
     ret = cli_ac_scanbuff(buffer, length, virname, NULL, acres, root, mdata, offset, ftype, ftoffset, acmode, ctx);
+#endif
     if (ret != CL_SUCCESS) {
         if (ret == CL_VIRUS) {
             ret = cli_append_virus(ctx, *virname);

@@ -123,6 +123,9 @@ typedef enum lsig_type {
 
 struct cli_bc;
 struct cli_pcre_lits;
+#ifdef HAVE_VECTORSCAN
+struct cli_hs_matcher;
+#endif
 struct cli_ac_lsig {
     uint32_t id;
     unsigned bc_idx;
@@ -191,6 +194,11 @@ struct cli_matcher {
     struct cli_ac_node ***trans_array;
     size_t trans_cnt;
     size_t trans_capacity;
+
+#ifdef HAVE_VECTORSCAN
+    /* Vectorscan/Hyperscan pre-filter for AC and BM (see matcher-hs.c) */
+    struct cli_hs_matcher *hs;
+#endif
 
 #ifdef USE_MPOOL
     mpool_t *mempool;

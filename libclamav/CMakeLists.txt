@@ -408,6 +408,13 @@ set(LIBCLAMAV_SOURCES
     udf.c               udf.h
 )
 
+if(HAVE_VECTORSCAN)
+    list(APPEND LIBCLAMAV_SOURCES
+        # Vectorscan/Hyperscan pre-filter for body-based signatures
+        matcher-hs.c        matcher-hs.h
+    )
+endif()
+
 if(ENABLE_SHARED_LIB)
     # The clamav shared library.
     add_library( clamav SHARED )
@@ -465,6 +472,10 @@ if(ENABLE_SHARED_LIB)
         target_link_libraries( clamav
             PUBLIC
                 ${APPLE_CORE_FOUNDATION} )
+    endif()
+
+    if(HAVE_VECTORSCAN)
+        target_link_libraries( clamav PRIVATE Vectorscan::hs )
     endif()
 
     set_target_properties( clamav PROPERTIES
@@ -592,6 +603,10 @@ if(ENABLE_STATIC_LIB)
         target_link_libraries( clamav_static
             PUBLIC
                 ${APPLE_CORE_FOUNDATION} )
+    endif()
+
+    if(HAVE_VECTORSCAN)
+        target_link_libraries( clamav_static PRIVATE Vectorscan::hs )
     endif()
 
     set_target_properties( clamav_static PROPERTIES

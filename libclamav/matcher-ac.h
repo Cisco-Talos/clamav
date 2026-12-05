@@ -72,6 +72,10 @@ typedef struct cli_ac_data {
     uint32_t min_partno;
     /** Bitmap of the lsigs that had a subsig match in this scan */
     uint64_t *lsig_touched;
+#ifdef HAVE_VECTORSCAN
+    /** Number of buffers for which to skip the Vectorscan pre-filter, see matcher-hs.c */
+    uint32_t hs_backoff;
+#endif
 } cli_ac_data;
 
 /**

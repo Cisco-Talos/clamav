@@ -242,6 +242,7 @@ struct cl_scan_options {
 #define ENGINE_OPTIONS_PE_DUMPCERTS     0x10
 #define ENGINE_OPTIONS_TMPDIR_RECURSION 0x20
 #define ENGINE_OPTIONS_FIPS_LIMITS      0x40
+#define ENGINE_OPTIONS_DISABLE_VECTORSCAN 0x80 /* only if built with ENABLE_VECTORSCAN */
 // clang-format on
 
 struct cl_engine;
@@ -343,6 +344,7 @@ enum cl_engine_field {
     CL_ENGINE_CVDCERTSDIR,         /** (char *) */
     CL_ENGINE_TMPDIR_RECURSION,    /** uint32_t */
     CL_ENGINE_FIPS_LIMITS,         /** uint32_t */
+    CL_ENGINE_DISABLE_VECTORSCAN,  /** uint32_t, only if built with ENABLE_VECTORSCAN */
 };
 
 enum bytecode_security {
