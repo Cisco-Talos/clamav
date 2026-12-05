@@ -41,6 +41,16 @@ ClamAV 1.6.0 includes the following improvements and changes:
   which no such literal can be found reliably run as before. Setting the
   `CLAMAV_PCRE_NO_PREFILTER` environment variable disables this.
 
+- Added an optional Vectorscan/Hyperscan pre-filter for body-based signature
+  matching, enabled at build time with the CMake option
+  `-D ENABLE_VECTORSCAN=ON` (default `OFF`). It lets the Aho-Corasick and
+  Boyer-Moore matchers skip the parts of a scanned buffer where no signature
+  can match, which speeds up the scanning of large non-container files such as
+  machine-learning model weights. Detection results are unchanged. It makes
+  loading the signature databases slower and uses more memory; see
+  `INSTALL.md` for details. The pre-filter can be turned off at run time with
+  the `CL_ENGINE_DISABLE_VECTORSCAN` engine setting.
+
 ### Bug fixes
 
 ### Acknowledgments
