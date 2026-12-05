@@ -2498,6 +2498,7 @@ cl_error_t cli_ac_chkmacro(struct cli_matcher *root, struct cli_ac_data *data, u
     return CL_SUCCESS;
 }
 
+#ifdef HAVE_VECTORSCAN
 cl_error_t cli_ac_scanbuff(
     const unsigned char *buffer,
     uint32_t length,
@@ -2512,6 +2513,34 @@ cl_error_t cli_ac_scanbuff(
     unsigned int mode,
     cli_ctx *ctx)
 {
+    const struct cli_ac_range whole = {0, 0, length};
+
+    return cli_ac_scanbuff_ranges(buffer, length, virname, customdata, res, root, mdata, offset, ftype, ftoffset, mode, ctx, &whole, 1);
+}
+
+cl_error_t cli_ac_scanbuff_ranges(
+#else
+cl_error_t cli_ac_scanbuff(
+#endif
+    const unsigned char *buffer,
+    uint32_t length,
+    const char **virname,
+    void **customdata,
+    struct cli_ac_result **res,
+    const struct cli_matcher *root,
+    struct cli_ac_data *mdata,
+    uint32_t offset,
+    cli_file_t ftype,
+    struct cli_matched_type **ftoffset,
+    unsigned int mode,
+#ifdef HAVE_VECTORSCAN
+    cli_ctx *ctx,
+    const struct cli_ac_range *ranges,
+    uint32_t nranges)
+#else
+    cli_ctx *ctx)
+#endif
+{
     struct cli_ac_node *current;
     struct cli_ac_list *pattN, *ptN;
     struct cli_ac_patt *patt, *pt;
@@ -2523,6 +2552,9 @@ cl_error_t cli_ac_scanbuff(
     struct cli_ac_result *newres;
     cl_error_t rc;
     cl_error_t ret;
+#ifdef HAVE_VECTORSCAN
+    uint32_t r;
+#endif
 
     if (!root->ac_root)
         return CL_CLEAN;
@@ -2534,8 +2566,29 @@ cl_error_t cli_ac_scanbuff(
 
     current = root->ac_root;
 
+#ifdef HAVE_VECTORSCAN
+    /*
+     * Only look up matches at the requested positions. The automaton is
+     * restarted at each range's `walk` position; see cli_ac_scanbuff_ranges().
+     */
+    r = 0;
+    i = nranges ? ranges[0].walk : length;
+    for (; i < length; i++) {
+        while (i >= ranges[r].end) {
+            if (++r == nranges)
+                break;
+            i       = ranges[r].walk;
+            current = root->ac_root;
+        }
+        if (r == nranges || i >= length)
+            break;
+        current = current->trans[buffer[i]];
+        if (i < ranges[r].start)
+            continue;
+#else
     for (i = 0; i < length; i++) {
         current = current->trans[buffer[i]];
+#endif
 
         if (UNLIKELY(IS_FINAL(current))) {
             struct cli_ac_list *faillist = current->fail->list;
@@ -3896,3 +3949,206 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
 
     return CL_SUCCESS;
 }
+
+#ifdef HAVE_VECTORSCAN
+/*
+ * Lower and upper bound on the number of buffer bytes one pattern unit
+ * consumes when ac_forward_match_branch() / ac_backward_match_branch()
+ * verify it as part of a reported match.
+ *
+ * Note that this is deliberately NOT special->len[]: the (B), (L) and (W)
+ * character classes are stored with len == 0 but consume one byte, and (L)
+ * may consume two ("\r\n").
+ */
+static void ac_unit_consumption(const struct cli_ac_patt *pattern, uint16_t unit, uint16_t *specialidx, uint32_t *min, uint32_t *max)
+{
+    const struct cli_ac_special *special;
+
+    *min = *max = 1;
+    if ((unit & CLI_MATCH_METADATA) != CLI_MATCH_SPECIAL) {
+        return;
+    }
+
+    if (*specialidx >= pattern->special) {
+        /* Inconsistent pattern; make sure nothing after this is trusted. */
+        *min = 0;
+        *max = UINT16_MAX + 1;
+        return;
+    }
+    special = pattern->special_table[(*specialidx)++];
+
+    switch (special->type) {
+        case AC_SPECIAL_ALT_CHAR:
+        case AC_SPECIAL_BOUNDARY:
+        case AC_SPECIAL_WORD_MARKER:
+            break;
+        case AC_SPECIAL_LINE_MARKER:
+            *max = 2;
+            break;
+        case AC_SPECIAL_ALT_STR_FIXED:
+            /* A negated fixed alternative that does not fit in the buffer
+             * consumes a single byte, see ac_findmatch_special(). */
+            *min = special->negative ? 1 : special->len[0];
+            *max = special->len[0];
+            break;
+        case AC_SPECIAL_ALT_STR:
+            *min = special->len[0];
+            *max = special->len[1];
+            break;
+        default:
+            *min = 0;
+            *max = UINT16_MAX + 1;
+            break;
+    }
+}
+
+size_t cli_ac_patt_required_literal(const struct cli_ac_patt *pattern, const uint8_t nocase_ok[256], uint8_t *literal, bool *caseless, int32_t *start_min, int32_t *start_max)
+{
+    const uint16_t *units;
+    uint32_t prefix_units, nunits, i;
+    uint16_t specialidx = 0;
+    uint64_t consumed;
+    uint32_t *mincons = NULL, *maxcons = NULL;
+    uint8_t *usable   = NULL;
+    size_t best_start = 0, best_len = 0, best_score = 0;
+    size_t run_start = 0, run_len = 0;
+    int64_t lo = 0, hi = 0;
+
+    *caseless  = false;
+    *start_min = 0;
+    *start_max = 0;
+
+    if (pattern->prefix) {
+        units        = pattern->prefix;
+        prefix_units = pattern->prefix_length[0];
+    } else {
+        units        = pattern->pattern;
+        prefix_units = 0;
+    }
+    nunits = prefix_units + pattern->length[0];
+    if (nunits == 0 || pattern->depth == 0 || pattern->depth > pattern->length[0]) {
+        return 0;
+    }
+
+    mincons = malloc(nunits * sizeof(uint32_t));
+    maxcons = malloc(nunits * sizeof(uint32_t));
+    usable  = malloc(nunits);
+    if (!mincons || !maxcons || !usable) {
+        goto done;
+    }
+
+    for (i = 0; i < nunits; i++) {
+        ac_unit_consumption(pattern, units[i], &specialidx, &mincons[i], &maxcons[i]);
+    }
+
+    /*
+     * A unit is only usable for the literal if every reported match is
+     * guaranteed to have compared it against a byte inside the scanned buffer.
+     *
+     * - The first pattern->depth units are matched by the trie itself.
+     * - The remaining pattern units are compared by ac_forward_match_branch(),
+     *   which stops early (and still reports a match!) once it reaches the end
+     *   of the buffer. ac_findmatch() only guarantees pattern->length[1]
+     *   bytes of room, so a unit is safe only if the worst-case number of
+     *   bytes consumed up to and including it fits in pattern->length[1].
+     * - Likewise the prefix is compared backwards by ac_backward_match_branch(),
+     *   which stops early at the start of the buffer; ac_findmatch()
+     *   guarantees prefix_length[1] bytes before the trie match.
+     */
+    consumed = 0;
+    for (i = prefix_units; i > 0; i--) {
+        consumed += maxcons[i - 1];
+        usable[i - 1] = (consumed <= pattern->prefix_length[1]);
+    }
+    consumed = 0;
+    for (i = 0; i < pattern->length[0]; i++) {
+        consumed += maxcons[prefix_units + i];
+        usable[prefix_units + i] = (i < pattern->depth) || (consumed <= pattern->length[1]);
+    }
+
+    /*
+     * Only exact single-byte units can be part of the literal. Units in the
+     * trie part are always exact or ASCII-case-insensitive (see
+     * cli_ac_addpatt_recursive()); elsewhere a case-insensitive unit is only
+     * usable if the locale folds it like ASCII.
+     */
+    for (i = 0; i < nunits; i++) {
+        uint16_t metadata = units[i] & CLI_MATCH_METADATA;
+        uint8_t byte      = units[i] & 0xff;
+
+        if (metadata == CLI_MATCH_CHAR) {
+            continue;
+        }
+        if (metadata == CLI_MATCH_NOCASE && (nocase_ok[byte] || (i >= prefix_units && i < prefix_units + pattern->depth))) {
+            continue;
+        }
+        usable[i] = 0;
+    }
+
+    /*
+     * Pick the longest run of usable units, preferring runs that are not just
+     * one repeated byte value (e.g. 00000000), which are common in benign data.
+     * The trie part is always such a run, so there is always a result.
+     */
+    for (i = 0; i <= nunits; i++) {
+        if (i < nunits && usable[i]) {
+            if (run_len == 0) {
+                run_start = i;
+            }
+            run_len++;
+            continue;
+        }
+
+        if (run_len > 0) {
+            size_t j, score = run_len;
+
+            for (j = run_start + 1; j < run_start + run_len; j++) {
+                if ((units[j] & 0xff) != (units[run_start] & 0xff)) {
+                    score += 0x10000;
+                    break;
+                }
+            }
+            if (score > best_score) {
+                best_score = score;
+                best_start = run_start;
+                best_len   = run_len;
+            }
+            run_len = 0;
+        }
+    }
+
+    /* Offset of the literal relative to the start of the trie match. */
+    if (best_start >= prefix_units) {
+        for (i = prefix_units; i < best_start; i++) {
+            lo += mincons[i];
+            hi += maxcons[i];
+        }
+    } else {
+        for (i = best_start; i < prefix_units; i++) {
+            lo -= maxcons[i];
+            hi -= mincons[i];
+        }
+    }
+    if (lo < INT32_MIN / 2 || hi > INT32_MAX / 2) {
+        best_len = 0;
+        goto done;
+    }
+    *start_min = (int32_t)lo;
+    *start_max = (int32_t)hi;
+
+    for (i = 0; i < best_len; i++) {
+        uint16_t unit = units[best_start + i];
+
+        literal[i] = unit & 0xff;
+        if ((unit & CLI_MATCH_METADATA) == CLI_MATCH_NOCASE && isalpha(literal[i])) {
+            *caseless = true;
+        }
+    }
+
+done:
+    free(mincons);
+    free(maxcons);
+    free(usable);
+    return best_len;
+}
+#endif /* HAVE_VECTORSCAN */
