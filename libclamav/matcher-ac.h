@@ -45,6 +45,8 @@
 
 #define ACPATT_OPTION_ONCE 0x80
 
+struct cli_ac_lsig;
+
 struct cli_subsig_matches {
     uint32_t last;
     uint32_t next;
@@ -166,6 +168,36 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
 
 cl_error_t cli_ac_chkmacro(struct cli_matcher *root, struct cli_ac_data *data, unsigned lsigid1);
 int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigned int *cnt, uint64_t *ids, unsigned int parse_only);
+
+/**
+ * @brief Compile a logical expression for cli_ac_lsig_match().
+ *
+ * @param logic         The logical expression.
+ * @param[out] prog     The compiled expression; free() it.
+ * @param[out] prog_len Size of the compiled expression.
+ * @param[out] max_id   Highest subsig id used by the expression.
+ * @return cl_error_t   CL_SUCCESS; CL_EMALFDB if the expression is invalid;
+ *                      CL_BREAK if it can't be compiled (it then has to be evaluated with cli_ac_chklsig());
+ *                      CL_EMEM.
+ */
+cl_error_t cli_ac_lsig_compile(const char *logic, uint8_t **prog, size_t *prog_len, unsigned int *max_id);
+
+/**
+ * @brief Evaluate the logical expression of an lsig.
+ *
+ * Uses the compiled expression if there is one, else cli_ac_chklsig().
+ *
+ * @return int 1 if the expression matches, else 0.
+ */
+int cli_ac_lsig_match(const struct cli_ac_lsig *ac_lsig, const uint32_t *lsigcnt);
+
+/**
+ * @brief Prepare the lsigs of a matcher root for scanning.
+ *
+ * Compiles the logical expressions.
+ * Must be called once all signatures are loaded.
+ */
+cl_error_t cli_ac_lsigs_build(struct cli_matcher *root);
 void cli_ac_freedata(struct cli_ac_data *data);
 cl_error_t cli_ac_scanbuff(const unsigned char *buffer, uint32_t length, const char **virname, void **customdata, struct cli_ac_result **res, const struct cli_matcher *root, struct cli_ac_data *mdata, uint32_t offset, cli_file_t ftype, struct cli_matched_type **ftoffset, unsigned int mode, cli_ctx *ctx);
 cl_error_t cli_ac_buildtrie(struct cli_matcher *root);

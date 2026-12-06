@@ -5833,6 +5833,7 @@ cl_error_t cl_engine_free(struct cl_engine *engine)
                 if (root->ac_lsigtable) {
                     for (j = 0; j < root->ac_lsigs; j++) {
                         if (root->ac_lsigtable[j]->type == CLI_LSIG_NORMAL) {
+                            /* Also frees u.logic_prog */
                             MPOOL_FREE(engine->mempool, root->ac_lsigtable[j]->u.logic);
                         }
                         MPOOL_FREE(engine->mempool, root->ac_lsigtable[j]->virname);
@@ -6129,6 +6130,9 @@ cl_error_t cl_engine_compile(struct cl_engine *engine)
             if ((ret = cli_ac_buildtrie(root)))
                 return ret;
             TASK_COMPLETE();
+
+            if ((ret = cli_ac_lsigs_build(root)))
+                return ret;
 
             if ((ret = cli_pcre_build(root, engine->pcre_match_limit, engine->pcre_recmatch_limit, engine->dconf)))
                 return ret;

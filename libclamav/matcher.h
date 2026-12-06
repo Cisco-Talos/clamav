@@ -112,6 +112,9 @@ struct cli_lsig_tdb {
 
 #define CLI_LSIG_FLAG_PRIVATE 0x01
 
+/* cli_ac_lsig.logic_flags */
+#define CLI_LSIG_LOGIC_COMPILED 0x01 /* u.logic_prog holds the compiled logical expression */
+
 typedef enum lsig_type {
     CLI_LSIG_NORMAL,
     CLI_YARA_NORMAL,
@@ -124,8 +127,10 @@ struct cli_ac_lsig {
     unsigned bc_idx;
     lsig_type_t type;
     uint8_t flag;
+    uint8_t logic_flags;
     union {
         char *logic;
+        uint8_t *logic_prog; /* if (logic_flags & CLI_LSIG_LOGIC_COMPILED) */
         uint8_t *code_start;
     } u;
     char *virname;

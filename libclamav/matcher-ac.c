@@ -1137,6 +1137,467 @@ int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigne
     }
 }
 
+/*
+ * Compiled logical expressions
+ *
+ * cli_ac_chklsig() parses the logical expression text every time it evaluates
+ * it. Every scanned object evaluates every logical signature of the matchers
+ * it is scanned with, so the parsing ends up dominating the scan time of
+ * files that contain many small objects (PDF streams, mail parts, ...).
+ *
+ * lsig_compile() mirrors cli_ac_chklsig() step by step, but instead of
+ * evaluating the expression it emits it in postfix form, so that the same
+ * expression can then be evaluated by lsig_prog_eval() without any parsing.
+ * Both the structure of the expression (operators, grouping, count
+ * modifiers) and every number are taken by the very same code as in
+ * cli_ac_chklsig(), so the compiled form computes the same result for any
+ * expression cli_ac_chklsig() accepts.
+ *
+ * Program layout, one opcode byte followed by its operands:
+ *   0x00 - 0x3f              leaf: subsig id, no modifier
+ *   LSIG_OP_LEAF_MOD         id (u8), modifier (char), value (u32)
+ *   LSIG_OP_AND, LSIG_OP_OR  pops two results, pushes one
+ *   LSIG_OP_AND_MOD,
+ *   LSIG_OP_OR_MOD           block modifier (char), value1 (u32), value2 (u32)
+ *   LSIG_OP_END
+ */
+#define LSIG_OP_LEAF_MAX 0x3f
+#define LSIG_OP_LEAF_MOD 0x40
+#define LSIG_OP_AND 0x41
+#define LSIG_OP_OR 0x42
+#define LSIG_OP_AND_MOD 0x43
+#define LSIG_OP_OR_MOD 0x44
+#define LSIG_OP_END 0xff
+
+/* Expressions that need a deeper evaluation stack are left uncompiled. */
+#define LSIG_PROG_MAX_DEPTH 128
+
+struct lsig_compiler {
+    uint8_t *prog;
+    size_t len;
+    size_t size;
+    unsigned int depth;
+    unsigned int max_depth;
+    unsigned int max_id;
+};
+
+static int lsig_emit(struct lsig_compiler *c, const uint8_t *code, size_t len)
+{
+    if (c->len + len > c->size) {
+        size_t size   = c->size ? c->size * 2 : 64;
+        uint8_t *prog = NULL;
+
+        while (size < c->len + len)
+            size *= 2;
+        prog = cli_safer_realloc(c->prog, size);
+        if (!prog)
+            return -3;
+        c->prog = prog;
+        c->size = size;
+    }
+    memcpy(c->prog + c->len, code, len);
+    c->len += len;
+    return 0;
+}
+
+static int lsig_emit_leaf(struct lsig_compiler *c, unsigned int id, char mod, unsigned int modval)
+{
+    uint8_t code[7];
+    uint32_t val = modval;
+    size_t len;
+
+    if (id > LSIG_OP_LEAF_MAX) {
+        /* cli_ac_chklsig() would read past the 64 counters of the lsig */
+        return -2;
+    }
+
+    if (!mod) {
+        code[0] = id;
+        len     = 1;
+    } else {
+        code[0] = LSIG_OP_LEAF_MOD;
+        code[1] = id;
+        code[2] = (uint8_t)mod;
+        memcpy(&code[3], &val, sizeof(val));
+        len = 7;
+    }
+
+    if (++c->depth > LSIG_PROG_MAX_DEPTH)
+        return -2;
+    if (c->depth > c->max_depth)
+        c->max_depth = c->depth;
+    if (id > c->max_id)
+        c->max_id = id;
+
+    return lsig_emit(c, code, len);
+}
+
+static int lsig_emit_op(struct lsig_compiler *c, char op, char blkmod, unsigned int modval1, unsigned int modval2)
+{
+    uint8_t code[10];
+    uint32_t val1 = modval1, val2 = modval2;
+    size_t len;
+
+    if (!blkmod) {
+        code[0] = (op == '&') ? LSIG_OP_AND : LSIG_OP_OR;
+        len     = 1;
+    } else {
+        code[0] = (op == '&') ? LSIG_OP_AND_MOD : LSIG_OP_OR_MOD;
+        code[1] = (uint8_t)blkmod;
+        memcpy(&code[2], &val1, sizeof(val1));
+        memcpy(&code[6], &val2, sizeof(val2));
+        len = 10;
+    }
+
+    c->depth--;
+
+    return lsig_emit(c, code, len);
+}
+
+/*
+ * Returns 0 on success, -1 if the expression is invalid (where
+ * cli_ac_chklsig() fails as well), -2 if it can't be compiled (the caller
+ * then keeps evaluating it with cli_ac_chklsig()), -3 if out of memory.
+ *
+ * The parsing below is intentionally kept identical to cli_ac_chklsig().
+ */
+static int lsig_compile(struct lsig_compiler *c, const char *expr, const char *end)
+{
+    unsigned int i, len = end - expr, pth = 0, opoff = 0, op1off = 0;
+    unsigned int blkend = 0, id, modval1 = 0, modval2 = 0, modoff = 0;
+    int ret;
+    char op = 0, op1 = 0, mod = 0, blkmod = 0;
+    const char *lstart = expr, *lend = NULL, *rstart = NULL, *rend = end, *pt;
+
+    for (i = 0; i < len; i++) {
+        switch (expr[i]) {
+            case '(':
+                pth++;
+                break;
+
+            case ')':
+                if (!pth) {
+                    return -1;
+                }
+                pth--;
+                /* fall-through */
+
+            case '>':
+            case '<':
+            case '=':
+                mod    = expr[i];
+                modoff = i;
+                break;
+
+            default:
+                if (strchr("&|", expr[i])) {
+                    if (!pth) {
+                        op    = expr[i];
+                        opoff = i;
+                    } else if (pth == 1) {
+                        op1    = expr[i];
+                        op1off = i;
+                    }
+                }
+        }
+
+        if (op)
+            break;
+
+        if (op1 && !pth) {
+            blkend = i;
+            if (expr[i + 1] == '>' || expr[i + 1] == '<' || expr[i + 1] == '=') {
+                blkmod = expr[i + 1];
+
+                ret = sscanf(&expr[i + 2], "%u,%u", &modval1, &modval2);
+                if (ret != 2)
+                    ret = sscanf(&expr[i + 2], "%u", &modval1);
+
+                if (!ret || ret == EOF) {
+                    return -1;
+                }
+
+                for (i += 2; i + 1 < len && (isdigit(expr[i + 1]) || expr[i + 1] == ','); i++) {
+                    continue;
+                }
+            }
+
+            if (&expr[i + 1] == rend)
+                break;
+            else
+                blkmod = 0;
+        }
+    }
+
+    if (pth) {
+        return -1;
+    }
+
+    if (!op && !op1) {
+        if (expr[0] == '(')
+            return lsig_compile(c, ++expr, --end);
+
+        ret = sscanf(expr, "%u", &id);
+        if (!ret || ret == EOF) {
+            return -1;
+        }
+
+        if (mod) {
+            pt  = expr + modoff + 1;
+            ret = sscanf(pt, "%u", &modval1);
+            if (!ret || ret == EOF) {
+                return -1;
+            }
+        }
+
+        return lsig_emit_leaf(c, id, mod, modval1);
+    }
+
+    if (!op) {
+        op    = op1;
+        opoff = op1off;
+        lstart++;
+        rend = &expr[blkend];
+    }
+
+    if (!opoff) {
+        return -1;
+    }
+
+    lend = &expr[opoff];
+    if (opoff + 1 == len) {
+        return -1;
+    }
+
+    rstart = &expr[opoff + 1];
+
+    ret = lsig_compile(c, lstart, lend);
+    if (ret)
+        return ret;
+
+    ret = lsig_compile(c, rstart, rend);
+    if (ret)
+        return ret;
+
+    if (op != '&' && op != '|') {
+        return -1;
+    }
+
+    return lsig_emit_op(c, op, blkmod, modval1, modval2);
+}
+
+struct lsig_result {
+    uint32_t match;
+    uint32_t cnt;
+    uint64_t ids;
+};
+
+/*
+ * Evaluate a compiled expression. Computes exactly what cli_ac_chklsig()
+ * computes for the source expression: the match (0/1), the summed count
+ * and the set of matched subsig ids.
+ */
+static int lsig_prog_eval(const uint8_t *prog, const uint32_t *lsigcnt)
+{
+    struct lsig_result stack[LSIG_PROG_MAX_DEPTH];
+    struct lsig_result *l, *r;
+    unsigned int sp = 0;
+    uint32_t val, modval1, modval2, tcnt, n;
+    uint64_t tids;
+    uint8_t code, mod;
+    int ok;
+
+    while ((code = *prog++) != LSIG_OP_END) {
+        if (code <= LSIG_OP_LEAF_MAX || code == LSIG_OP_LEAF_MOD) {
+            if (code == LSIG_OP_LEAF_MOD) {
+                code = prog[0];
+                mod  = prog[1];
+                memcpy(&modval1, &prog[2], sizeof(modval1));
+                prog += 6;
+
+                val = lsigcnt[code];
+                switch (mod) {
+                    case '=':
+                        ok = (val == modval1);
+                        break;
+                    case '<':
+                        ok = (val < modval1);
+                        break;
+                    case '>':
+                        ok = (val > modval1);
+                        break;
+                    default:
+                        ok = 0;
+                        break;
+                }
+            } else {
+                val = lsigcnt[code];
+                ok  = (val != 0);
+            }
+
+            if (ok) {
+                stack[sp].match = 1;
+                stack[sp].cnt   = val;
+                stack[sp].ids   = (uint64_t)1 << code;
+            } else {
+                stack[sp].match = 0;
+                stack[sp].cnt   = 0;
+                stack[sp].ids   = 0;
+            }
+            sp++;
+            continue;
+        }
+
+        /* operator: the result replaces the left operand on the stack */
+        r = &stack[--sp];
+        l = &stack[sp - 1];
+
+        if (code == LSIG_OP_AND || code == LSIG_OP_AND_MOD)
+            ok = l->match && r->match;
+        else
+            ok = l->match || r->match;
+
+        if (code == LSIG_OP_AND || code == LSIG_OP_OR) {
+            if (ok) {
+                l->match = 1;
+                l->cnt   = l->cnt + r->cnt;
+                l->ids   = l->ids | r->ids;
+            } else {
+                l->match = 0;
+                l->cnt   = 0;
+                l->ids   = 0;
+            }
+            continue;
+        }
+
+        mod = prog[0];
+        memcpy(&modval1, &prog[1], sizeof(modval1));
+        memcpy(&modval2, &prog[5], sizeof(modval2));
+        prog += 9;
+
+        if (ok) {
+            tcnt = l->cnt + r->cnt;
+            tids = l->ids | r->ids;
+        } else {
+            tcnt = 0;
+            tids = 0;
+        }
+
+        switch (mod) {
+            case '=':
+                ok = (tcnt == modval1);
+                break;
+            case '<':
+                ok = (tcnt < modval1);
+                break;
+            case '>':
+                ok = (tcnt > modval1);
+                break;
+            default:
+                ok = 0;
+                break;
+        }
+
+        if (ok && modval2) {
+            for (n = 0; tids; tids >>= 1)
+                n += tids & (uint64_t)1;
+            if (n < modval2)
+                ok = 0;
+        }
+
+        /* cli_ac_chklsig() does not pass the ids up from a block with a modifier */
+        l->match = ok ? 1 : 0;
+        l->cnt   = ok ? tcnt : 0;
+        l->ids   = 0;
+    }
+
+    return stack[0].match;
+}
+
+int cli_ac_lsig_match(const struct cli_ac_lsig *ac_lsig, const uint32_t *lsigcnt)
+{
+    unsigned int evalcnt = 0;
+    uint64_t evalids     = 0;
+
+    if (ac_lsig->logic_flags & CLI_LSIG_LOGIC_COMPILED)
+        return lsig_prog_eval(ac_lsig->u.logic_prog, lsigcnt);
+
+    return cli_ac_chklsig(ac_lsig->u.logic, ac_lsig->u.logic + strlen(ac_lsig->u.logic), (uint32_t *)lsigcnt, &evalcnt, &evalids, 0) == 1;
+}
+
+cl_error_t cli_ac_lsig_compile(const char *logic, uint8_t **prog, size_t *prog_len, unsigned int *max_id)
+{
+    struct lsig_compiler c;
+    uint8_t end = LSIG_OP_END;
+    int ret;
+
+    memset(&c, 0, sizeof(c));
+    *prog = NULL;
+
+    ret = lsig_compile(&c, logic, logic + strlen(logic));
+    if (!ret)
+        ret = lsig_emit(&c, &end, 1);
+
+    if (ret) {
+        free(c.prog);
+        if (ret == -1)
+            return CL_EMALFDB;
+        if (ret == -3)
+            return CL_EMEM;
+        return CL_BREAK;
+    }
+
+    *prog     = c.prog;
+    *prog_len = c.len;
+    *max_id   = c.max_id;
+    return CL_SUCCESS;
+}
+
+cl_error_t cli_ac_lsigs_build(struct cli_matcher *root)
+{
+    struct cli_ac_lsig *ac_lsig;
+    uint8_t *prog = NULL;
+    size_t prog_len;
+    unsigned int max_id;
+    uint32_t i;
+    cl_error_t ret;
+
+    if (!root)
+        return CL_ENULLARG;
+
+    for (i = 0; i < root->ac_lsigs; i++) {
+        ac_lsig = root->ac_lsigtable[i];
+
+        if (ac_lsig->type != CLI_LSIG_NORMAL || (ac_lsig->logic_flags & CLI_LSIG_LOGIC_COMPILED))
+            continue;
+
+        ret = cli_ac_lsig_compile(ac_lsig->u.logic, &prog, &prog_len, &max_id);
+        if (ret == CL_EMEM) {
+            cli_errmsg("cli_ac_lsigs_build: Can't allocate memory for a compiled logical expression\n");
+            return CL_EMEM;
+        }
+        if (ret == CL_SUCCESS) {
+            uint8_t *mprog = MPOOL_MALLOC(root->mempool, prog_len);
+            if (!mprog) {
+                free(prog);
+                cli_errmsg("cli_ac_lsigs_build: Can't allocate memory for a compiled logical expression\n");
+                return CL_EMEM;
+            }
+            memcpy(mprog, prog, prog_len);
+            free(prog);
+            prog = NULL;
+
+            MPOOL_FREE(root->mempool, ac_lsig->u.logic);
+            ac_lsig->u.logic_prog = mprog;
+            ac_lsig->logic_flags |= CLI_LSIG_LOGIC_COMPILED;
+        } else {
+            cli_dbgmsg("cli_ac_lsigs_build: Logical expression of %s is evaluated without compiling it\n", ac_lsig->virname);
+        }
+    }
+
+    return CL_SUCCESS;
+}
+
 inline static int ac_findmatch_special(const unsigned char *buffer, uint32_t offset, uint32_t bp, uint32_t fileoffset, uint32_t length,
                                        const struct cli_ac_patt *pattern, uint32_t pp, uint16_t specialcnt, uint32_t *start, uint32_t *end, int rev);
 static int ac_backward_match_branch(const unsigned char *buffer, uint32_t bp, uint32_t offset, uint32_t length, uint32_t fileoffset,

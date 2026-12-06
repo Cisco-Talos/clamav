@@ -1095,6 +1095,7 @@ pub struct cli_ac_lsig {
     pub bc_idx: ::std::os::raw::c_uint,
     pub type_: lsig_type_t,
     pub flag: u8,
+    pub logic_flags: u8,
     pub u: cli_ac_lsig__bindgen_ty_1,
     pub virname: *mut ::std::os::raw::c_char,
     pub tdb: cli_lsig_tdb,
@@ -1103,6 +1104,7 @@ pub struct cli_ac_lsig {
 #[derive(Copy, Clone)]
 pub union cli_ac_lsig__bindgen_ty_1 {
     pub logic: *mut ::std::os::raw::c_char,
+    pub logic_prog: *mut u8,
     pub code_start: *mut u8,
 }
 pub type fuzzyhashmap_t = *mut ::std::os::raw::c_void;

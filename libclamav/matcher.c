@@ -845,18 +845,16 @@ static int intermediates_eval(cli_ctx *ctx, struct cli_ac_lsig *ac_lsig)
 static cl_error_t lsig_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_data *acdata, struct cli_target_info *target_info, uint32_t lsid)
 {
     cl_error_t status           = CL_CLEAN;
-    unsigned evalcnt            = 0;
-    uint64_t evalids            = 0;
     fmap_t *new_map             = NULL;
     struct cli_ac_lsig *ac_lsig = root->ac_lsigtable[lsid];
-    char *exp                   = ac_lsig->u.logic;
-    char *exp_end               = exp + strlen(exp);
 
-    status = cli_ac_chkmacro(root, acdata, lsid);
-    if (status != CL_SUCCESS)
-        return status;
+    if (ac_lsig->tdb.macro_ptids) {
+        status = cli_ac_chkmacro(root, acdata, lsid);
+        if (status != CL_SUCCESS)
+            return status;
+    }
 
-    if (cli_ac_chklsig(exp, exp_end, acdata->lsigcnt[lsid], &evalcnt, &evalids, 0) != 1) {
+    if (!cli_ac_lsig_match(ac_lsig, acdata->lsigcnt[lsid])) {
         // Logical expression did not match.
         goto done;
     }
