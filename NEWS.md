@@ -15,6 +15,15 @@ ClamAV 1.6.0 includes the following improvements and changes:
 
 ### Other improvements
 
+- Faster evaluation of logical signatures. Logical expressions are now compiled
+  once when the signatures are loaded instead of being parsed again for every
+  scanned object, the per-scan logical signature data is sized after the
+  actual number of subsignatures, and only the logical signatures that had a
+  subsignature match (or that can match without one) are evaluated.
+  Detection results are unchanged. With the official signature databases this
+  makes scanning files made of many small objects much faster, for example
+  about 5x for text-heavy PDFs, 2x for emails and PE files.
+
 ### Bug fixes
 
 ### Acknowledgments
