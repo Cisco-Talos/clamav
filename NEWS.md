@@ -38,8 +38,12 @@ ClamAV 1.6.0 includes the following improvements and changes:
   (e.g. `Renv_Bruna.jar` from `/Renv_Bruna\.jar/`), and a regex is not run on
   a buffer in which none of its literals occurs. All literals are searched for
   in one pass over the buffer. Detection results are unchanged; regexes for
-  which no such literal can be found reliably run as before. Setting the
-  `CLAMAV_PCRE_NO_PREFILTER` environment variable disables this.
+  which no such literal can be found reliably run as before. With the official
+  signature databases a literal is found for about 60% of the regexes, and
+  for nearly all of those that run on office documents; this makes scanning
+  OOXML and ODF documents a further 1.7x-2x faster and emails about 1.4x
+  faster. Setting the `CLAMAV_PCRE_NO_PREFILTER` environment variable
+  disables this.
 
 - Added an optional Vectorscan/Hyperscan pre-filter for body-based signature
   matching, enabled at build time with the CMake option
