@@ -63,6 +63,8 @@ struct cli_pcre_meta {
     /* performance tracking */
     char *statname; /* freed by us, not cli_events_free */
     uint32_t sigtime_id, sigmatch_id;
+    /* set by cli_pcre_build() */
+    uint8_t trigger_empty; /* the trigger is satisfied when none of the earlier subsigs matched */
 };
 
 cl_error_t cli_pcre_addpatt(struct cli_matcher *root, const char *virname, const char *trigger, const char *pattern, const char *cflags, const char *offset, const uint32_t *lsigid, unsigned int options);

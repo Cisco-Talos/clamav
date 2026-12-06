@@ -1039,6 +1039,7 @@ pub struct cli_pcre_meta {
     pub statname: *mut ::std::os::raw::c_char,
     pub sigtime_id: u32,
     pub sigmatch_id: u32,
+    pub trigger_empty: u8,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

@@ -421,6 +421,28 @@ cl_error_t cli_pcre_build(struct cli_matcher *root, long long unsigned match_lim
         }
     }
 
+    for (i = 0; i < root->pcre_metas; ++i) {
+        uint32_t zero_counts[MAX_LDB_SUBSIGS] = {0};
+        unsigned int evalcnt                  = 0;
+        uint64_t evalids                      = 0;
+
+        pm = root->pcre_metatable[i];
+
+        /*
+         * The trigger can only refer to the subsigs before the regex subsig (see cli_pcre_addpatt()).
+         * If it is false when none of them matched, cli_pcre_scanbuf() doesn't need to evaluate
+         * it as long as none of them matched.
+         */
+        pm->trigger_empty = 1;
+        if (pm->lsigid[0]
+#ifdef PCRE_BYPASS
+            && strcmp(pm->trigger, PCRE_BYPASS)
+#endif
+        ) {
+            pm->trigger_empty = (cli_ac_chklsig(pm->trigger, pm->trigger + strlen(pm->trigger), zero_counts, &evalcnt, &evalids, 0) == 1) ? 1 : 0;
+        }
+    }
+
     return CL_SUCCESS;
 }
 
@@ -582,6 +604,18 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
         /* evaluate trigger */
         if (pm->lsigid[0]) {
             pm_dbgmsg("cli_pcre_scanbuf: checking %s; running regex /%s/\n", pm->trigger, pd->expression);
+
+            if (!pm->trigger_empty) {
+                /* The trigger is false as long as none of the subsigs before this one matched. */
+                const uint32_t *lsigcnt = mdata->lsigcnt[pm->lsigid[1]];
+                uint32_t j;
+
+                for (j = 0; j < pm->lsigid[2] && !lsigcnt[j]; j++)
+                    continue;
+                if (j == pm->lsigid[2])
+                    continue;
+            }
+
 #ifdef PCRE_BYPASS
             if (strcmp(pm->trigger, PCRE_BYPASS))
 #endif
