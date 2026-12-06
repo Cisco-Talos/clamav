@@ -24,6 +24,15 @@ ClamAV 1.6.0 includes the following improvements and changes:
   makes scanning files made of many small objects much faster, for example
   about 5x for text-heavy PDFs, 2x for emails and PE files.
 
+- Faster PCRE subsignatures. Regular expressions are now JIT-compiled when
+  PCRE2 supports it. A regex is only run again with the PCRE2 interpreter when
+  the JIT finds a match or stops at a limit, so detection results and the
+  `PCREMatchLimit`/`PCRERecMatchLimit` semantics are unchanged. PCRE triggers
+  that can't be satisfied yet are no longer evaluated. With the official
+  signature databases this makes scanning office documents (OOXML, ODF) about
+  2x faster and emails about 25% faster. Setting the `CLAMAV_PCRE_NO_JIT`
+  environment variable disables the JIT.
+
 ### Bug fixes
 
 ### Acknowledgments
