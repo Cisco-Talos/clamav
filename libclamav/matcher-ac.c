@@ -43,6 +43,7 @@
 #include "readdb.h"
 #include "default.h"
 #include "filtering.h"
+#include "matcher-byte-comp.h"
 
 #include "mpool.h"
 
@@ -862,6 +863,12 @@ void cli_ac_free(struct cli_matcher *root)
         MPOOL_FREE(root->mempool, root->ac_pattable);
     }
 
+    MPOOL_FREE(root->mempool, root->ac_lsig_slot);
+    root->ac_lsig_slot = NULL;
+    MPOOL_FREE(root->mempool, root->ac_lsig_evalmask);
+    root->ac_lsig_evalmask = NULL;
+    root->ac_lsig_slots    = 0;
+
     if (root->ac_reloff) {
         MPOOL_FREE(root->mempool, root->ac_reloff);
     }
@@ -1555,45 +1562,106 @@ cl_error_t cli_ac_lsig_compile(const char *logic, uint8_t **prog, size_t *prog_l
 
 cl_error_t cli_ac_lsigs_build(struct cli_matcher *root)
 {
+    static const uint32_t nocounts[MAX_LDB_SUBSIGS] = {0};
     struct cli_ac_lsig *ac_lsig;
     uint8_t *prog = NULL;
     size_t prog_len;
     unsigned int max_id;
-    uint32_t i;
+    uint32_t i, slots, nslots;
     cl_error_t ret;
 
     if (!root)
         return CL_ENULLARG;
 
+    MPOOL_FREE(root->mempool, root->ac_lsig_slot);
+    MPOOL_FREE(root->mempool, root->ac_lsig_evalmask);
+    root->ac_lsig_slot     = NULL;
+    root->ac_lsig_evalmask = NULL;
+    root->ac_lsig_slots    = 0;
+
+    if (!root->ac_lsigs)
+        return CL_SUCCESS;
+
+    root->ac_lsig_slot     = MPOOL_MALLOC(root->mempool, root->ac_lsigs * sizeof(uint32_t));
+    root->ac_lsig_evalmask = MPOOL_CALLOC(root->mempool, (root->ac_lsigs + 63) / 64, sizeof(uint64_t));
+    if (!root->ac_lsig_slot || !root->ac_lsig_evalmask) {
+        cli_errmsg("cli_ac_lsigs_build: Can't allocate memory for the lsig tables\n");
+        return CL_EMEM;
+    }
+
     for (i = 0; i < root->ac_lsigs; i++) {
         ac_lsig = root->ac_lsigtable[i];
 
-        if (ac_lsig->type != CLI_LSIG_NORMAL || (ac_lsig->logic_flags & CLI_LSIG_LOGIC_COMPILED))
-            continue;
+        /* By default, an lsig gets all MAX_LDB_SUBSIGS counters and is always evaluated. */
+        slots = MAX_LDB_SUBSIGS;
+        root->ac_lsig_evalmask[i / 64] |= (uint64_t)1 << (i % 64);
 
-        ret = cli_ac_lsig_compile(ac_lsig->u.logic, &prog, &prog_len, &max_id);
-        if (ret == CL_EMEM) {
-            cli_errmsg("cli_ac_lsigs_build: Can't allocate memory for a compiled logical expression\n");
-            return CL_EMEM;
-        }
-        if (ret == CL_SUCCESS) {
-            uint8_t *mprog = MPOOL_MALLOC(root->mempool, prog_len);
-            if (!mprog) {
-                free(prog);
-                cli_errmsg("cli_ac_lsigs_build: Can't allocate memory for a compiled logical expression\n");
-                return CL_EMEM;
+        if (ac_lsig->type == CLI_LSIG_NORMAL) {
+            if (!(ac_lsig->logic_flags & CLI_LSIG_LOGIC_COMPILED)) {
+                ret = cli_ac_lsig_compile(ac_lsig->u.logic, &prog, &prog_len, &max_id);
+                if (ret == CL_EMEM) {
+                    cli_errmsg("cli_ac_lsigs_build: Can't allocate memory for a compiled logical expression\n");
+                    return CL_EMEM;
+                }
+                if (ret == CL_SUCCESS) {
+                    uint8_t *mprog = MPOOL_MALLOC(root->mempool, prog_len);
+                    if (!mprog) {
+                        free(prog);
+                        cli_errmsg("cli_ac_lsigs_build: Can't allocate memory for a compiled logical expression\n");
+                        return CL_EMEM;
+                    }
+                    memcpy(mprog, prog, prog_len);
+                    free(prog);
+                    prog = NULL;
+
+                    MPOOL_FREE(root->mempool, ac_lsig->u.logic);
+                    ac_lsig->u.logic_prog = mprog;
+                    ac_lsig->logic_flags |= CLI_LSIG_LOGIC_COMPILED;
+                    ac_lsig->logic_max_id = max_id;
+                } else {
+                    cli_dbgmsg("cli_ac_lsigs_build: Logical expression of %s is evaluated without compiling it\n", ac_lsig->virname);
+                }
             }
-            memcpy(mprog, prog, prog_len);
-            free(prog);
-            prog = NULL;
 
-            MPOOL_FREE(root->mempool, ac_lsig->u.logic);
-            ac_lsig->u.logic_prog = mprog;
-            ac_lsig->logic_flags |= CLI_LSIG_LOGIC_COMPILED;
-        } else {
-            cli_dbgmsg("cli_ac_lsigs_build: Logical expression of %s is evaluated without compiling it\n", ac_lsig->virname);
+            if (ac_lsig->logic_flags & CLI_LSIG_LOGIC_COMPILED) {
+                /*
+                 * The expression only reads the counters of its subsig ids and
+                 * the subsig matchers only write the counters of the lsig's subsigs.
+                 * Bytecode reads all MAX_LDB_SUBSIGS counters, and byte compare
+                 * subsigs may refer to any subsig id: those keep the full set.
+                 */
+                if (!ac_lsig->bc_idx && ac_lsig->tdb.subsigs <= MAX_LDB_SUBSIGS) {
+                    slots = MAX(ac_lsig->tdb.subsigs, (uint32_t)ac_lsig->logic_max_id + 1);
+                }
+
+                /*
+                 * If the expression is false when no subsig matched, the lsig
+                 * only needs to be evaluated for scans in which one of its subsigs matched.
+                 */
+                if (!lsig_prog_eval(ac_lsig->u.logic_prog, nocounts)) {
+                    root->ac_lsig_evalmask[i / 64] &= ~((uint64_t)1 << (i % 64));
+                }
+            }
+        }
+
+        root->ac_lsig_slot[i] = slots;
+    }
+
+    for (i = 0; i < root->bcomp_metas; i++) {
+        const struct cli_bcomp_meta *bcomp = root->bcomp_metatable[i];
+        if (bcomp->lsigid[0] && bcomp->lsigid[1] < root->ac_lsigs) {
+            root->ac_lsig_slot[bcomp->lsigid[1]] = MAX_LDB_SUBSIGS;
         }
     }
+
+    /* Turn the counts into offsets */
+    nslots = 0;
+    for (i = 0; i < root->ac_lsigs; i++) {
+        slots                 = root->ac_lsig_slot[i];
+        root->ac_lsig_slot[i] = nslots;
+        nslots += slots;
+    }
+    root->ac_lsig_slots = nslots;
 
     return CL_SUCCESS;
 }
@@ -2021,11 +2089,15 @@ inline static int ac_findmatch(const unsigned char *buffer, uint32_t offset, uin
     return 0;
 }
 
-cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t lsigs, uint32_t reloffsigs, uint8_t tracklen)
+/*
+ * lsig_slot[i] is the index of the first subsig counter of lsig i in the
+ * per-scan arrays, lsig_slots the total number of counters. Without a layout
+ * (lsig_slot == NULL), each lsig gets MAX_LDB_SUBSIGS counters.
+ */
+static cl_error_t ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t lsigs, const uint32_t *lsig_slot, uint32_t lsig_slots, uint32_t reloffsigs)
 {
-    unsigned int i, j;
-
-    UNUSEDPARAM(tracklen);
+    cl_error_t ret = CL_EMEM;
+    uint32_t i;
 
     if (!data) {
         cli_errmsg("cli_ac_init: data == NULL\n");
@@ -2038,7 +2110,7 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
         data->offset = (uint32_t *)malloc(reloffsigs * 2 * sizeof(uint32_t));
         if (!data->offset) {
             cli_errmsg("cli_ac_init: Can't allocate memory for data->offset\n");
-            return CL_EMEM;
+            goto done;
         }
         for (i = 0; i < reloffsigs * 2; i += 2)
             data->offset[i] = CLI_OFF_NONE;
@@ -2049,117 +2121,60 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
         data->offmatrix = (uint32_t ***)calloc(partsigs, sizeof(uint32_t **));
         if (!data->offmatrix) {
             cli_errmsg("cli_ac_init: Can't allocate memory for data->offmatrix\n");
-
-            if (reloffsigs)
-                free(data->offset);
-
-            return CL_EMEM;
+            goto done;
         }
     }
 
     data->lsigs = lsigs;
     if (lsigs) {
-        data->lsigcnt = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
-        if (!data->lsigcnt) {
-            if (partsigs)
-                free(data->offmatrix);
+        uint32_t *lsigcnt, *suboff_last, *suboff_first;
 
-            if (reloffsigs)
-                free(data->offset);
+        if (!lsig_slot)
+            lsig_slots = lsigs * MAX_LDB_SUBSIGS;
+        if (!lsig_slots)
+            lsig_slots = 1;
 
-            cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigcnt\n");
-            return CL_EMEM;
-        }
-        data->lsigcnt[0] = (uint32_t *)calloc(lsigs * 64, sizeof(uint32_t));
-        if (!data->lsigcnt[0]) {
-            free(data->lsigcnt);
-            if (partsigs)
-                free(data->offmatrix);
-
-            if (reloffsigs)
-                free(data->offset);
-
-            cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigcnt[0]\n");
-            return CL_EMEM;
-        }
-        for (i = 1; i < lsigs; i++)
-            data->lsigcnt[i] = data->lsigcnt[0] + 64 * i;
-        data->yr_matches = (uint8_t *)calloc(lsigs, sizeof(uint8_t));
-        if (data->yr_matches == NULL) {
-            free(data->lsigcnt[0]);
-            free(data->lsigcnt);
-            if (partsigs)
-                free(data->offmatrix);
-
-            if (reloffsigs)
-                free(data->offset);
-            return CL_EMEM;
-        }
-
-        /* subsig offsets */
-        data->lsig_matches = (struct cli_lsig_matches **)calloc(lsigs, sizeof(struct cli_lsig_matches *));
-        if (!data->lsig_matches) {
-            free(data->yr_matches);
-            free(data->lsigcnt[0]);
-            free(data->lsigcnt);
-            if (partsigs)
-                free(data->offmatrix);
-
-            if (reloffsigs)
-                free(data->offset);
-
-            cli_errmsg("cli_ac_init: Can't allocate memory for data->lsig_matches\n");
-            return CL_EMEM;
-        }
+        data->lsigcnt          = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
         data->lsigsuboff_last  = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
         data->lsigsuboff_first = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
-        if (!data->lsigsuboff_last || !data->lsigsuboff_first) {
-            free(data->lsig_matches);
-            free(data->lsigsuboff_last);
-            free(data->lsigsuboff_first);
-            free(data->yr_matches);
-            free(data->lsigcnt[0]);
-            free(data->lsigcnt);
-            if (partsigs)
-                free(data->offmatrix);
+        data->yr_matches       = (uint8_t *)calloc(lsigs, sizeof(uint8_t));
+        data->lsig_matches     = (struct cli_lsig_matches **)calloc(lsigs, sizeof(struct cli_lsig_matches *));
+        data->lsig_touched     = (uint64_t *)calloc((lsigs + 63) / 64, sizeof(uint64_t));
+        lsigcnt                = (uint32_t *)calloc(lsig_slots, sizeof(uint32_t));
+        suboff_last            = (uint32_t *)malloc(lsig_slots * sizeof(uint32_t));
+        suboff_first           = (uint32_t *)malloc(lsig_slots * sizeof(uint32_t));
 
-            if (reloffsigs)
-                free(data->offset);
+        /* lsigcnt[0] etc. always point to the start of the arrays, they are freed through them */
+        if (data->lsigcnt)
+            data->lsigcnt[0] = lsigcnt;
+        if (data->lsigsuboff_last)
+            data->lsigsuboff_last[0] = suboff_last;
+        if (data->lsigsuboff_first)
+            data->lsigsuboff_first[0] = suboff_first;
 
-            cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigsuboff_(last|first)\n");
-            return CL_EMEM;
+        if (!data->lsigcnt || !data->lsigsuboff_last || !data->lsigsuboff_first || !data->yr_matches ||
+            !data->lsig_matches || !data->lsig_touched || !lsigcnt || !suboff_last || !suboff_first) {
+            if (!data->lsigcnt)
+                free(lsigcnt);
+            if (!data->lsigsuboff_last)
+                free(suboff_last);
+            if (!data->lsigsuboff_first)
+                free(suboff_first);
+            cli_errmsg("cli_ac_init: Can't allocate memory for the lsig data\n");
+            goto done;
         }
-        data->lsigsuboff_last[0]  = (uint32_t *)calloc(lsigs * 64, sizeof(uint32_t));
-        data->lsigsuboff_first[0] = (uint32_t *)calloc(lsigs * 64, sizeof(uint32_t));
-        if (!data->lsigsuboff_last[0] || !data->lsigsuboff_first[0]) {
-            free(data->lsig_matches);
-            free(data->lsigsuboff_last[0]);
-            free(data->lsigsuboff_first[0]);
-            free(data->lsigsuboff_last);
-            free(data->lsigsuboff_first);
-            free(data->yr_matches);
-            free(data->lsigcnt[0]);
-            free(data->lsigcnt);
-            if (partsigs)
-                free(data->offmatrix);
 
-            if (reloffsigs)
-                free(data->offset);
+        for (i = 0; i < lsig_slots; i++) {
+            suboff_last[i]  = CLI_OFF_NONE;
+            suboff_first[i] = CLI_OFF_NONE;
+        }
 
-            cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigsuboff_(last|first)[0]\n");
-            return CL_EMEM;
-        }
-        for (j = 0; j < 64; j++) {
-            data->lsigsuboff_last[0][j]  = CLI_OFF_NONE;
-            data->lsigsuboff_first[0][j] = CLI_OFF_NONE;
-        }
-        for (i = 1; i < lsigs; i++) {
-            data->lsigsuboff_last[i]  = data->lsigsuboff_last[0] + 64 * i;
-            data->lsigsuboff_first[i] = data->lsigsuboff_first[0] + 64 * i;
-            for (j = 0; j < 64; j++) {
-                data->lsigsuboff_last[i][j]  = CLI_OFF_NONE;
-                data->lsigsuboff_first[i][j] = CLI_OFF_NONE;
-            }
+        for (i = 0; i < lsigs; i++) {
+            uint32_t slot = lsig_slot ? lsig_slot[i] : i * MAX_LDB_SUBSIGS;
+
+            data->lsigcnt[i]          = lsigcnt + slot;
+            data->lsigsuboff_last[i]  = suboff_last + slot;
+            data->lsigsuboff_first[i] = suboff_first + slot;
         }
     }
     for (i = 0; i < 32; i++)
@@ -2167,7 +2182,28 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
 
     data->min_partno = 1;
 
-    return CL_SUCCESS;
+    ret = CL_SUCCESS;
+
+done:
+    if (CL_SUCCESS != ret) {
+        cli_ac_freedata(data);
+    }
+    return ret;
+}
+
+cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t lsigs, uint32_t reloffsigs, uint8_t tracklen)
+{
+    UNUSEDPARAM(tracklen);
+
+    return ac_initdata(data, partsigs, lsigs, NULL, 0, reloffsigs);
+}
+
+cl_error_t cli_ac_initdata_root(struct cli_ac_data *data, const struct cli_matcher *root)
+{
+    if (!root)
+        return ac_initdata(data, 0, 0, NULL, 0, 0);
+
+    return ac_initdata(data, root->ac_partsigs, root->ac_lsigs, root->ac_lsig_slot, root->ac_lsig_slots, root->ac_reloff_num);
 }
 
 cl_error_t cli_ac_caloff(const struct cli_matcher *root, struct cli_ac_data *data, const struct cli_target_info *info)
@@ -2203,21 +2239,28 @@ void cli_ac_freedata(struct cli_ac_data *data)
         return;
 
     if (data->partsigs) {
-        for (i = 0; i < data->partsigs; i++) {
-            if (data->offmatrix[i]) {
-                free(data->offmatrix[i][0]);
-                free(data->offmatrix[i]);
+        if (data->offmatrix) {
+            for (i = 0; i < data->partsigs; i++) {
+                if (data->offmatrix[i]) {
+                    free(data->offmatrix[i][0]);
+                    free(data->offmatrix[i]);
+                }
             }
+            free(data->offmatrix);
+            data->offmatrix = NULL;
         }
-        free(data->offmatrix);
-        data->offmatrix = NULL;
-        data->partsigs  = 0;
+        data->partsigs = 0;
     }
 
     if (data->lsigs) {
         if (data->lsig_matches) {
-            for (i = 0; i < data->lsigs; i++) {
+            /* lsig_matches[] entries only exist for lsigs marked in lsig_touched[] */
+            for (i = 0; data->lsig_touched && i < data->lsigs; i++) {
                 struct cli_lsig_matches *ls_matches;
+                if (!data->lsig_touched[i / 64]) {
+                    i |= 63;
+                    continue;
+                }
                 if ((ls_matches = data->lsig_matches[i])) {
                     uint32_t j;
                     for (j = 0; j < ls_matches->subsigs; j++) {
@@ -2231,20 +2274,33 @@ void cli_ac_freedata(struct cli_ac_data *data)
                 }
             }
             free(data->lsig_matches);
-            data->lsig_matches = 0;
+            data->lsig_matches = NULL;
         }
+        free(data->lsig_touched);
+        data->lsig_touched = NULL;
         free(data->yr_matches);
-        free(data->lsigcnt[0]);
-        free(data->lsigcnt);
-        free(data->lsigsuboff_last[0]);
-        free(data->lsigsuboff_last);
-        free(data->lsigsuboff_first[0]);
-        free(data->lsigsuboff_first);
+        data->yr_matches = NULL;
+        if (data->lsigcnt) {
+            free(data->lsigcnt[0]);
+            free(data->lsigcnt);
+            data->lsigcnt = NULL;
+        }
+        if (data->lsigsuboff_last) {
+            free(data->lsigsuboff_last[0]);
+            free(data->lsigsuboff_last);
+            data->lsigsuboff_last = NULL;
+        }
+        if (data->lsigsuboff_first) {
+            free(data->lsigsuboff_first[0]);
+            free(data->lsigsuboff_first);
+            data->lsigsuboff_first = NULL;
+        }
         data->lsigs = 0;
     }
 
     if (data->reloffsigs) {
         free(data->offset);
+        data->offset     = NULL;
         data->reloffsigs = 0;
     }
 }
@@ -2297,6 +2353,7 @@ inline static cl_error_t ac_addtype(struct cli_matched_type **list, cli_file_t t
 
 void lsig_increment_subsig_match(struct cli_ac_data *mdata, uint32_t lsig_id, uint32_t subsig_id)
 {
+    cli_ac_lsig_touch(mdata, lsig_id);
     mdata->lsigcnt[lsig_id][subsig_id]++;
 }
 
@@ -2306,6 +2363,8 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
     const struct cli_lsig_tdb *tdb    = &ac_lsig->tdb;
 
     if (realoff != CLI_OFF_NONE) {
+        cli_ac_lsig_touch(mdata, lsig_id);
+
         if (mdata->lsigsuboff_first[lsig_id][subsig_id] == CLI_OFF_NONE) {
             /* If this is the first subsig in the lsig, store the offset in the first-list. */
             mdata->lsigsuboff_first[lsig_id][subsig_id] = realoff;

@@ -881,6 +881,8 @@ pub struct cli_ac_data {
     #[doc = " Hashset for versioninfo matching"]
     pub vinfo: *const cli_hashset,
     pub min_partno: u32,
+    #[doc = " Bitmap of the lsigs that had a subsig match in this scan"]
+    pub lsig_touched: *mut u64,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1096,6 +1098,7 @@ pub struct cli_ac_lsig {
     pub type_: lsig_type_t,
     pub flag: u8,
     pub logic_flags: u8,
+    pub logic_max_id: u8,
     pub u: cli_ac_lsig__bindgen_ty_1,
     pub virname: *mut ::std::os::raw::c_char,
     pub tdb: cli_lsig_tdb,
@@ -1129,6 +1132,9 @@ pub struct cli_matcher {
     pub ac_patterns: u32,
     pub ac_lsigs: u32,
     pub ac_lsigtable: *mut *mut cli_ac_lsig,
+    pub ac_lsig_slot: *mut u32,
+    pub ac_lsig_slots: u32,
+    pub ac_lsig_evalmask: *mut u64,
     pub ac_root: *mut cli_ac_node,
     pub ac_nodetable: *mut *mut cli_ac_node,
     pub ac_listtable: *mut *mut cli_ac_list,

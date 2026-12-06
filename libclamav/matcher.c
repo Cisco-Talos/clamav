@@ -296,7 +296,7 @@ cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint32_t 
 
         if (!acdata) {
             // no ac matcher data was provided, so we need to initialize our own.
-            ret = cli_ac_initdata(&matcher_data, target_ac_root->ac_partsigs, target_ac_root->ac_lsigs, target_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
+            ret = cli_ac_initdata_root(&matcher_data, target_ac_root);
             if (CL_SUCCESS != ret) {
                 return ret;
             }
@@ -321,7 +321,7 @@ cl_error_t cli_scan_buff(const unsigned char *buffer, uint32_t length, uint32_t 
 
     if (!acdata) {
         // no ac matcher data was provided, so we need to initialize our own.
-        ret = cli_ac_initdata(&matcher_data, generic_ac_root->ac_partsigs, generic_ac_root->ac_lsigs, generic_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
+        ret = cli_ac_initdata_root(&matcher_data, generic_ac_root);
         if (CL_SUCCESS != ret) {
             return ret;
         }
@@ -1019,34 +1019,85 @@ static cl_error_t yara_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_a
 }
 #endif
 
-cl_error_t cli_exp_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_data *acdata, struct cli_target_info *target_info)
+static cl_error_t exp_eval_one(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_data *acdata, struct cli_target_info *target_info, uint32_t i)
 {
-    uint32_t i;
     cl_error_t status = CL_SUCCESS;
 
-    for (i = 0; i < root->ac_lsigs; i++) {
-        if (root->ac_lsigtable[i]->type == CLI_LSIG_NORMAL) {
-            status = lsig_eval(ctx, root, acdata, target_info, i);
-        }
+    if (root->ac_lsigtable[i]->type == CLI_LSIG_NORMAL) {
+        status = lsig_eval(ctx, root, acdata, target_info, i);
+    }
 #ifdef HAVE_YARA
-        else if (root->ac_lsigtable[i]->type == CLI_YARA_NORMAL || root->ac_lsigtable[i]->type == CLI_YARA_OFFSET) {
-            status = yara_eval(ctx, root, acdata, target_info, i);
-        }
+    else if (root->ac_lsigtable[i]->type == CLI_YARA_NORMAL || root->ac_lsigtable[i]->type == CLI_YARA_OFFSET) {
+        status = yara_eval(ctx, root, acdata, target_info, i);
+    }
 #endif
 
-        if (CL_SUCCESS != status) {
-            break;
-        }
+    return status;
+}
 
-        if (i % 10 == 0) {
-            // Check the time limit every n'th lsig.
-            // In testing with a large signature set, we found n = 10 to be just as fast as 100 or
-            // 1000 and has a significant performance improvement over checking with every lsig.
-            status = cli_checktimelimit(ctx);
+cl_error_t cli_exp_eval(cli_ctx *ctx, struct cli_matcher *root, struct cli_ac_data *acdata, struct cli_target_info *target_info)
+{
+    uint32_t i, w, evaluated = 0;
+    uint64_t bits;
+    cl_error_t status = CL_SUCCESS;
+
+    if (!root->ac_lsig_evalmask || !acdata->lsig_touched || acdata->lsigs != root->ac_lsigs) {
+        /* No information on which lsigs may match: evaluate all of them. */
+        for (i = 0; i < root->ac_lsigs; i++) {
+            status = exp_eval_one(ctx, root, acdata, target_info, i);
             if (CL_SUCCESS != status) {
-                cli_dbgmsg("Exceeded scan time limit while evaluating logical and yara signatures (max: %u)\n", ctx->engine->maxscantime);
                 break;
             }
+
+            if (i % 10 == 0) {
+                // Check the time limit every n'th lsig.
+                // In testing with a large signature set, we found n = 10 to be just as fast as 100 or
+                // 1000 and has a significant performance improvement over checking with every lsig.
+                status = cli_checktimelimit(ctx);
+                if (CL_SUCCESS != status) {
+                    cli_dbgmsg("Exceeded scan time limit while evaluating logical and yara signatures (max: %u)\n", ctx->engine->maxscantime);
+                    break;
+                }
+            }
+        }
+
+        return status;
+    }
+
+    /*
+     * Only evaluate the lsigs that had a subsig match in this scan, plus those
+     * that may match without any subsig match (see cli_ac_lsigs_build()).
+     * Any other lsig evaluates to false and evaluating it has no side effects.
+     * Lsigs are evaluated in the same (ascending) order as above.
+     */
+    for (w = 0; w < (root->ac_lsigs + 63) / 64; w++) {
+        bits = root->ac_lsig_evalmask[w] | acdata->lsig_touched[w];
+
+        for (i = w * 64; bits; i++, bits >>= 1) {
+            if (!(bits & 1)) {
+                continue;
+            }
+
+            status = exp_eval_one(ctx, root, acdata, target_info, i);
+            if (CL_SUCCESS != status) {
+                return status;
+            }
+
+            if (evaluated++ % 10 == 0) {
+                // Check the time limit every n'th evaluated lsig.
+                status = cli_checktimelimit(ctx);
+                if (CL_SUCCESS != status) {
+                    cli_dbgmsg("Exceeded scan time limit while evaluating logical and yara signatures (max: %u)\n", ctx->engine->maxscantime);
+                    return status;
+                }
+            }
+        }
+    }
+
+    if (!evaluated && root->ac_lsigs) {
+        status = cli_checktimelimit(ctx);
+        if (CL_SUCCESS != status) {
+            cli_dbgmsg("Exceeded scan time limit while evaluating logical and yara signatures (max: %u)\n", ctx->engine->maxscantime);
         }
     }
 
@@ -1178,7 +1229,7 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
         /* If we're not doing a filetype-only scan, so we definitely need to include generic signatures.
            So initialize the ac data for the generic signatures root. */
 
-        ret = cli_ac_initdata(&generic_ac_data, generic_ac_root->ac_partsigs, generic_ac_root->ac_lsigs, generic_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
+        ret = cli_ac_initdata_root(&generic_ac_data, generic_ac_root);
         if (CL_SUCCESS != ret) {
             goto done;
         }
@@ -1203,7 +1254,7 @@ cl_error_t cli_scan_fmap(cli_ctx *ctx, cli_file_t ftype, bool filetype_only, str
         /* We have to match against target-specific signatures.
            So initialize the ac data for the target-specific signatures root. */
 
-        ret = cli_ac_initdata(&target_ac_data, target_ac_root->ac_partsigs, target_ac_root->ac_lsigs, target_ac_root->ac_reloff_num, CLI_DEFAULT_AC_TRACKLEN);
+        ret = cli_ac_initdata_root(&target_ac_data, target_ac_root);
         if (CL_SUCCESS != ret) {
             goto done;
         }

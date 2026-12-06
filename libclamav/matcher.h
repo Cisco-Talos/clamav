@@ -128,6 +128,7 @@ struct cli_ac_lsig {
     lsig_type_t type;
     uint8_t flag;
     uint8_t logic_flags;
+    uint8_t logic_max_id; /* highest subsig id used by the compiled expression */
     union {
         char *logic;
         uint8_t *logic_prog; /* if (logic_flags & CLI_LSIG_LOGIC_COMPILED) */
@@ -155,6 +156,9 @@ struct cli_matcher {
     /* Extended Aho-Corasick */
     uint32_t ac_partsigs, ac_nodes, ac_lists, ac_patterns, ac_lsigs;
     struct cli_ac_lsig **ac_lsigtable;
+    uint32_t *ac_lsig_slot;     /* index of each lsig's first subsig counter in the per-scan arrays */
+    uint32_t ac_lsig_slots;     /* number of subsig counters needed for all lsigs */
+    uint64_t *ac_lsig_evalmask; /* bitmap: lsigs to evaluate even when none of their subsigs matched */
     struct cli_ac_node *ac_root, **ac_nodetable;
     struct cli_ac_list **ac_listtable;
     struct cli_ac_patt **ac_pattable;

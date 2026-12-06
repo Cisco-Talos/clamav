@@ -70,7 +70,22 @@ typedef struct cli_ac_data {
     /** Hashset for versioninfo matching */
     const struct cli_hashset *vinfo;
     uint32_t min_partno;
+    /** Bitmap of the lsigs that had a subsig match in this scan */
+    uint64_t *lsig_touched;
 } cli_ac_data;
+
+/**
+ * @brief Record that a subsig of a logical signature matched in this scan.
+ *
+ * Must be called whenever lsigcnt[lsig_id][] or lsigsuboff_*[lsig_id][] are updated,
+ * because cli_exp_eval() skips lsigs that are not marked, unless they need to be
+ * evaluated anyway (see cli_ac_lsigs_build()).
+ */
+static inline void cli_ac_lsig_touch(struct cli_ac_data *mdata, uint32_t lsig_id)
+{
+    if (mdata->lsig_touched)
+        mdata->lsig_touched[lsig_id / 64] |= (uint64_t)1 << (lsig_id % 64);
+}
 
 struct cli_alt_node {
     uint16_t *str;
@@ -152,6 +167,17 @@ void lsig_increment_subsig_match(struct cli_ac_data *mdata, uint32_t lsig_id, ui
 cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t lsigs, uint32_t reloffsigs, uint8_t tracklen);
 
 /**
+ * @brief Initialize the per-scan matcher data for a matcher root.
+ *
+ * Same as cli_ac_initdata(), but sizes the lsig data after the lsig layout of
+ * the root (see cli_ac_lsigs_build()), which is much smaller.
+ *
+ * @param data  The matcher data to initialize.
+ * @param root  The matcher root. May be NULL.
+ */
+cl_error_t cli_ac_initdata_root(struct cli_ac_data *data, const struct cli_matcher *root);
+
+/**
  * @brief Increment the count for a subsignature of a logical signature.
  *
  * Increment a logical signature subsignature match count.
@@ -194,7 +220,9 @@ int cli_ac_lsig_match(const struct cli_ac_lsig *ac_lsig, const uint32_t *lsigcnt
 /**
  * @brief Prepare the lsigs of a matcher root for scanning.
  *
- * Compiles the logical expressions.
+ * Compiles the logical expressions, lays out the per-scan subsig counters
+ * (cli_ac_initdata_root()) and decides which lsigs have to be evaluated even
+ * if none of their subsigs matched (cli_exp_eval()).
  * Must be called once all signatures are loaded.
  */
 cl_error_t cli_ac_lsigs_build(struct cli_matcher *root);
