@@ -189,14 +189,15 @@ class TC(testcase.TestCase):
         self.verify_valgrind_log()
 
     def scan(self, extra_args, prefilter):
-        command = '{valgrind} {valgrind_args} {clamscan} -d {path_db} -r {extra_args} {path_files}'.format(
+        # (set in the command: execute_command() doesn't pass env_vars on)
+        command = '{env}{valgrind} {valgrind_args} {clamscan} -d {path_db} -r {extra_args} {path_files}'.format(
+            env='' if prefilter else 'CLAMAV_PCRE_NO_PREFILTER=1 ',
             valgrind=TC.valgrind, valgrind_args=TC.valgrind_args, clamscan=TC.clamscan,
             path_db=TC.path_db / 'pcrelit.ldb',
             extra_args=extra_args,
             path_files=TC.path_files,
         )
-        env_vars = {} if prefilter else {'CLAMAV_PCRE_NO_PREFILTER': '1'}
-        output = self.execute_command(command, env_vars=env_vars)
+        output = self.execute_command(command)
 
         assert output.ec == 1  # virus
 
