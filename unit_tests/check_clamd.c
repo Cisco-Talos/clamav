@@ -435,10 +435,12 @@ START_TEST(test_selfcheck)
     const int max_attempts = 60; /* timeout ~3m with check each 3s */
     const int sleep_ms = 3000;
 
-    conn_setup();
-
     do {
         const char *cmd = "nSELFCHECK\n";
+
+        /* clamd closes the connection after replying to a non-session command,
+         * so every attempt needs a new connection. */
+        conn_setup();
         len = strlen(cmd);
         rc = send(sockd, cmd, len, 0);
         ck_assert_msg((size_t)rc == len, "Unable to send(): %s\n", strerror(errno));
@@ -465,6 +467,7 @@ START_TEST(test_selfcheck)
         /* still reloading, wait then retry */
         free(recvdata);
         recvdata = NULL;
+        conn_teardown();
 
 #if defined(_WIN32)
         Sleep(sleep_ms);
@@ -476,8 +479,6 @@ START_TEST(test_selfcheck)
     } while (++attempts < max_attempts);
 
     ck_abort_msg("SELFCHECK did not reach DBUPTODATE within timeout");
-
-    conn_teardown();
 }
 END_TEST
 
