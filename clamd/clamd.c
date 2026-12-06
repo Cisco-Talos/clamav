@@ -715,13 +715,16 @@ int main(int argc, char **argv)
             logg(LOGG_INFO_NF, "FIPS crypto hash limits enabled.\n");
         }
 
-        if ((ret = cl_load(dbdir, engine, &sigs, dboptions))) {
+        /* Take the SelfCheck baseline before loading, as reload_db() does,
+         * so that a database replaced during the load is reloaded by the
+         * next SelfCheck rather than missed until the next update. */
+        if ((ret = statinidir(dbdir))) {
             logg(LOGG_ERROR, "%s\n", cl_strerror(ret));
             ret = 1;
             break;
         }
 
-        if ((ret = statinidir(dbdir))) {
+        if ((ret = cl_load(dbdir, engine, &sigs, dboptions))) {
             logg(LOGG_ERROR, "%s\n", cl_strerror(ret));
             ret = 1;
             break;
