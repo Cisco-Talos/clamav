@@ -1024,6 +1024,7 @@ pub struct cli_pcre_data {
     pub options: ::std::os::raw::c_int,
     pub expression: *mut ::std::os::raw::c_char,
     pub search_offset: u32,
+    pub jit: ::std::os::raw::c_int,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

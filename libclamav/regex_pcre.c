@@ -140,6 +140,21 @@ cl_error_t cli_pcre_compile(struct cli_pcre_data *pd, long long unsigned match_l
     pcre2_set_match_limit(pd->mctx, match_limit);
     pcre2_set_recursion_limit(pd->mctx, match_limit_recursion);
 
+    /*
+     * JIT-compile the regex if PCRE2 supports JIT on this platform.
+     * If JIT isn't available or fails for this regex, the interpreter is used.
+     * See cli_pcre_match() for how the results are kept identical to the interpreter's.
+     *
+     * The JIT can be disabled with the CLAMAV_PCRE_NO_JIT environment variable.
+     * The tests do this under Valgrind, which reports the vectorized reads of the
+     * JIT code past the end of the subject (within the same allocation, and
+     * without effect on the result) as uses of uninitialised values.
+     */
+    pd->jit = 0;
+    if (!getenv("CLAMAV_PCRE_NO_JIT") && (0 == pcre2_jit_compile(pd->re, PCRE2_JIT_COMPLETE))) {
+        pd->jit = 1;
+    }
+
     /* non-dynamic allocated fields set by caller */
     pcre2_compile_context_free(cctx);
     pcre2_general_context_free(gctx);
@@ -160,6 +175,17 @@ int cli_pcre_match(struct cli_pcre_data *pd, const unsigned char *buffer, size_t
 
     /* execute the pcre and return */
     rc = pcre2_match(pd->re, buffer, buflen, startoffset, options, results->match_data, pd->mctx);
+    if (pd->jit && rc != PCRE2_ERROR_NOMATCH) {
+        /*
+         * The JIT applies the match limit differently from the interpreter and
+         * ignores the depth (recursion) limit. When it finds no match, the
+         * interpreter can't find one either (it would return no match, or
+         * stop at one of the limits, which is handled the same way).
+         * For everything else (a match, a limit or an error), let the
+         * interpreter decide, so the outcome is exactly the interpreter's.
+         */
+        rc = pcre2_match(pd->re, buffer, buflen, startoffset, options | PCRE2_NO_JIT, results->match_data, pd->mctx);
+    }
     if (rc < 0 && rc != PCRE2_ERROR_NOMATCH) {
         switch (rc) {
             case PCRE2_ERROR_CALLOUT:
