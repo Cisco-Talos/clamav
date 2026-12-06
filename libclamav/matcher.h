@@ -122,6 +122,7 @@ typedef enum lsig_type {
 } lsig_type_t;
 
 struct cli_bc;
+struct cli_pcre_lits;
 struct cli_ac_lsig {
     uint32_t id;
     unsigned bc_idx;
@@ -174,6 +175,7 @@ struct cli_matcher {
     uint32_t pcre_metas;
     struct cli_pcre_meta **pcre_metatable;
     uint32_t pcre_reloff_num, pcre_absoff_num;
+    struct cli_pcre_lits *pcre_lits; /* required literals of the regexes, see matcher-pcre-lit.h */
 
     /* Byte Compare */
     uint32_t bcomp_metas;

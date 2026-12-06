@@ -32,6 +32,7 @@
 #include "matcher.h"
 #include "matcher-ac.h"
 #include "matcher-pcre.h"
+#include "matcher-pcre-lit.h"
 #include "mpool.h"
 #include "readdb.h"
 #include "regex_pcre.h"
@@ -366,6 +367,90 @@ cl_error_t cli_pcre_addpatt(struct cli_matcher *root, const char *virname, const
     return CL_SUCCESS;
 }
 
+/*
+ * Required-literal prefilter (see matcher-pcre-lit.h).
+ *
+ * For each compiled regex, find literals of which every match must contain at least one.
+ * cli_pcre_scanbuf() looks for all of them in one pass over its buffer (the first time a
+ * regex that has them is about to run) and doesn't run a regex when none of its literals
+ * occurs anywhere in the buffer, as the regex can't match then: every subject PCRE is given
+ * is a part of that buffer. It is disabled by setting the CLAMAV_PCRE_NO_PREFILTER
+ * environment variable.
+ */
+static cl_error_t pcre_build_lits(struct cli_matcher *root, int disable_all)
+{
+    /* the compile options that don't change which literal bytes a match contains (CASELESS is handled) */
+    const uint32_t argok = PCRE2_CASELESS | PCRE2_DOTALL | PCRE2_MULTILINE | PCRE2_ANCHORED |
+                           PCRE2_DOLLAR_ENDONLY | PCRE2_UNGREEDY;
+    uint32_t allbad = PCRE2_UTF | PCRE2_UCP | PCRE2_EXTENDED | PCRE2_ALT_BSUX | PCRE2_AUTO_CALLOUT;
+    struct cli_pcre_lit_req req;
+    struct cli_pcre_meta *pm;
+    unsigned int i, nlit = 0;
+
+    cli_pcre_lits_free(root->pcre_lits);
+    root->pcre_lits = NULL;
+    for (i = 0; i < root->pcre_metas; ++i) {
+        root->pcre_metatable[i]->lit_count = 0;
+        root->pcre_metatable[i]->lit_first = 0;
+    }
+
+#ifdef PCRE2_EXTENDED_MORE
+    allbad |= PCRE2_EXTENDED_MORE;
+#endif
+#ifdef PCRE2_LITERAL
+    allbad |= PCRE2_LITERAL;
+#endif
+#ifdef PCRE2_MATCH_INVALID_UTF
+    allbad |= PCRE2_MATCH_INVALID_UTF;
+#endif
+
+    if (disable_all || !root->pcre_metas || getenv("CLAMAV_PCRE_NO_PREFILTER"))
+        return CL_SUCCESS;
+
+    root->pcre_lits = cli_pcre_lits_new();
+    if (!root->pcre_lits) {
+        cli_errmsg("cli_pcre_build: Unable to allocate memory for the regex literals\n");
+        return CL_EMEM;
+    }
+
+    for (i = 0; i < root->pcre_metas; ++i) {
+        uint32_t argopts = 0, allopts = 0;
+        const char *why = NULL;
+        int64_t first;
+
+        pm = root->pcre_metatable[i];
+        if ((pm->flags & CLI_PCRE_DISABLED) || !pm->pdata.re)
+            continue;
+        if (pcre2_pattern_info(pm->pdata.re, PCRE2_INFO_ARGOPTIONS, &argopts) ||
+            pcre2_pattern_info(pm->pdata.re, PCRE2_INFO_ALLOPTIONS, &allopts))
+            continue;
+        if ((argopts & ~argok) || (allopts & allbad)) {
+            pm_dbgmsg("cli_pcre_build: no literal prefilter for /%s/: options\n", pm->pdata.expression);
+            continue;
+        }
+        if (!cli_pcre_lit_extract(pm->pdata.expression, (argopts & PCRE2_CASELESS) ? 1 : 0, &req, &why)) {
+            pm_dbgmsg("cli_pcre_build: no literal prefilter for /%s/: %s\n", pm->pdata.expression, why);
+            continue;
+        }
+        first = cli_pcre_lits_add(root->pcre_lits, &req);
+        if (first < 0) {
+            cli_errmsg("cli_pcre_build: Unable to allocate memory for the regex literals\n");
+            return CL_EMEM;
+        }
+        pm->lit_first = (uint32_t)first;
+        pm->lit_count = (uint16_t)req.n;
+        nlit++;
+    }
+
+    if (cli_pcre_lits_finish(root->pcre_lits)) {
+        cli_errmsg("cli_pcre_build: Unable to allocate memory for the regex literals\n");
+        return CL_EMEM;
+    }
+    cli_dbgmsg("cli_pcre_build: required-literal prefilter for %u of %u regexes (%u literals)\n",
+               nlit, root->pcre_metas, cli_pcre_lits_count(root->pcre_lits));
+    return CL_SUCCESS;
+}
+
 cl_error_t cli_pcre_build(struct cli_matcher *root, long long unsigned match_limit, long long unsigned recmatch_limit, const struct cli_dconf *dconf)
 {
     unsigned int i;
@@ -443,7 +528,7 @@ cl_error_t cli_pcre_build(struct cli_matcher *root, long long unsigned match_lim
         }
     }
 
-    return CL_SUCCESS;
+    return pcre_build_lits(root, disable_all);
 }
 
 /* TODO - handle VI and Macro offset types */
@@ -563,6 +648,39 @@ int cli_pcre_qoff(struct cli_pcre_meta *pm, uint32_t length, uint32_t *adjbuffer
     return CL_SUCCESS;
 }
 
+static unsigned int count_found(const uint8_t *found, uint32_t n)
+{
+    unsigned int c = 0;
+    uint32_t i;
+    for (i = 0; i < n; i++)
+        c += found[i];
+    return c;
+}
+
+/*
+ * Returns 1 if none of the required literals of pm occurs in buffer[0..length), 0 otherwise.
+ * The first call does one pass over the buffer for the literals of all regexes of the root.
+ * If the memory for that can't be allocated, *failed is set and the regexes are run as usual.
+ */
+static int pcre_lits_absent(const struct cli_matcher *root, const struct cli_pcre_meta *pm,
+                            const unsigned char *buffer, uint32_t length, uint8_t **found, int *failed)
+{
+    uint32_t k;
+
+    if (!*found) {
+        *found = calloc(cli_pcre_lits_count(root->pcre_lits), 1);
+        if (!*found) {
+            *failed = 1;
+            return 0;
+        }
+        cli_pcre_lits_scan(root->pcre_lits, buffer, length, *found);
+    }
+    for (k = 0; k < pm->lit_count; k++)
+        if ((*found)[pm->lit_first + k])
+            return 0;
+    return 1;
+}
+
 cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const char **virname, struct cli_ac_result **res, const struct cli_matcher *root, struct cli_ac_data *mdata, const struct cli_pcre_off *data, cli_ctx *ctx)
 {
     cl_error_t ret = CL_SUCCESS;
@@ -578,6 +696,10 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
     int rc          = 0;
     int options     = 0;
     uint32_t offset = 0;
+
+    uint8_t *lit_found          = NULL; /* required literals seen in buffer, see pcre_build_lits() */
+    int lit_failed              = 0;
+    unsigned int lit_candidates = 0, lit_skipped = 0;
 
     if ((root->pcre_metas == 0) || (!root->pcre_metatable) || (ctx && ctx->dconf && !(ctx->dconf->pcre & PCRE_CONF_SUPPORT)))
         return CL_SUCCESS;
@@ -687,7 +809,19 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
 
             /* performance metrics */
             cli_event_time_start(p_sigevents, pm->sigtime_id);
-            rc = cli_pcre_match(pd, buffer + adjbuffer, adjlength, offset, options, &p_res);
+            if (pm->lit_count && root->pcre_lits && !lit_failed && pcre_lits_absent(root, pm, buffer, length, &lit_found, &lit_failed)) {
+                /*
+                 * None of the literals that every match must contain occurs in buffer, which contains
+                 * the subject. Do what cli_pcre_match() does when there is no match.
+                 */
+                rc             = PCRE2_ERROR_NOMATCH;
+                p_res.match[0] = p_res.match[1] = 0;
+                lit_skipped++;
+            } else {
+                rc = cli_pcre_match(pd, buffer + adjbuffer, adjlength, offset, options, &p_res);
+            }
+            if (pm->lit_count)
+                lit_candidates++;
             cli_event_time_stop(p_sigevents, pm->sigtime_id);
             /* if debug, generate a match report */
             if (cli_debug_flag)
@@ -771,6 +905,11 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
     /* free match results */
     cli_pcre_results_free(&p_res);
 
+    if (lit_candidates && cli_debug_flag)
+        cli_dbgmsg("cli_pcre_scanbuf: required-literal prefilter skipped %u of %u regex runs with literals (%u literals in the %u byte buffer)\n",
+                   lit_skipped, lit_candidates, lit_found ? count_found(lit_found, cli_pcre_lits_count(root->pcre_lits)) : 0, length);
+    free(lit_found);
+
     return ret;
 }
 
@@ -807,6 +946,9 @@ void cli_pcre_freetable(struct cli_matcher *root)
         cli_pcre_freemeta(root, pm);
         MPOOL_FREE(root->mempool, pm);
     }
+
+    cli_pcre_lits_free(root->pcre_lits);
+    root->pcre_lits = NULL;
 
     /* free holding structures and set count to zero */
     MPOOL_FREE(root->mempool, root->pcre_metatable);

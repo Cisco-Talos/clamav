@@ -1028,6 +1028,11 @@ pub struct cli_pcre_data {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct cli_pcre_lits {
+    _unused: [u8; 0],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct cli_pcre_meta {
     pub trigger: *mut ::std::os::raw::c_char,
     pub lsigid: [u32; 3usize],
@@ -1040,6 +1045,8 @@ pub struct cli_pcre_meta {
     pub sigtime_id: u32,
     pub sigmatch_id: u32,
     pub trigger_empty: u8,
+    pub lit_count: u16,
+    pub lit_first: u32,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1153,6 +1160,7 @@ pub struct cli_matcher {
     pub pcre_metatable: *mut *mut cli_pcre_meta,
     pub pcre_reloff_num: u32,
     pub pcre_absoff_num: u32,
+    pub pcre_lits: *mut cli_pcre_lits,
     pub bcomp_metas: u32,
     pub bcomp_metatable: *mut *mut cli_bcomp_meta,
     pub fuzzy_hashmap: fuzzyhashmap_t,

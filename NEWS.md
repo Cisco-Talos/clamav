@@ -33,6 +33,14 @@ ClamAV 1.6.0 includes the following improvements and changes:
   2x faster and emails about 25% faster. Setting the `CLAMAV_PCRE_NO_JIT`
   environment variable disables the JIT.
 
+- PCRE subsignatures are skipped when they can't match: when the signatures are
+  loaded, a literal that every match of a regex must contain is extracted
+  (e.g. `Renv_Bruna.jar` from `/Renv_Bruna\.jar/`), and a regex is not run on
+  a buffer in which none of its literals occurs. All literals are searched for
+  in one pass over the buffer. Detection results are unchanged; regexes for
+  which no such literal can be found reliably run as before. Setting the
+  `CLAMAV_PCRE_NO_PREFILTER` environment variable disables this.
+
 ### Bug fixes
 
 ### Acknowledgments
