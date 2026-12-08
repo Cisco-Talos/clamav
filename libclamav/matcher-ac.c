@@ -1841,8 +1841,16 @@ void lsig_increment_subsig_match(struct cli_ac_data *mdata, uint32_t lsig_id, ui
 
 cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *mdata, uint32_t lsig_id, uint32_t subsig_id, uint32_t realoff, int partial)
 {
-    const struct cli_ac_lsig *ac_lsig = root->ac_lsigtable[lsig_id];
-    const struct cli_lsig_tdb *tdb    = &ac_lsig->tdb;
+    const struct cli_ac_lsig *ac_lsig;
+    const struct cli_lsig_tdb *tdb;
+
+    if (lsig_id >= root->ac_lsigs || root->ac_lsigtable == NULL || root->ac_lsigtable[lsig_id] == NULL) {
+        cli_errmsg("lsig_sub_matched: invalid logical signature id %u\n", lsig_id);
+        return CL_EMALFDB;
+    }
+
+    ac_lsig = root->ac_lsigtable[lsig_id];
+    tdb     = &ac_lsig->tdb;
 
     if (realoff != CLI_OFF_NONE) {
         if (mdata->lsigsuboff_first[lsig_id][subsig_id] == CLI_OFF_NONE) {

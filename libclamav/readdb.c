@@ -3954,7 +3954,7 @@ static unsigned int yara_total, yara_loaded, yara_malform, yara_empty, yara_comp
 
 /* yara has no apparent cap on the number of strings; TODO - should we have one? */
 /* function base off load_oneldb */
-static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, unsigned int options, unsigned int *sigs)
+static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, unsigned int options, unsigned int *sigs, bool *partial_insert)
 {
     YR_STRING *string;
     struct cli_ytable ytable;
@@ -3968,6 +3968,8 @@ static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, uns
     char *newident = NULL;
     /* size_t lsize; */       // only used in commented out code
     /* char *exp_op = "|"; */ // only used in commented out code
+
+    *partial_insert = false;
 
     cli_yaramsg("load_oneyara: attempting to load %s\n", rule->identifier);
 
@@ -4438,6 +4440,9 @@ static int load_oneyara(YR_RULE *rule, int chkpua, struct cl_engine *engine, uns
         ret = readdb_parse_yara_string(root, newident, ytable.table[i]->hexstr, ytable.table[i]->sigopts,
                                        ytable.table[i]->offset, lsigid, options);
         if (CL_SUCCESS != ret) {
+            /* Earlier strings may still be present in a matcher. The caller
+             * must reject this database rather than loading another rule. */
+            *partial_insert = true;
             root->ac_lsigs--;
             FREE_TDB(tdb);
             ytable_delete(&ytable);
@@ -4546,6 +4551,7 @@ static int cli_loadyara(FILE *fs, struct cl_engine *engine, unsigned int *signo,
     YR_RULE *rule;
     unsigned int sigs = 0, rules = 0, rule_errors = 0;
     int rc;
+    bool partial_insert = false;
 
     UNUSEDPARAM(dbio);
 
@@ -4612,9 +4618,11 @@ static int cli_loadyara(FILE *fs, struct cl_engine *engine, unsigned int *signo,
 
         rc = load_oneyara(rule,
                           engine->pua_cats && (options & CL_DB_PUA_MODE) && (options & (CL_DB_PUA_INCLUDE | CL_DB_PUA_EXCLUDE)),
-                          engine, options, &sigs);
+                          engine, options, &sigs, &partial_insert);
         if (rc != CL_SUCCESS) {
             cli_warnmsg("cli_loadyara: problem parsing yara file %s, yara rule %s\n", filename, rule->identifier);
+            if (partial_insert)
+                break;
             continue;
         }
     }
