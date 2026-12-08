@@ -36,6 +36,8 @@
  */
 
 #define CLI_PCRE_LIT_MINLEN 4   /* shortest usable literal (the scan hashes 4-byte grams) */
+#define CLI_PCRE_LIT_WORK_PER_BYTE 8      /* verification work allowed per byte of the buffer */
+#define CLI_PCRE_LIT_WORK_BASE (64 * 1024) /* ...plus this much for any buffer */
 #define CLI_PCRE_LIT_MAXLEN 255 /* longer literal runs are cut into pieces of this size */
 #define CLI_PCRE_LIT_MAXALT 8   /* at most this many alternative literals per regex */
 
@@ -72,6 +74,11 @@ void cli_pcre_lits_free(struct cli_pcre_lits *lits);
  * Set found[i] = 1 for every literal i that occurs anywhere in buffer[0..length).
  * found must have cli_pcre_lits_count() entries, zeroed by the caller.
  */
-void cli_pcre_lits_scan(const struct cli_pcre_lits *lits, const unsigned char *buffer, size_t length, uint8_t *found);
+/*
+ * Set found[i] for every literal i that occurs in buffer. Returns 0, or 1 when the verification work went past
+ * CLI_PCRE_LIT_WORK_PER_BYTE per byte of the buffer (plus CLI_PCRE_LIT_WORK_BASE): then found is incomplete and
+ * must not be used to skip a regex.
+ */
+int cli_pcre_lits_scan(const struct cli_pcre_lits *lits, const unsigned char *buffer, size_t length, uint8_t *found);
 
 #endif

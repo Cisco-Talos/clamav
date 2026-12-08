@@ -850,14 +850,21 @@ void cli_pcre_lits_free(struct cli_pcre_lits *L)
     free(L);
 }
 
-void cli_pcre_lits_scan(const struct cli_pcre_lits *L, const unsigned char *buffer, size_t length, uint8_t *found)
+int cli_pcre_lits_scan(const struct cli_pcre_lits *L, const unsigned char *buffer, size_t length, uint8_t *found)
 {
     const unsigned char *ft = fold_table();
     uint32_t w              = 0, h, remaining;
     size_t i;
+    /*
+     * Verifying the literals whose 4-byte gram matches costs up to the literals' lengths at every position of the
+     * buffer, e.g. long literals that share a repeated prefix in a buffer of that prefix. Past this much work the
+     * scan stops and the caller runs the regexes as without the prefilter, so the prefilter never costs more than
+     * a small multiple of a linear pass.
+     */
+    uint64_t work = 0, budget = (uint64_t)length * CLI_PCRE_LIT_WORK_PER_BYTE + CLI_PCRE_LIT_WORK_BASE;
 
     if (!L || !L->n || length < CLI_PCRE_LIT_MINLEN)
-        return;
+        return 0;
     remaining = L->n;
 
     for (i = 0; i < length; i++) {
@@ -895,12 +902,16 @@ void cli_pcre_lits_scan(const struct cli_pcre_lits *L, const unsigned char *buff
                     for (j = 0; j < len && buffer[start + j] == s[j]; j++)
                         continue;
                 }
+                work += (uint64_t)j + 1;
                 if (j == len) {
                     found[e->lit] = 1;
                     if (!--remaining)
-                        return;
+                        return 0;
                 }
+                if (work > budget)
+                    return 1;
             }
         }
     }
+    return 0;
 }

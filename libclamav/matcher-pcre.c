@@ -673,7 +673,12 @@ static int pcre_lits_absent(const struct cli_matcher *root, const struct cli_pcr
             *failed = 1;
             return 0;
         }
-        cli_pcre_lits_scan(root->pcre_lits, buffer, length, *found);
+        if (cli_pcre_lits_scan(root->pcre_lits, buffer, length, *found)) {
+            /* too much verification work: run the regexes as without the prefilter */
+            cli_dbgmsg("cli_pcre_scanbuf: required-literal prefilter stopped: too much verification work, regexes run without it\n");
+            *failed = 1;
+            return 0;
+        }
     }
     for (k = 0; k < pm->lit_count; k++)
         if ((*found)[pm->lit_first + k])
