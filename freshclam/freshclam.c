@@ -372,20 +372,27 @@ fc_error_t download_complete_callback(const char *dbFilename, void *context)
                     pipeHandle   = fdopen(pipefd[0], "r");
                     firstline[0] = 0;
                     lastline[0]  = 0;
-                    do {
-                        if (!fgets(firstline, sizeof(firstline), pipeHandle))
-                            break;
-                        /* ignore warning messages, otherwise the outdated warning will
-                         * make us miss the important part of the error message */
-                    } while (!strncmp(firstline, "LibClamAV Warning:", 18));
-                    /* must read entire output, child doesn't like EPIPE */
-                    while (fgets(lastline, sizeof(firstline), pipeHandle)) {
-                        /* print the full output only when LogVerbose or -v is given */
-                        logg(LOGG_DEBUG, "%s", lastline);
+                    if (pipeHandle == NULL) {
+                        /* fdopen failed, drain child's pipe to avoid EPIPE */
+                        logg(LOGG_WARNING, "fdopen() failed: %s\n", strerror(errno));
+                        char buf[256];
+                        while (read(pipefd[0], buf, sizeof(buf)) > 0);
+                        close(pipefd[0]);
+                    } else {
+                        do {
+                            if (!fgets(firstline, sizeof(firstline), pipeHandle))
+                                break;
+                            /* ignore warning messages, otherwise the outdated warning will
+                             * make us miss the important part of the error message */
+                        } while (!strncmp(firstline, "LibClamAV Warning:", 18));
+                        /* must read entire output, child doesn't like EPIPE */
+                        while (fgets(lastline, sizeof(firstline), pipeHandle)) {
+                            /* print the full output only when LogVerbose or -v is given */
+                            logg(LOGG_DEBUG, "%s", lastline);
+                        }
+                        fclose(pipeHandle);
+                        pipeHandle = NULL;
                     }
-                    fclose(pipeHandle);
-                    pipeHandle = NULL;
-
                     while ((-1 == (waitpidret = waitpid(pid, &stat_loc, 0))) && (errno == EINTR)) {
                         continue;
                     }
