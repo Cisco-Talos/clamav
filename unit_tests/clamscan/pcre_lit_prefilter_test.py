@@ -10,6 +10,7 @@ for offsets and ranges at the edges of the literal, the r/e/g flags, case-insens
 regexes, escapes, alternations, --allmatch and low PCRE limits.
 """
 
+import os
 import re
 import sys
 
@@ -188,16 +189,21 @@ class TC(testcase.TestCase):
         super(TC, self).tearDown()
         self.verify_valgrind_log()
 
-    def scan(self, extra_args, prefilter):
-        # (set in the command: execute_command() doesn't pass env_vars on)
-        command = '{env}{valgrind} {valgrind_args} {clamscan} -d {path_db} -r {extra_args} {path_files}'.format(
-            env='' if prefilter else 'CLAMAV_PCRE_NO_PREFILTER=1 ',
+    def scan(self, extra_args, prefilter, db='pcrelit.ldb', files=None):
+        command = '{valgrind} {valgrind_args} {clamscan} -d {path_db} -r {extra_args} {path_files}'.format(
             valgrind=TC.valgrind, valgrind_args=TC.valgrind_args, clamscan=TC.clamscan,
-            path_db=TC.path_db / 'pcrelit.ldb',
+            path_db=TC.path_db / db,
             extra_args=extra_args,
-            path_files=TC.path_files,
+            path_files=files or TC.path_files,
         )
-        output = self.execute_command(command)
+        # The kill switch goes through this process's environment, which the command inherits on every platform
+        # (the Windows shell has no NAME=value prefix, and execute_command() passes no env_vars on Windows).
+        if not prefilter:
+            os.environ['CLAMAV_PCRE_NO_PREFILTER'] = '1'
+        try:
+            output = self.execute_command(command)
+        finally:
+            os.environ.pop('CLAMAV_PCRE_NO_PREFILTER', None)
 
         assert output.ec == 1  # virus
 
@@ -250,3 +256,34 @@ class TC(testcase.TestCase):
 
         _, output = self.scan('--debug', False)
         assert 'required-literal prefilter' not in output.err
+
+    def test_prefilter_dense_prefix(self):
+        self.step_name('PCRE literal prefilter: literals sharing a long repeated prefix fall back to PCRE')
+
+        # 16 regexes A{254}B0 .. A{254}B15 and 1 MiB of 'A': every position matches the literals' first bytes, so
+        # verifying them would cost up to 16 * 256 bytes per position. The prefilter stops at its work budget and the
+        # regexes run as without it: the same (no) detections, and the debug output says so.
+        (TC.path_db / 'dense.ldb').write_text(''.join(
+            'Test.L.dense{n};Engine:81-255,Target:0;0&1;{mark};0/A{{254}}B{n}/\n'.format(n=n, mark=MARK) for n in range(16)))
+        files = TC.path_tmp / 'dense_files'
+        files.mkdir(parents=True, exist_ok=True)
+        (files / 'dense').write_bytes(b'MARKA' + b'A' * (1024 * 1024))
+        (files / 'dense.hit').write_bytes(b'MARKA' + b'A' * (1024 * 1024) + b'B7')
+
+        results = {}
+        for prefilter in (True, False):
+            command = '{valgrind} {valgrind_args} {clamscan} -d {db} -r --allmatch --debug {files}'.format(
+                valgrind=TC.valgrind, valgrind_args=TC.valgrind_args, clamscan=TC.clamscan,
+                db=TC.path_db / 'dense.ldb', files=files)
+            if not prefilter:
+                os.environ['CLAMAV_PCRE_NO_PREFILTER'] = '1'
+            try:
+                output = self.execute_command(command)
+            finally:
+                os.environ.pop('CLAMAV_PCRE_NO_PREFILTER', None)
+            assert output.ec == 1  # dense.hit
+            results[prefilter] = sorted(re.findall(r'(dense(?:\.hit)?): (\S+)\.UNOFFICIAL FOUND', output.out))
+            if prefilter:
+                assert 'required-literal prefilter stopped: too much verification work' in output.err
+        assert results[True] == results[False] == [('dense.hit', 'Test.L.dense7')], results
+
