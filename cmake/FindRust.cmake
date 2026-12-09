@@ -209,11 +209,6 @@ function(cargo_vendor)
 [source.crates-io]
 replace-with = \"vendored-sources\"
 
-[source.\"git+https://github.com/Cisco-Talos/onenote.rs.git?branch=CLAM-2329-new-from-slice\"]
-git = \"https://github.com/Cisco-Talos/onenote.rs.git\"
-branch = \"CLAM-2329-new-from-slice\"
-replace-with = \"vendored-sources\"
-
 [source.\"git+https://github.com/Cisco-Talos/clamav-signature-util.git?tag=1.2.4\"]
 git = \"https://github.com/Cisco-Talos/clamav-signature-util.git\"
 tag = \"1.2.4\"

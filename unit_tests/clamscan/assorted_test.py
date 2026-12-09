@@ -286,6 +286,56 @@ class TC(testcase.TestCase):
         expected_results.append('Infected files: 0')
         self.verify_output(output.out, expected=expected_results)
 
+    def test_onenote_desktop_embedded_file(self):
+        self.step_name('Scan an embedded file in a desktop OneNote section')
+
+        section = TC.path_source / 'unit_tests' / 'input' / 'onenote' / '2016-with-file-data.one'
+        signature = TC.path_tmp / 'onenote-desktop.hdb'
+        # SHA-256 of the 14,660-byte testing.docx attachment, not the outer .one file.
+        signature.write_text(
+            '8e99dc44681b8399608f7a181e44d3e41dc36fbacd35a9cfb2d1fc330ac68459:'
+            '14660:OneNote-Desktop-Attachment\n'
+        )
+
+        output = self.execute_command(
+            '{valgrind} {valgrind_args} {clamscan} -d {signature} {section}'.format(
+                valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+                clamscan=TC.clamscan, signature=signature, section=section
+            )
+        )
+        assert output.ec == 1
+        self.verify_output(
+            output.out,
+            expected=['2016-with-file-data.one: OneNote-Desktop-Attachment.UNOFFICIAL FOUND'],
+        )
+
+        disabled = self.execute_command(
+            '{valgrind} {valgrind_args} {clamscan} -d {signature} --scan-onenote=no {section}'.format(
+                valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+                clamscan=TC.clamscan, signature=signature, section=section
+            )
+        )
+        assert disabled.ec == 0
+        self.verify_output(disabled.out, expected=['2016-with-file-data.one: OK'])
+
+        # The raw data-store object holding the attachment icon must also be scanned.
+        icon_signature = TC.path_tmp / 'onenote-desktop-icon.hdb'
+        icon_signature.write_text(
+            'aa075cde449be8b020df256cac1eda81844f229b350b01749a130667c216b98d:'
+            '718:OneNote-Desktop-Icon\n'
+        )
+        icon_output = self.execute_command(
+            '{valgrind} {valgrind_args} {clamscan} -d {signature} {section}'.format(
+                valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+                clamscan=TC.clamscan, signature=icon_signature, section=section
+            )
+        )
+        assert icon_output.ec == 1
+        self.verify_output(
+            icon_output.out,
+            expected=['2016-with-file-data.one: OneNote-Desktop-Icon.UNOFFICIAL FOUND'],
+        )
+
     def test_split_zip(self):
         self.step_name('Test scanning a split zip archive containing 4 identical logo files.')
 
