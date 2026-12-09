@@ -22,6 +22,7 @@
 
 use std::{
     convert::TryInto,
+    io::Read,
     mem, panic,
     path::{Path, PathBuf},
 };
@@ -29,6 +30,8 @@ use std::{
 use hex_literal::hex;
 use log::{debug, error};
 use onenote_parser;
+use onenote_parser::contents::FileDataStatus;
+use typed_path::TypedPath;
 
 /// Error enumerates all possible errors returned by this library.
 #[derive(thiserror::Error, Debug)]
@@ -108,9 +111,13 @@ impl<'a> OneNote<'a> {
 
         fn parse_section_buffer(data: &[u8], filename: &Path) -> Result<Vec<ExtractedFile>, Error> {
             let mut embedded_files: Vec<ExtractedFile> = vec![];
-            let mut parser = onenote_parser::Parser::new();
+            let mut read_failed = false;
+            let section_size = data.len() as u64;
+            let parser = onenote_parser::Parser::new();
 
-            if let Ok(section) = parser.parse_section_buffer(data, filename) {
+            if let Ok(section) = parser
+                .parse_section_buffer(data, TypedPath::derive(filename.to_string_lossy().as_ref()))
+            {
                 // file appears to be OneStore 2.8 `.one` file.
                 section.page_series().iter().for_each(|page_series| {
                     page_series.pages().iter().for_each(|page| {
@@ -120,7 +127,26 @@ impl<'a> OneNote<'a> {
                                     outline_item.element().iter().for_each(|&outline_element| {
                                         outline_element.contents().iter().for_each(|content| {
                                             if let Some(embedded_file) = content.embedded_file() {
-                                                let data = embedded_file.data();
+                                                if embedded_file.data_status() != FileDataStatus::Available {
+                                                    return;
+                                                }
+                                                let expected_size = embedded_file.size();
+                                                // An attachment cannot contain more source bytes than the section.
+                                                if expected_size > section_size {
+                                                    read_failed = true;
+                                                    return;
+                                                }
+                                                let mut data = Vec::new();
+                                                if let Err(err) = embedded_file.read().take(expected_size.saturating_add(1)).read_to_end(&mut data) {
+                                                    error!("Failed to read OneNote attachment: {err}");
+                                                    read_failed = true;
+                                                    return;
+                                                }
+                                                if data.len() as u64 != expected_size {
+                                                    error!("OneNote attachment length did not match its declared size");
+                                                    read_failed = true;
+                                                    return;
+                                                }
                                                 let name = embedded_file.filename();
 
                                                 // If name is empty, set to None.
@@ -134,7 +160,7 @@ impl<'a> OneNote<'a> {
 
                                                 embedded_files.push(ExtractedFile {
                                                     name,
-                                                    data: data.to_vec(),
+                                                    data,
                                                 });
                                             }
                                         });
@@ -144,6 +170,9 @@ impl<'a> OneNote<'a> {
                         });
                     });
                 });
+                if read_failed {
+                    return Err(Error::Parse);
+                }
             } else {
                 return Err(Error::Parse);
             }
@@ -281,5 +310,23 @@ impl<'a> Iterator for OneNote<'a> {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OneNote;
+    use std::path::Path;
+
+    #[test]
+    fn extracts_attachment_from_desktop_onenote_section() {
+        let section = include_bytes!("../../unit_tests/input/onenote/2016-with-file-data.one");
+        let files: Vec<_> = OneNote::from_bytes(section, Path::new("2016-with-file-data.one"))
+            .unwrap()
+            .collect();
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name.as_deref(), Some("testing.docx"));
+        assert!(files[0].data.starts_with(b"PK\x03\x04"));
     }
 }
