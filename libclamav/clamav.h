@@ -1483,7 +1483,9 @@ extern cl_error_t cl_scandesc_callback(
  *                           See also: https://docs.clamav.net/appendix/FileTypes.html#file-types
  * @return cl_error_t        CL_SUCCESS if no error occured.
  *                           Otherwise a CL_E* error code.
- *                           Does NOT return CL_VIRUS for a signature match. Check the `verdict_out` parameter instead.
+ *                           A signature match can also return CL_VIRUS: a strong indicator does, except in
+ *                           all-match mode. All-match scans and potentially unwanted matches return CL_SUCCESS,
+ *                           so check `verdict_out` as well as the return value.
  */
 extern cl_error_t cl_scandesc_ex(
     int desc,
@@ -1583,7 +1585,9 @@ extern cl_error_t cl_scanfile_callback(
  *                           See also: https://docs.clamav.net/appendix/FileTypes.html#file-types
  * @return cl_error_t        CL_SUCCESS if no error occured.
  *                           Otherwise a CL_E* error code.
- *                           Does NOT return CL_VIRUS for a signature match. Check the `verdict_out` parameter instead.
+ *                           A signature match can also return CL_VIRUS: a strong indicator does, except in
+ *                           all-match mode. All-match scans and potentially unwanted matches return CL_SUCCESS,
+ *                           so check `verdict_out` as well as the return value.
  */
 extern cl_error_t cl_scanfile_ex(
     const char *filename,
@@ -1681,7 +1685,9 @@ extern cl_error_t cl_scanmap_callback(
  *                           See also: https://docs.clamav.net/appendix/FileTypes.html#file-types
  * @return cl_error_t        CL_SUCCESS if no error occured.
  *                           Otherwise a CL_E* error code.
- *                           Does NOT return CL_VIRUS for a signature match. Check the `verdict_out` parameter instead.
+ *                           A signature match can also return CL_VIRUS: a strong indicator does, except in
+ *                           all-match mode. All-match scans and potentially unwanted matches return CL_SUCCESS,
+ *                           so check `verdict_out` as well as the return value.
  */
 extern cl_error_t cl_scanmap_ex(
     cl_fmap_t *map,
