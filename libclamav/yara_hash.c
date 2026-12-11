@@ -167,7 +167,7 @@ void* yr_hash_table_lookup(
   {
     if (strcmp(entry->key, key) == 0 &&
         (entry->ns == ns ||
-         strcmp(entry->ns, ns) == 0))
+         (entry->ns != NULL && ns != NULL && strcmp(entry->ns, ns) == 0)))
     {
       return entry->value;
     }
