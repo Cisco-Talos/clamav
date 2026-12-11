@@ -724,7 +724,7 @@ static cl_error_t egg_parse_block_headers(egg_handle* handle, egg_block** block)
         goto done;
     }
 
-    magic = le32_to_host(*((uint32_t*)index));
+    magic = (uint32_t)cli_readint32(index);
     if (EOFARC != magic) {
         cli_dbgmsg("egg_parse_block_headers: EOFARC missing after block header.  Found these bytes instead: %08x. (%s)\n", magic, getMagicHeaderName(magic));
         goto done;
@@ -829,7 +829,7 @@ static cl_error_t egg_parse_archive_extra_field(egg_handle* handle)
             goto done;
         }
 
-        size = le32_to_host(*(uint32_t*)index);
+        size = (uint32_t)cli_readint32(index);
 
         handle->offset += sizeof(uint32_t);
     } else {
@@ -840,7 +840,7 @@ static cl_error_t egg_parse_archive_extra_field(egg_handle* handle)
             goto done;
         }
 
-        size = le16_to_host(*(uint16_t*)index);
+        size = (uint16_t)cli_readint16(index);
 
         handle->offset += sizeof(uint16_t);
     }
@@ -1069,7 +1069,7 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
             goto done;
         }
 
-        size = le32_to_host(*(uint32_t*)index);
+        size = (uint32_t)cli_readint32(index);
 
         handle->offset += sizeof(uint32_t);
     } else {
@@ -1080,7 +1080,7 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
             goto done;
         }
 
-        size = le16_to_host(*(uint16_t*)index);
+        size = (uint16_t)cli_readint16(index);
 
         handle->offset += sizeof(uint16_t);
     }
@@ -1134,7 +1134,7 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
                     cli_dbgmsg("egg_parse_file_extra_field: size too small for locale information.\n");
                     goto done;
                 }
-                codepage = *(uint16_t*)index;
+                codepage = (uint16_t)cli_readint16(index);
                 cli_dbgmsg("egg_parse_file_extra_field: filename_header->codepage:       %u\n", codepage);
                 index += sizeof(uint16_t);
                 handle->offset += sizeof(uint16_t);
@@ -1148,7 +1148,7 @@ static cl_error_t egg_parse_file_extra_field(egg_handle* handle, egg_file* eggFi
                     cli_dbgmsg("egg_parse_file_extra_field: size too small for parent_path_id.\n");
                     goto done;
                 }
-                eggFile->filename.parent_path_id = *(uint16_t*)index;
+                eggFile->filename.parent_path_id = (uint32_t)cli_readint32(index);
                 cli_dbgmsg("egg_parse_file_extra_field: filename_header->parent_path_id: %u\n", eggFile->filename.parent_path_id);
                 index += sizeof(uint32_t);
                 handle->offset += sizeof(uint32_t);
@@ -1413,7 +1413,7 @@ static cl_error_t egg_parse_file_headers(egg_handle* handle, egg_file** file)
             goto done;
         }
 
-        magic = le32_to_host(*((uint32_t*)index));
+        magic = (uint32_t)cli_readint32(index);
 
         if (EOFARC == magic) {
             /*
@@ -1555,7 +1555,7 @@ static cl_error_t egg_parse_archive_headers(egg_handle* handle)
             goto done;
         }
 
-        magic = le32_to_host(*((uint32_t*)index));
+        magic = (uint32_t)cli_readint32(index);
 
         if (EOFARC == magic) {
             /*
@@ -1634,7 +1634,7 @@ cl_error_t cli_egg_open(fmap_t* map, void** hArchive, char*** comments, uint32_t
             break;
         }
 
-        magic = le32_to_host(*((uint32_t*)index));
+        magic = (uint32_t)cli_readint32(index);
 
         if (EOFARC == magic) {
             /*
@@ -1742,7 +1742,7 @@ cl_error_t cli_egg_open(fmap_t* map, void** hArchive, char*** comments, uint32_t
                     goto done;
                 }
 
-                size = le32_to_host(*(uint32_t*)index);
+                size = (uint32_t)cli_readint32(index);
 
                 handle->offset += sizeof(uint32_t);
             } else {
@@ -1753,7 +1753,7 @@ cl_error_t cli_egg_open(fmap_t* map, void** hArchive, char*** comments, uint32_t
                     goto done;
                 }
 
-                size = le16_to_host(*(uint16_t*)index);
+                size = (uint16_t)cli_readint16(index);
 
                 handle->offset += sizeof(uint16_t);
             }
