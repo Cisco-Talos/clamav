@@ -692,6 +692,65 @@ START_TEST(test_pcre_scanbuff_allscan)
 }
 END_TEST
 
+static const char *lsig_exprs[] = {
+    "0", "0&1", "0|1", "0&1&2&3", "0|1|2|3", "0&1|2", "0|1&2", "(0|1)&2",
+    "(0&1)|(2&3)", "((0|1)&(2|3))|0", "(((0)))", "0&(1|(2&(3|0)))",
+    "0>1", "0=2", "0<2", "0=0", "0<1", "0=0&1", "0&1=0", "0>1&1>1&2>1",
+    "(0|1)=0", "(0|1)<2", "(0|1)>2", "(0&1)=2", "(0|(1&2))>2",
+    "(0|1|2)>2,2", "(0|1|2)>1,3", "(0|1|2|3)=4,2", "(0|1|2|3)>3,4",
+    "((0|1)>1,2)&2", "((0|1)>1&(2|3)>1)", "(0|1)>1,2&(2|3)<2",
+    "(0>1|1=2)&(2<2|3=1)", "(0|1)=2,2|(2|3)=0", "((0|1)&2)=3",
+    "1(0)5", "(0|1)>1,2x>5", "63&0", "(0|1)=1,1(2|3)", NULL};
+
+START_TEST(test_lsig_compiled_expression)
+{
+    uint32_t counts[MAX_LDB_SUBSIGS];
+    unsigned int i, j, k, evalcnt, max_id;
+    uint64_t evalids;
+    size_t prog_len;
+    uint8_t *prog;
+    struct cli_ac_lsig lsig;
+    char *expr;
+    int parsed, expected;
+    cl_error_t ret;
+
+    for (i = 0; lsig_exprs[i]; i++) {
+        expr   = (char *)lsig_exprs[i];
+        parsed = cli_ac_chklsig(expr, expr + strlen(expr), NULL, NULL, NULL, 1);
+        ret    = cli_ac_lsig_compile(expr, &prog, &prog_len, &max_id);
+        if (parsed == -1) {
+            ck_assert_msg(ret == CL_EMALFDB, "invalid expression %s was compiled", expr);
+            continue;
+        }
+        ck_assert_msg(ret == CL_SUCCESS, "can't compile %s", expr);
+        ck_assert_msg((int)max_id == parsed, "max subsig id of %s: %u, expected %d", expr, max_id, parsed);
+
+        memset(&lsig, 0, sizeof(lsig));
+        lsig.logic_flags  = CLI_LSIG_LOGIC_COMPILED;
+        lsig.u.logic_prog = prog;
+
+        /* all combinations of 0-3 matches for subsigs 0-3 */
+        for (j = 0; j < 256; j++) {
+            memset(counts, 0, sizeof(counts));
+            for (k = 0; k < 4; k++)
+                counts[k] = (j >> (2 * k)) & 3;
+            counts[63] = j & 1;
+            evalcnt    = 0;
+            evalids    = 0;
+            expected   = cli_ac_chklsig(expr, expr + strlen(expr), counts, &evalcnt, &evalids, 0) == 1;
+            ck_assert_msg(cli_ac_lsig_match(&lsig, counts) == expected,
+                          "compiled %s evaluates to %d, expected %d (counts %u %u %u %u)",
+                          expr, !expected, expected, counts[0], counts[1], counts[2], counts[3]);
+        }
+        free(prog);
+    }
+
+    /* Subsig ids that cli_ac_chklsig() reads past the 64 counters aren't compiled */
+    ret = cli_ac_lsig_compile("0|64", &prog, &prog_len, &max_id);
+    ck_assert_msg(ret == CL_BREAK, "0|64 should not be compiled");
+}
+END_TEST
+
 Suite *test_matchers_suite(void)
 {
     Suite *s = suite_create("matchers");
@@ -710,6 +769,7 @@ Suite *test_matchers_suite(void)
     tcase_add_test(tc_matchers, test_ac_scanbuff_allscan_ex);
     tcase_add_test(tc_matchers, test_bm_scanbuff_allscan);
     tcase_add_test(tc_matchers, test_pcre_scanbuff_allscan);
+    tcase_add_test(tc_matchers, test_lsig_compiled_expression);
 
     tc_hex_negation = tcase_create("hex negation");
     suite_add_tcase(s, tc_hex_negation);

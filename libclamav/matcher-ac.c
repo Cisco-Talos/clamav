@@ -43,6 +43,7 @@
 #include "readdb.h"
 #include "default.h"
 #include "filtering.h"
+#include "matcher-byte-comp.h"
 
 #include "mpool.h"
 
@@ -862,6 +863,12 @@ void cli_ac_free(struct cli_matcher *root)
         MPOOL_FREE(root->mempool, root->ac_pattable);
     }
 
+    MPOOL_FREE(root->mempool, root->ac_lsig_slot);
+    root->ac_lsig_slot = NULL;
+    MPOOL_FREE(root->mempool, root->ac_lsig_evalmask);
+    root->ac_lsig_evalmask = NULL;
+    root->ac_lsig_slots    = 0;
+
     if (root->ac_reloff) {
         MPOOL_FREE(root->mempool, root->ac_reloff);
     }
@@ -1135,6 +1142,528 @@ int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigne
             return 1;
         }
     }
+}
+
+/*
+ * Compiled logical expressions
+ *
+ * cli_ac_chklsig() parses the logical expression text every time it evaluates
+ * it. Every scanned object evaluates every logical signature of the matchers
+ * it is scanned with, so the parsing ends up dominating the scan time of
+ * files that contain many small objects (PDF streams, mail parts, ...).
+ *
+ * lsig_compile() mirrors cli_ac_chklsig() step by step, but instead of
+ * evaluating the expression it emits it in postfix form, so that the same
+ * expression can then be evaluated by lsig_prog_eval() without any parsing.
+ * Both the structure of the expression (operators, grouping, count
+ * modifiers) and every number are taken by the very same code as in
+ * cli_ac_chklsig(), so the compiled form computes the same result for any
+ * expression cli_ac_chklsig() accepts.
+ *
+ * Program layout, one opcode byte followed by its operands:
+ *   0x00 - 0x3f              leaf: subsig id, no modifier
+ *   LSIG_OP_LEAF_MOD         id (u8), modifier (char), value (u32)
+ *   LSIG_OP_AND, LSIG_OP_OR  pops two results, pushes one
+ *   LSIG_OP_AND_MOD,
+ *   LSIG_OP_OR_MOD           block modifier (char), value1 (u32), value2 (u32)
+ *   LSIG_OP_END
+ */
+#define LSIG_OP_LEAF_MAX 0x3f
+#define LSIG_OP_LEAF_MOD 0x40
+#define LSIG_OP_AND 0x41
+#define LSIG_OP_OR 0x42
+#define LSIG_OP_AND_MOD 0x43
+#define LSIG_OP_OR_MOD 0x44
+#define LSIG_OP_END 0xff
+
+/* Expressions that need a deeper evaluation stack are left uncompiled. */
+#define LSIG_PROG_MAX_DEPTH 128
+
+struct lsig_compiler {
+    uint8_t *prog;
+    size_t len;
+    size_t size;
+    unsigned int depth;
+    unsigned int max_depth;
+    unsigned int max_id;
+};
+
+static int lsig_emit(struct lsig_compiler *c, const uint8_t *code, size_t len)
+{
+    if (c->len + len > c->size) {
+        size_t size   = c->size ? c->size * 2 : 64;
+        uint8_t *prog = NULL;
+
+        while (size < c->len + len)
+            size *= 2;
+        prog = cli_safer_realloc(c->prog, size);
+        if (!prog)
+            return -3;
+        c->prog = prog;
+        c->size = size;
+    }
+    memcpy(c->prog + c->len, code, len);
+    c->len += len;
+    return 0;
+}
+
+static int lsig_emit_leaf(struct lsig_compiler *c, unsigned int id, char mod, unsigned int modval)
+{
+    uint8_t code[7];
+    uint32_t val = modval;
+    size_t len;
+
+    if (id > LSIG_OP_LEAF_MAX) {
+        /* cli_ac_chklsig() would read past the 64 counters of the lsig */
+        return -2;
+    }
+
+    if (!mod) {
+        code[0] = id;
+        len     = 1;
+    } else {
+        code[0] = LSIG_OP_LEAF_MOD;
+        code[1] = id;
+        code[2] = (uint8_t)mod;
+        memcpy(&code[3], &val, sizeof(val));
+        len = 7;
+    }
+
+    if (++c->depth > LSIG_PROG_MAX_DEPTH)
+        return -2;
+    if (c->depth > c->max_depth)
+        c->max_depth = c->depth;
+    if (id > c->max_id)
+        c->max_id = id;
+
+    return lsig_emit(c, code, len);
+}
+
+static int lsig_emit_op(struct lsig_compiler *c, char op, char blkmod, unsigned int modval1, unsigned int modval2)
+{
+    uint8_t code[10];
+    uint32_t val1 = modval1, val2 = modval2;
+    size_t len;
+
+    if (!blkmod) {
+        code[0] = (op == '&') ? LSIG_OP_AND : LSIG_OP_OR;
+        len     = 1;
+    } else {
+        code[0] = (op == '&') ? LSIG_OP_AND_MOD : LSIG_OP_OR_MOD;
+        code[1] = (uint8_t)blkmod;
+        memcpy(&code[2], &val1, sizeof(val1));
+        memcpy(&code[6], &val2, sizeof(val2));
+        len = 10;
+    }
+
+    c->depth--;
+
+    return lsig_emit(c, code, len);
+}
+
+/*
+ * Returns 0 on success, -1 if the expression is invalid (where
+ * cli_ac_chklsig() fails as well), -2 if it can't be compiled (the caller
+ * then keeps evaluating it with cli_ac_chklsig()), -3 if out of memory.
+ *
+ * The parsing below is intentionally kept identical to cli_ac_chklsig().
+ */
+static int lsig_compile(struct lsig_compiler *c, const char *expr, const char *end)
+{
+    unsigned int i, len = end - expr, pth = 0, opoff = 0, op1off = 0;
+    unsigned int blkend = 0, id, modval1 = 0, modval2 = 0, modoff = 0;
+    int ret;
+    char op = 0, op1 = 0, mod = 0, blkmod = 0;
+    const char *lstart = expr, *lend = NULL, *rstart = NULL, *rend = end, *pt;
+
+    for (i = 0; i < len; i++) {
+        switch (expr[i]) {
+            case '(':
+                pth++;
+                break;
+
+            case ')':
+                if (!pth) {
+                    return -1;
+                }
+                pth--;
+                /* fall-through */
+
+            case '>':
+            case '<':
+            case '=':
+                mod    = expr[i];
+                modoff = i;
+                break;
+
+            default:
+                if (strchr("&|", expr[i])) {
+                    if (!pth) {
+                        op    = expr[i];
+                        opoff = i;
+                    } else if (pth == 1) {
+                        op1    = expr[i];
+                        op1off = i;
+                    }
+                }
+        }
+
+        if (op)
+            break;
+
+        if (op1 && !pth) {
+            blkend = i;
+            if (expr[i + 1] == '>' || expr[i + 1] == '<' || expr[i + 1] == '=') {
+                blkmod = expr[i + 1];
+
+                ret = sscanf(&expr[i + 2], "%u,%u", &modval1, &modval2);
+                if (ret != 2)
+                    ret = sscanf(&expr[i + 2], "%u", &modval1);
+
+                if (!ret || ret == EOF) {
+                    return -1;
+                }
+
+                for (i += 2; i + 1 < len && (isdigit(expr[i + 1]) || expr[i + 1] == ','); i++) {
+                    continue;
+                }
+            }
+
+            if (&expr[i + 1] == rend)
+                break;
+            else
+                blkmod = 0;
+        }
+    }
+
+    if (pth) {
+        return -1;
+    }
+
+    if (!op && !op1) {
+        if (expr[0] == '(')
+            return lsig_compile(c, ++expr, --end);
+
+        ret = sscanf(expr, "%u", &id);
+        if (!ret || ret == EOF) {
+            return -1;
+        }
+
+        if (mod) {
+            pt  = expr + modoff + 1;
+            ret = sscanf(pt, "%u", &modval1);
+            if (!ret || ret == EOF) {
+                return -1;
+            }
+        }
+
+        return lsig_emit_leaf(c, id, mod, modval1);
+    }
+
+    if (!op) {
+        op    = op1;
+        opoff = op1off;
+        lstart++;
+        rend = &expr[blkend];
+    }
+
+    if (!opoff) {
+        return -1;
+    }
+
+    lend = &expr[opoff];
+    if (opoff + 1 == len) {
+        return -1;
+    }
+
+    rstart = &expr[opoff + 1];
+
+    ret = lsig_compile(c, lstart, lend);
+    if (ret)
+        return ret;
+
+    ret = lsig_compile(c, rstart, rend);
+    if (ret)
+        return ret;
+
+    if (op != '&' && op != '|') {
+        return -1;
+    }
+
+    return lsig_emit_op(c, op, blkmod, modval1, modval2);
+}
+
+struct lsig_result {
+    uint32_t match;
+    uint32_t cnt;
+    uint64_t ids;
+};
+
+/*
+ * Evaluate a compiled expression. Computes exactly what cli_ac_chklsig()
+ * computes for the source expression: the match (0/1), the summed count
+ * and the set of matched subsig ids.
+ */
+static int lsig_prog_eval(const uint8_t *prog, const uint32_t *lsigcnt)
+{
+    struct lsig_result stack[LSIG_PROG_MAX_DEPTH];
+    struct lsig_result *l, *r;
+    unsigned int sp = 0;
+    uint32_t val, modval1, modval2, tcnt, n;
+    uint64_t tids;
+    uint8_t code, mod;
+    int ok;
+
+    while ((code = *prog++) != LSIG_OP_END) {
+        if (code <= LSIG_OP_LEAF_MAX || code == LSIG_OP_LEAF_MOD) {
+            if (code == LSIG_OP_LEAF_MOD) {
+                code = prog[0];
+                mod  = prog[1];
+                memcpy(&modval1, &prog[2], sizeof(modval1));
+                prog += 6;
+
+                val = lsigcnt[code];
+                switch (mod) {
+                    case '=':
+                        ok = (val == modval1);
+                        break;
+                    case '<':
+                        ok = (val < modval1);
+                        break;
+                    case '>':
+                        ok = (val > modval1);
+                        break;
+                    default:
+                        ok = 0;
+                        break;
+                }
+            } else {
+                val = lsigcnt[code];
+                ok  = (val != 0);
+            }
+
+            if (ok) {
+                stack[sp].match = 1;
+                stack[sp].cnt   = val;
+                stack[sp].ids   = (uint64_t)1 << code;
+            } else {
+                stack[sp].match = 0;
+                stack[sp].cnt   = 0;
+                stack[sp].ids   = 0;
+            }
+            sp++;
+            continue;
+        }
+
+        /* operator: the result replaces the left operand on the stack */
+        r = &stack[--sp];
+        l = &stack[sp - 1];
+
+        if (code == LSIG_OP_AND || code == LSIG_OP_AND_MOD)
+            ok = l->match && r->match;
+        else
+            ok = l->match || r->match;
+
+        if (code == LSIG_OP_AND || code == LSIG_OP_OR) {
+            if (ok) {
+                l->match = 1;
+                l->cnt   = l->cnt + r->cnt;
+                l->ids   = l->ids | r->ids;
+            } else {
+                l->match = 0;
+                l->cnt   = 0;
+                l->ids   = 0;
+            }
+            continue;
+        }
+
+        mod = prog[0];
+        memcpy(&modval1, &prog[1], sizeof(modval1));
+        memcpy(&modval2, &prog[5], sizeof(modval2));
+        prog += 9;
+
+        if (ok) {
+            tcnt = l->cnt + r->cnt;
+            tids = l->ids | r->ids;
+        } else {
+            tcnt = 0;
+            tids = 0;
+        }
+
+        switch (mod) {
+            case '=':
+                ok = (tcnt == modval1);
+                break;
+            case '<':
+                ok = (tcnt < modval1);
+                break;
+            case '>':
+                ok = (tcnt > modval1);
+                break;
+            default:
+                ok = 0;
+                break;
+        }
+
+        if (ok && modval2) {
+            for (n = 0; tids; tids >>= 1)
+                n += tids & (uint64_t)1;
+            if (n < modval2)
+                ok = 0;
+        }
+
+        /* cli_ac_chklsig() does not pass the ids up from a block with a modifier */
+        l->match = ok ? 1 : 0;
+        l->cnt   = ok ? tcnt : 0;
+        l->ids   = 0;
+    }
+
+    return stack[0].match;
+}
+
+int cli_ac_lsig_match(const struct cli_ac_lsig *ac_lsig, const uint32_t *lsigcnt)
+{
+    unsigned int evalcnt = 0;
+    uint64_t evalids     = 0;
+
+    if (ac_lsig->logic_flags & CLI_LSIG_LOGIC_COMPILED)
+        return lsig_prog_eval(ac_lsig->u.logic_prog, lsigcnt);
+
+    return cli_ac_chklsig(ac_lsig->u.logic, ac_lsig->u.logic + strlen(ac_lsig->u.logic), (uint32_t *)lsigcnt, &evalcnt, &evalids, 0) == 1;
+}
+
+cl_error_t cli_ac_lsig_compile(const char *logic, uint8_t **prog, size_t *prog_len, unsigned int *max_id)
+{
+    struct lsig_compiler c;
+    uint8_t end = LSIG_OP_END;
+    int ret;
+
+    memset(&c, 0, sizeof(c));
+    *prog = NULL;
+
+    ret = lsig_compile(&c, logic, logic + strlen(logic));
+    if (!ret)
+        ret = lsig_emit(&c, &end, 1);
+
+    if (ret) {
+        free(c.prog);
+        if (ret == -1)
+            return CL_EMALFDB;
+        if (ret == -3)
+            return CL_EMEM;
+        return CL_BREAK;
+    }
+
+    *prog     = c.prog;
+    *prog_len = c.len;
+    *max_id   = c.max_id;
+    return CL_SUCCESS;
+}
+
+cl_error_t cli_ac_lsigs_build(struct cli_matcher *root)
+{
+    static const uint32_t nocounts[MAX_LDB_SUBSIGS] = {0};
+    struct cli_ac_lsig *ac_lsig;
+    uint8_t *prog = NULL;
+    size_t prog_len;
+    unsigned int max_id;
+    uint32_t i, slots, nslots;
+    cl_error_t ret;
+
+    if (!root)
+        return CL_ENULLARG;
+
+    MPOOL_FREE(root->mempool, root->ac_lsig_slot);
+    MPOOL_FREE(root->mempool, root->ac_lsig_evalmask);
+    root->ac_lsig_slot     = NULL;
+    root->ac_lsig_evalmask = NULL;
+    root->ac_lsig_slots    = 0;
+
+    if (!root->ac_lsigs)
+        return CL_SUCCESS;
+
+    root->ac_lsig_slot     = MPOOL_MALLOC(root->mempool, root->ac_lsigs * sizeof(uint32_t));
+    root->ac_lsig_evalmask = MPOOL_CALLOC(root->mempool, (root->ac_lsigs + 63) / 64, sizeof(uint64_t));
+    if (!root->ac_lsig_slot || !root->ac_lsig_evalmask) {
+        cli_errmsg("cli_ac_lsigs_build: Can't allocate memory for the lsig tables\n");
+        return CL_EMEM;
+    }
+
+    for (i = 0; i < root->ac_lsigs; i++) {
+        ac_lsig = root->ac_lsigtable[i];
+
+        /* By default, an lsig gets all MAX_LDB_SUBSIGS counters and is always evaluated. */
+        slots = MAX_LDB_SUBSIGS;
+        root->ac_lsig_evalmask[i / 64] |= (uint64_t)1 << (i % 64);
+
+        if (ac_lsig->type == CLI_LSIG_NORMAL) {
+            if (!(ac_lsig->logic_flags & CLI_LSIG_LOGIC_COMPILED)) {
+                ret = cli_ac_lsig_compile(ac_lsig->u.logic, &prog, &prog_len, &max_id);
+                if (ret == CL_EMEM) {
+                    cli_errmsg("cli_ac_lsigs_build: Can't allocate memory for a compiled logical expression\n");
+                    return CL_EMEM;
+                }
+                if (ret == CL_SUCCESS) {
+                    uint8_t *mprog = MPOOL_MALLOC(root->mempool, prog_len);
+                    if (!mprog) {
+                        free(prog);
+                        cli_errmsg("cli_ac_lsigs_build: Can't allocate memory for a compiled logical expression\n");
+                        return CL_EMEM;
+                    }
+                    memcpy(mprog, prog, prog_len);
+                    free(prog);
+                    prog = NULL;
+
+                    MPOOL_FREE(root->mempool, ac_lsig->u.logic);
+                    ac_lsig->u.logic_prog = mprog;
+                    ac_lsig->logic_flags |= CLI_LSIG_LOGIC_COMPILED;
+                    ac_lsig->logic_max_id = max_id;
+                } else {
+                    cli_dbgmsg("cli_ac_lsigs_build: Logical expression of %s is evaluated without compiling it\n", ac_lsig->virname);
+                }
+            }
+
+            if (ac_lsig->logic_flags & CLI_LSIG_LOGIC_COMPILED) {
+                /*
+                 * The expression only reads the counters of its subsig ids and
+                 * the subsig matchers only write the counters of the lsig's subsigs.
+                 * Bytecode reads all MAX_LDB_SUBSIGS counters, and byte compare
+                 * subsigs may refer to any subsig id: those keep the full set.
+                 */
+                if (!ac_lsig->bc_idx && ac_lsig->tdb.subsigs <= MAX_LDB_SUBSIGS) {
+                    slots = MAX(ac_lsig->tdb.subsigs, (uint32_t)ac_lsig->logic_max_id + 1);
+                }
+
+                /*
+                 * If the expression is false when no subsig matched, the lsig
+                 * only needs to be evaluated for scans in which one of its subsigs matched.
+                 */
+                if (!lsig_prog_eval(ac_lsig->u.logic_prog, nocounts)) {
+                    root->ac_lsig_evalmask[i / 64] &= ~((uint64_t)1 << (i % 64));
+                }
+            }
+        }
+
+        root->ac_lsig_slot[i] = slots;
+    }
+
+    for (i = 0; i < root->bcomp_metas; i++) {
+        const struct cli_bcomp_meta *bcomp = root->bcomp_metatable[i];
+        if (bcomp->lsigid[0] && bcomp->lsigid[1] < root->ac_lsigs) {
+            root->ac_lsig_slot[bcomp->lsigid[1]] = MAX_LDB_SUBSIGS;
+        }
+    }
+
+    /* Turn the counts into offsets */
+    nslots = 0;
+    for (i = 0; i < root->ac_lsigs; i++) {
+        slots                 = root->ac_lsig_slot[i];
+        root->ac_lsig_slot[i] = nslots;
+        nslots += slots;
+    }
+    root->ac_lsig_slots = nslots;
+
+    return CL_SUCCESS;
 }
 
 inline static int ac_findmatch_special(const unsigned char *buffer, uint32_t offset, uint32_t bp, uint32_t fileoffset, uint32_t length,
@@ -1560,11 +2089,15 @@ inline static int ac_findmatch(const unsigned char *buffer, uint32_t offset, uin
     return 0;
 }
 
-cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t lsigs, uint32_t reloffsigs, uint8_t tracklen)
+/*
+ * lsig_slot[i] is the index of the first subsig counter of lsig i in the
+ * per-scan arrays, lsig_slots the total number of counters. Without a layout
+ * (lsig_slot == NULL), each lsig gets MAX_LDB_SUBSIGS counters.
+ */
+static cl_error_t ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t lsigs, const uint32_t *lsig_slot, uint32_t lsig_slots, uint32_t reloffsigs)
 {
-    unsigned int i, j;
-
-    UNUSEDPARAM(tracklen);
+    cl_error_t ret = CL_EMEM;
+    uint32_t i;
 
     if (!data) {
         cli_errmsg("cli_ac_init: data == NULL\n");
@@ -1577,7 +2110,7 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
         data->offset = (uint32_t *)malloc(reloffsigs * 2 * sizeof(uint32_t));
         if (!data->offset) {
             cli_errmsg("cli_ac_init: Can't allocate memory for data->offset\n");
-            return CL_EMEM;
+            goto done;
         }
         for (i = 0; i < reloffsigs * 2; i += 2)
             data->offset[i] = CLI_OFF_NONE;
@@ -1588,117 +2121,60 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
         data->offmatrix = (uint32_t ***)calloc(partsigs, sizeof(uint32_t **));
         if (!data->offmatrix) {
             cli_errmsg("cli_ac_init: Can't allocate memory for data->offmatrix\n");
-
-            if (reloffsigs)
-                free(data->offset);
-
-            return CL_EMEM;
+            goto done;
         }
     }
 
     data->lsigs = lsigs;
     if (lsigs) {
-        data->lsigcnt = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
-        if (!data->lsigcnt) {
-            if (partsigs)
-                free(data->offmatrix);
+        uint32_t *lsigcnt, *suboff_last, *suboff_first;
 
-            if (reloffsigs)
-                free(data->offset);
+        if (!lsig_slot)
+            lsig_slots = lsigs * MAX_LDB_SUBSIGS;
+        if (!lsig_slots)
+            lsig_slots = 1;
 
-            cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigcnt\n");
-            return CL_EMEM;
-        }
-        data->lsigcnt[0] = (uint32_t *)calloc(lsigs * 64, sizeof(uint32_t));
-        if (!data->lsigcnt[0]) {
-            free(data->lsigcnt);
-            if (partsigs)
-                free(data->offmatrix);
-
-            if (reloffsigs)
-                free(data->offset);
-
-            cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigcnt[0]\n");
-            return CL_EMEM;
-        }
-        for (i = 1; i < lsigs; i++)
-            data->lsigcnt[i] = data->lsigcnt[0] + 64 * i;
-        data->yr_matches = (uint8_t *)calloc(lsigs, sizeof(uint8_t));
-        if (data->yr_matches == NULL) {
-            free(data->lsigcnt[0]);
-            free(data->lsigcnt);
-            if (partsigs)
-                free(data->offmatrix);
-
-            if (reloffsigs)
-                free(data->offset);
-            return CL_EMEM;
-        }
-
-        /* subsig offsets */
-        data->lsig_matches = (struct cli_lsig_matches **)calloc(lsigs, sizeof(struct cli_lsig_matches *));
-        if (!data->lsig_matches) {
-            free(data->yr_matches);
-            free(data->lsigcnt[0]);
-            free(data->lsigcnt);
-            if (partsigs)
-                free(data->offmatrix);
-
-            if (reloffsigs)
-                free(data->offset);
-
-            cli_errmsg("cli_ac_init: Can't allocate memory for data->lsig_matches\n");
-            return CL_EMEM;
-        }
+        data->lsigcnt          = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
         data->lsigsuboff_last  = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
         data->lsigsuboff_first = (uint32_t **)malloc(lsigs * sizeof(uint32_t *));
-        if (!data->lsigsuboff_last || !data->lsigsuboff_first) {
-            free(data->lsig_matches);
-            free(data->lsigsuboff_last);
-            free(data->lsigsuboff_first);
-            free(data->yr_matches);
-            free(data->lsigcnt[0]);
-            free(data->lsigcnt);
-            if (partsigs)
-                free(data->offmatrix);
+        data->yr_matches       = (uint8_t *)calloc(lsigs, sizeof(uint8_t));
+        data->lsig_matches     = (struct cli_lsig_matches **)calloc(lsigs, sizeof(struct cli_lsig_matches *));
+        data->lsig_touched     = (uint64_t *)calloc((lsigs + 63) / 64, sizeof(uint64_t));
+        lsigcnt                = (uint32_t *)calloc(lsig_slots, sizeof(uint32_t));
+        suboff_last            = (uint32_t *)malloc(lsig_slots * sizeof(uint32_t));
+        suboff_first           = (uint32_t *)malloc(lsig_slots * sizeof(uint32_t));
 
-            if (reloffsigs)
-                free(data->offset);
+        /* lsigcnt[0] etc. always point to the start of the arrays, they are freed through them */
+        if (data->lsigcnt)
+            data->lsigcnt[0] = lsigcnt;
+        if (data->lsigsuboff_last)
+            data->lsigsuboff_last[0] = suboff_last;
+        if (data->lsigsuboff_first)
+            data->lsigsuboff_first[0] = suboff_first;
 
-            cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigsuboff_(last|first)\n");
-            return CL_EMEM;
+        if (!data->lsigcnt || !data->lsigsuboff_last || !data->lsigsuboff_first || !data->yr_matches ||
+            !data->lsig_matches || !data->lsig_touched || !lsigcnt || !suboff_last || !suboff_first) {
+            if (!data->lsigcnt)
+                free(lsigcnt);
+            if (!data->lsigsuboff_last)
+                free(suboff_last);
+            if (!data->lsigsuboff_first)
+                free(suboff_first);
+            cli_errmsg("cli_ac_init: Can't allocate memory for the lsig data\n");
+            goto done;
         }
-        data->lsigsuboff_last[0]  = (uint32_t *)calloc(lsigs * 64, sizeof(uint32_t));
-        data->lsigsuboff_first[0] = (uint32_t *)calloc(lsigs * 64, sizeof(uint32_t));
-        if (!data->lsigsuboff_last[0] || !data->lsigsuboff_first[0]) {
-            free(data->lsig_matches);
-            free(data->lsigsuboff_last[0]);
-            free(data->lsigsuboff_first[0]);
-            free(data->lsigsuboff_last);
-            free(data->lsigsuboff_first);
-            free(data->yr_matches);
-            free(data->lsigcnt[0]);
-            free(data->lsigcnt);
-            if (partsigs)
-                free(data->offmatrix);
 
-            if (reloffsigs)
-                free(data->offset);
+        for (i = 0; i < lsig_slots; i++) {
+            suboff_last[i]  = CLI_OFF_NONE;
+            suboff_first[i] = CLI_OFF_NONE;
+        }
 
-            cli_errmsg("cli_ac_init: Can't allocate memory for data->lsigsuboff_(last|first)[0]\n");
-            return CL_EMEM;
-        }
-        for (j = 0; j < 64; j++) {
-            data->lsigsuboff_last[0][j]  = CLI_OFF_NONE;
-            data->lsigsuboff_first[0][j] = CLI_OFF_NONE;
-        }
-        for (i = 1; i < lsigs; i++) {
-            data->lsigsuboff_last[i]  = data->lsigsuboff_last[0] + 64 * i;
-            data->lsigsuboff_first[i] = data->lsigsuboff_first[0] + 64 * i;
-            for (j = 0; j < 64; j++) {
-                data->lsigsuboff_last[i][j]  = CLI_OFF_NONE;
-                data->lsigsuboff_first[i][j] = CLI_OFF_NONE;
-            }
+        for (i = 0; i < lsigs; i++) {
+            uint32_t slot = lsig_slot ? lsig_slot[i] : i * MAX_LDB_SUBSIGS;
+
+            data->lsigcnt[i]          = lsigcnt + slot;
+            data->lsigsuboff_last[i]  = suboff_last + slot;
+            data->lsigsuboff_first[i] = suboff_first + slot;
         }
     }
     for (i = 0; i < 32; i++)
@@ -1706,7 +2182,28 @@ cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t
 
     data->min_partno = 1;
 
-    return CL_SUCCESS;
+    ret = CL_SUCCESS;
+
+done:
+    if (CL_SUCCESS != ret) {
+        cli_ac_freedata(data);
+    }
+    return ret;
+}
+
+cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t lsigs, uint32_t reloffsigs, uint8_t tracklen)
+{
+    UNUSEDPARAM(tracklen);
+
+    return ac_initdata(data, partsigs, lsigs, NULL, 0, reloffsigs);
+}
+
+cl_error_t cli_ac_initdata_root(struct cli_ac_data *data, const struct cli_matcher *root)
+{
+    if (!root)
+        return ac_initdata(data, 0, 0, NULL, 0, 0);
+
+    return ac_initdata(data, root->ac_partsigs, root->ac_lsigs, root->ac_lsig_slot, root->ac_lsig_slots, root->ac_reloff_num);
 }
 
 cl_error_t cli_ac_caloff(const struct cli_matcher *root, struct cli_ac_data *data, const struct cli_target_info *info)
@@ -1742,21 +2239,28 @@ void cli_ac_freedata(struct cli_ac_data *data)
         return;
 
     if (data->partsigs) {
-        for (i = 0; i < data->partsigs; i++) {
-            if (data->offmatrix[i]) {
-                free(data->offmatrix[i][0]);
-                free(data->offmatrix[i]);
+        if (data->offmatrix) {
+            for (i = 0; i < data->partsigs; i++) {
+                if (data->offmatrix[i]) {
+                    free(data->offmatrix[i][0]);
+                    free(data->offmatrix[i]);
+                }
             }
+            free(data->offmatrix);
+            data->offmatrix = NULL;
         }
-        free(data->offmatrix);
-        data->offmatrix = NULL;
-        data->partsigs  = 0;
+        data->partsigs = 0;
     }
 
     if (data->lsigs) {
         if (data->lsig_matches) {
-            for (i = 0; i < data->lsigs; i++) {
+            /* lsig_matches[] entries only exist for lsigs marked in lsig_touched[] */
+            for (i = 0; data->lsig_touched && i < data->lsigs; i++) {
                 struct cli_lsig_matches *ls_matches;
+                if (!data->lsig_touched[i / 64]) {
+                    i |= 63;
+                    continue;
+                }
                 if ((ls_matches = data->lsig_matches[i])) {
                     uint32_t j;
                     for (j = 0; j < ls_matches->subsigs; j++) {
@@ -1770,20 +2274,33 @@ void cli_ac_freedata(struct cli_ac_data *data)
                 }
             }
             free(data->lsig_matches);
-            data->lsig_matches = 0;
+            data->lsig_matches = NULL;
         }
+        free(data->lsig_touched);
+        data->lsig_touched = NULL;
         free(data->yr_matches);
-        free(data->lsigcnt[0]);
-        free(data->lsigcnt);
-        free(data->lsigsuboff_last[0]);
-        free(data->lsigsuboff_last);
-        free(data->lsigsuboff_first[0]);
-        free(data->lsigsuboff_first);
+        data->yr_matches = NULL;
+        if (data->lsigcnt) {
+            free(data->lsigcnt[0]);
+            free(data->lsigcnt);
+            data->lsigcnt = NULL;
+        }
+        if (data->lsigsuboff_last) {
+            free(data->lsigsuboff_last[0]);
+            free(data->lsigsuboff_last);
+            data->lsigsuboff_last = NULL;
+        }
+        if (data->lsigsuboff_first) {
+            free(data->lsigsuboff_first[0]);
+            free(data->lsigsuboff_first);
+            data->lsigsuboff_first = NULL;
+        }
         data->lsigs = 0;
     }
 
     if (data->reloffsigs) {
         free(data->offset);
+        data->offset     = NULL;
         data->reloffsigs = 0;
     }
 }
@@ -1836,6 +2353,7 @@ inline static cl_error_t ac_addtype(struct cli_matched_type **list, cli_file_t t
 
 void lsig_increment_subsig_match(struct cli_ac_data *mdata, uint32_t lsig_id, uint32_t subsig_id)
 {
+    cli_ac_lsig_touch(mdata, lsig_id);
     mdata->lsigcnt[lsig_id][subsig_id]++;
 }
 
@@ -1845,6 +2363,8 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
     const struct cli_lsig_tdb *tdb    = &ac_lsig->tdb;
 
     if (realoff != CLI_OFF_NONE) {
+        cli_ac_lsig_touch(mdata, lsig_id);
+
         if (mdata->lsigsuboff_first[lsig_id][subsig_id] == CLI_OFF_NONE) {
             /* If this is the first subsig in the lsig, store the offset in the first-list. */
             mdata->lsigsuboff_first[lsig_id][subsig_id] = realoff;
@@ -1978,6 +2498,7 @@ cl_error_t cli_ac_chkmacro(struct cli_matcher *root, struct cli_ac_data *data, u
     return CL_SUCCESS;
 }
 
+#ifdef HAVE_VECTORSCAN
 cl_error_t cli_ac_scanbuff(
     const unsigned char *buffer,
     uint32_t length,
@@ -1992,6 +2513,34 @@ cl_error_t cli_ac_scanbuff(
     unsigned int mode,
     cli_ctx *ctx)
 {
+    const struct cli_ac_range whole = {0, 0, length};
+
+    return cli_ac_scanbuff_ranges(buffer, length, virname, customdata, res, root, mdata, offset, ftype, ftoffset, mode, ctx, &whole, 1);
+}
+
+cl_error_t cli_ac_scanbuff_ranges(
+#else
+cl_error_t cli_ac_scanbuff(
+#endif
+    const unsigned char *buffer,
+    uint32_t length,
+    const char **virname,
+    void **customdata,
+    struct cli_ac_result **res,
+    const struct cli_matcher *root,
+    struct cli_ac_data *mdata,
+    uint32_t offset,
+    cli_file_t ftype,
+    struct cli_matched_type **ftoffset,
+    unsigned int mode,
+#ifdef HAVE_VECTORSCAN
+    cli_ctx *ctx,
+    const struct cli_ac_range *ranges,
+    uint32_t nranges)
+#else
+    cli_ctx *ctx)
+#endif
+{
     struct cli_ac_node *current;
     struct cli_ac_list *pattN, *ptN;
     struct cli_ac_patt *patt, *pt;
@@ -2003,6 +2552,9 @@ cl_error_t cli_ac_scanbuff(
     struct cli_ac_result *newres;
     cl_error_t rc;
     cl_error_t ret;
+#ifdef HAVE_VECTORSCAN
+    uint32_t r;
+#endif
 
     if (!root->ac_root)
         return CL_CLEAN;
@@ -2014,8 +2566,29 @@ cl_error_t cli_ac_scanbuff(
 
     current = root->ac_root;
 
+#ifdef HAVE_VECTORSCAN
+    /*
+     * Only look up matches at the requested positions. The automaton is
+     * restarted at each range's `walk` position; see cli_ac_scanbuff_ranges().
+     */
+    r = 0;
+    i = nranges ? ranges[0].walk : length;
+    for (; i < length; i++) {
+        while (i >= ranges[r].end) {
+            if (++r == nranges)
+                break;
+            i       = ranges[r].walk;
+            current = root->ac_root;
+        }
+        if (r == nranges || i >= length)
+            break;
+        current = current->trans[buffer[i]];
+        if (i < ranges[r].start)
+            continue;
+#else
     for (i = 0; i < length; i++) {
         current = current->trans[buffer[i]];
+#endif
 
         if (UNLIKELY(IS_FINAL(current))) {
             struct cli_ac_list *faillist = current->fail->list;
@@ -3376,3 +3949,206 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
 
     return CL_SUCCESS;
 }
+
+#ifdef HAVE_VECTORSCAN
+/*
+ * Lower and upper bound on the number of buffer bytes one pattern unit
+ * consumes when ac_forward_match_branch() / ac_backward_match_branch()
+ * verify it as part of a reported match.
+ *
+ * Note that this is deliberately NOT special->len[]: the (B), (L) and (W)
+ * character classes are stored with len == 0 but consume one byte, and (L)
+ * may consume two ("\r\n").
+ */
+static void ac_unit_consumption(const struct cli_ac_patt *pattern, uint16_t unit, uint16_t *specialidx, uint32_t *min, uint32_t *max)
+{
+    const struct cli_ac_special *special;
+
+    *min = *max = 1;
+    if ((unit & CLI_MATCH_METADATA) != CLI_MATCH_SPECIAL) {
+        return;
+    }
+
+    if (*specialidx >= pattern->special) {
+        /* Inconsistent pattern; make sure nothing after this is trusted. */
+        *min = 0;
+        *max = UINT16_MAX + 1;
+        return;
+    }
+    special = pattern->special_table[(*specialidx)++];
+
+    switch (special->type) {
+        case AC_SPECIAL_ALT_CHAR:
+        case AC_SPECIAL_BOUNDARY:
+        case AC_SPECIAL_WORD_MARKER:
+            break;
+        case AC_SPECIAL_LINE_MARKER:
+            *max = 2;
+            break;
+        case AC_SPECIAL_ALT_STR_FIXED:
+            /* A negated fixed alternative that does not fit in the buffer
+             * consumes a single byte, see ac_findmatch_special(). */
+            *min = special->negative ? 1 : special->len[0];
+            *max = special->len[0];
+            break;
+        case AC_SPECIAL_ALT_STR:
+            *min = special->len[0];
+            *max = special->len[1];
+            break;
+        default:
+            *min = 0;
+            *max = UINT16_MAX + 1;
+            break;
+    }
+}
+
+size_t cli_ac_patt_required_literal(const struct cli_ac_patt *pattern, const uint8_t nocase_ok[256], uint8_t *literal, bool *caseless, int32_t *start_min, int32_t *start_max)
+{
+    const uint16_t *units;
+    uint32_t prefix_units, nunits, i;
+    uint16_t specialidx = 0;
+    uint64_t consumed;
+    uint32_t *mincons = NULL, *maxcons = NULL;
+    uint8_t *usable   = NULL;
+    size_t best_start = 0, best_len = 0, best_score = 0;
+    size_t run_start = 0, run_len = 0;
+    int64_t lo = 0, hi = 0;
+
+    *caseless  = false;
+    *start_min = 0;
+    *start_max = 0;
+
+    if (pattern->prefix) {
+        units        = pattern->prefix;
+        prefix_units = pattern->prefix_length[0];
+    } else {
+        units        = pattern->pattern;
+        prefix_units = 0;
+    }
+    nunits = prefix_units + pattern->length[0];
+    if (nunits == 0 || pattern->depth == 0 || pattern->depth > pattern->length[0]) {
+        return 0;
+    }
+
+    mincons = malloc(nunits * sizeof(uint32_t));
+    maxcons = malloc(nunits * sizeof(uint32_t));
+    usable  = malloc(nunits);
+    if (!mincons || !maxcons || !usable) {
+        goto done;
+    }
+
+    for (i = 0; i < nunits; i++) {
+        ac_unit_consumption(pattern, units[i], &specialidx, &mincons[i], &maxcons[i]);
+    }
+
+    /*
+     * A unit is only usable for the literal if every reported match is
+     * guaranteed to have compared it against a byte inside the scanned buffer.
+     *
+     * - The first pattern->depth units are matched by the trie itself.
+     * - The remaining pattern units are compared by ac_forward_match_branch(),
+     *   which stops early (and still reports a match!) once it reaches the end
+     *   of the buffer. ac_findmatch() only guarantees pattern->length[1]
+     *   bytes of room, so a unit is safe only if the worst-case number of
+     *   bytes consumed up to and including it fits in pattern->length[1].
+     * - Likewise the prefix is compared backwards by ac_backward_match_branch(),
+     *   which stops early at the start of the buffer; ac_findmatch()
+     *   guarantees prefix_length[1] bytes before the trie match.
+     */
+    consumed = 0;
+    for (i = prefix_units; i > 0; i--) {
+        consumed += maxcons[i - 1];
+        usable[i - 1] = (consumed <= pattern->prefix_length[1]);
+    }
+    consumed = 0;
+    for (i = 0; i < pattern->length[0]; i++) {
+        consumed += maxcons[prefix_units + i];
+        usable[prefix_units + i] = (i < pattern->depth) || (consumed <= pattern->length[1]);
+    }
+
+    /*
+     * Only exact single-byte units can be part of the literal. Units in the
+     * trie part are always exact or ASCII-case-insensitive (see
+     * cli_ac_addpatt_recursive()); elsewhere a case-insensitive unit is only
+     * usable if the locale folds it like ASCII.
+     */
+    for (i = 0; i < nunits; i++) {
+        uint16_t metadata = units[i] & CLI_MATCH_METADATA;
+        uint8_t byte      = units[i] & 0xff;
+
+        if (metadata == CLI_MATCH_CHAR) {
+            continue;
+        }
+        if (metadata == CLI_MATCH_NOCASE && (nocase_ok[byte] || (i >= prefix_units && i < prefix_units + pattern->depth))) {
+            continue;
+        }
+        usable[i] = 0;
+    }
+
+    /*
+     * Pick the longest run of usable units, preferring runs that are not just
+     * one repeated byte value (e.g. 00000000), which are common in benign data.
+     * The trie part is always such a run, so there is always a result.
+     */
+    for (i = 0; i <= nunits; i++) {
+        if (i < nunits && usable[i]) {
+            if (run_len == 0) {
+                run_start = i;
+            }
+            run_len++;
+            continue;
+        }
+
+        if (run_len > 0) {
+            size_t j, score = run_len;
+
+            for (j = run_start + 1; j < run_start + run_len; j++) {
+                if ((units[j] & 0xff) != (units[run_start] & 0xff)) {
+                    score += 0x10000;
+                    break;
+                }
+            }
+            if (score > best_score) {
+                best_score = score;
+                best_start = run_start;
+                best_len   = run_len;
+            }
+            run_len = 0;
+        }
+    }
+
+    /* Offset of the literal relative to the start of the trie match. */
+    if (best_start >= prefix_units) {
+        for (i = prefix_units; i < best_start; i++) {
+            lo += mincons[i];
+            hi += maxcons[i];
+        }
+    } else {
+        for (i = best_start; i < prefix_units; i++) {
+            lo -= maxcons[i];
+            hi -= mincons[i];
+        }
+    }
+    if (lo < INT32_MIN / 2 || hi > INT32_MAX / 2) {
+        best_len = 0;
+        goto done;
+    }
+    *start_min = (int32_t)lo;
+    *start_max = (int32_t)hi;
+
+    for (i = 0; i < best_len; i++) {
+        uint16_t unit = units[best_start + i];
+
+        literal[i] = unit & 0xff;
+        if ((unit & CLI_MATCH_METADATA) == CLI_MATCH_NOCASE && isalpha(literal[i])) {
+            *caseless = true;
+        }
+    }
+
+done:
+    free(mincons);
+    free(maxcons);
+    free(usable);
+    return best_len;
+}
+#endif /* HAVE_VECTORSCAN */

@@ -409,6 +409,11 @@ struct cl_engine {
     /* YARA */
     struct _yara_global *yara_global;
 #endif
+
+#ifdef HAVE_VECTORSCAN
+    /* Vectorscan/Hyperscan pre-filter scratch space (see matcher-hs.c) */
+    struct cli_hs_engine *hs;
+#endif
 };
 
 struct cl_settings {

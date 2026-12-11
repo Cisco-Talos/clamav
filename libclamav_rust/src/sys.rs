@@ -881,6 +881,8 @@ pub struct cli_ac_data {
     #[doc = " Hashset for versioninfo matching"]
     pub vinfo: *const cli_hashset,
     pub min_partno: u32,
+    #[doc = " Bitmap of the lsigs that had a subsig match in this scan"]
+    pub lsig_touched: *mut u64,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1022,6 +1024,12 @@ pub struct cli_pcre_data {
     pub options: ::std::os::raw::c_int,
     pub expression: *mut ::std::os::raw::c_char,
     pub search_offset: u32,
+    pub jit: ::std::os::raw::c_int,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cli_pcre_lits {
+    _unused: [u8; 0],
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1036,6 +1044,9 @@ pub struct cli_pcre_meta {
     pub statname: *mut ::std::os::raw::c_char,
     pub sigtime_id: u32,
     pub sigmatch_id: u32,
+    pub trigger_empty: u8,
+    pub lit_count: u16,
+    pub lit_first: u32,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1095,6 +1106,8 @@ pub struct cli_ac_lsig {
     pub bc_idx: ::std::os::raw::c_uint,
     pub type_: lsig_type_t,
     pub flag: u8,
+    pub logic_flags: u8,
+    pub logic_max_id: u8,
     pub u: cli_ac_lsig__bindgen_ty_1,
     pub virname: *mut ::std::os::raw::c_char,
     pub tdb: cli_lsig_tdb,
@@ -1103,6 +1116,7 @@ pub struct cli_ac_lsig {
 #[derive(Copy, Clone)]
 pub union cli_ac_lsig__bindgen_ty_1 {
     pub logic: *mut ::std::os::raw::c_char,
+    pub logic_prog: *mut u8,
     pub code_start: *mut u8,
 }
 pub type fuzzyhashmap_t = *mut ::std::os::raw::c_void;
@@ -1127,6 +1141,9 @@ pub struct cli_matcher {
     pub ac_patterns: u32,
     pub ac_lsigs: u32,
     pub ac_lsigtable: *mut *mut cli_ac_lsig,
+    pub ac_lsig_slot: *mut u32,
+    pub ac_lsig_slots: u32,
+    pub ac_lsig_evalmask: *mut u64,
     pub ac_root: *mut cli_ac_node,
     pub ac_nodetable: *mut *mut cli_ac_node,
     pub ac_listtable: *mut *mut cli_ac_list,
@@ -1143,6 +1160,7 @@ pub struct cli_matcher {
     pub pcre_metatable: *mut *mut cli_pcre_meta,
     pub pcre_reloff_num: u32,
     pub pcre_absoff_num: u32,
+    pub pcre_lits: *mut cli_pcre_lits,
     pub bcomp_metas: u32,
     pub bcomp_metatable: *mut *mut cli_bcomp_meta,
     pub fuzzy_hashmap: fuzzyhashmap_t,

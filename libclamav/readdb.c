@@ -94,6 +94,10 @@ static pthread_mutex_t cli_ref_mutex = PTHREAD_MUTEX_INITIALIZER;
 #include "yara_lexer.h"
 #endif
 
+#ifdef HAVE_VECTORSCAN
+#include "matcher-hs.h"
+#endif
+
 #ifdef _WIN32
 static char DATABASE_DIRECTORY[MAX_PATH] = "";
 #endif
@@ -5819,6 +5823,11 @@ cl_error_t cl_engine_free(struct cl_engine *engine)
             engine->cb_engine_free_progress_ctx); \
     }
 
+#ifdef HAVE_VECTORSCAN
+    /* Must be freed before the matcher roots it refers to. */
+    cli_hs_free(engine);
+#endif
+
     if (engine->root) {
         for (i = 0; i < CLI_MTARGETS; i++) {
             if ((root = engine->root[i])) {
@@ -5833,6 +5842,7 @@ cl_error_t cl_engine_free(struct cl_engine *engine)
                 if (root->ac_lsigtable) {
                     for (j = 0; j < root->ac_lsigs; j++) {
                         if (root->ac_lsigtable[j]->type == CLI_LSIG_NORMAL) {
+                            /* Also frees u.logic_prog */
                             MPOOL_FREE(engine->mempool, root->ac_lsigtable[j]->u.logic);
                         }
                         MPOOL_FREE(engine->mempool, root->ac_lsigtable[j]->virname);
@@ -6072,6 +6082,9 @@ cl_error_t cl_engine_compile(struct cl_engine *engine)
             tasks_to_do += 1; // compile pcre regex
         }
     }
+#ifdef HAVE_VECTORSCAN
+    tasks_to_do += 1; // build Vectorscan/Hyperscan pre-filter
+#endif
     tasks_to_do += 1; // flush hdb
     tasks_to_do += 1; // flush mdb
     tasks_to_do += 1; // flush imp
@@ -6130,6 +6143,9 @@ cl_error_t cl_engine_compile(struct cl_engine *engine)
                 return ret;
             TASK_COMPLETE();
 
+            if ((ret = cli_ac_lsigs_build(root)))
+                return ret;
+
             if ((ret = cli_pcre_build(root, engine->pcre_match_limit, engine->pcre_recmatch_limit, engine->dconf)))
                 return ret;
             TASK_COMPLETE();
@@ -6137,6 +6153,12 @@ cl_error_t cl_engine_compile(struct cl_engine *engine)
             cli_dbgmsg("Matcher[%u]: %s: AC sigs: %u (reloff: %u, absoff: %u) BM sigs: %u (reloff: %u, absoff: %u) PCREs: %u (reloff: %u, absoff: %u) maxpatlen %u %s\n", i, cli_mtargets[i].name, root->ac_patterns, root->ac_reloff_num, root->ac_absoff_num, root->bm_patterns, root->bm_reloff_num, root->bm_absoff_num, root->pcre_metas, root->pcre_reloff_num, root->pcre_absoff_num, root->maxpatlen, root->ac_only ? "(ac_only mode)" : "");
         }
     }
+
+#ifdef HAVE_VECTORSCAN
+    if ((ret = cli_hs_build(engine)))
+        return ret;
+    TASK_COMPLETE();
+#endif
 
     if (engine->hm_hdb)
         hm_flush(engine->hm_hdb);

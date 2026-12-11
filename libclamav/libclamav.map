@@ -179,6 +179,9 @@ CLAMAV_PRIVATE {
     cli_hex2str;
     cli_ac_init;
     cli_ac_initdata;
+    cli_ac_initdata_root;
+    cli_ac_lsig_compile;
+    cli_ac_lsig_match;
     cli_ac_buildtrie;
     cli_ac_scanbuff;
     cli_ac_freedata;
