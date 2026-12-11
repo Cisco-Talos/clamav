@@ -110,6 +110,12 @@ For installation instructions, see our online documentation:
 App developers that only need libclamav can use the `-D ENABLE_LIBCLAMAV_ONLY`
 option to bypass the libfreshclam and program dependencies.
 
+Set `CLAMAV_LITERAL_GUARD=1` and `CLAMAV_LITERAL_GUARD_GROUP=1` before
+loading the signature database to enable grouped lookup for crowded literal
+candidate lists. The matcher uses up to 4 MiB of lookup tables per target.
+`CLAMAV_LITERAL_GUARD_GROUP_CAP_BYTES` can lower the cap, and a cap of `0`
+disables the tables. Both modes use the same signature verifier.
+
 libclamav requires these library dependencies:
 
 - `libbz2` / `bzip2`

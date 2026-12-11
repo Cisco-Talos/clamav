@@ -24,6 +24,7 @@
 #endif
 
 #include <stdio.h>
+#include <inttypes.h>
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -371,7 +372,236 @@ static void ac_shift_pattern_prefix(struct cli_ac_patt *pattern, uint16_t ppos)
     pattern->length[2] -= pattern->prefix_length[2];
 }
 
-static inline void link_node_lists(struct cli_ac_list **listtable, unsigned int nentries)
+#define AC_GUARD_GROUP_MIN 32u
+#define AC_GUARD_GROUP_MAX 32768u
+#define AC_GUARD_GROUP_BUDGET (4u * 1024 * 1024)
+
+/* Find the first four exact contiguous bytes after the native trie key.
+ * The skipped token kinds below each consume exactly one byte. Stop when a
+ * token's consumption could vary, and when an 8-bit skip cannot encode it. */
+static int ac_literal_guard_key(const struct cli_ac_patt *patt, uint32_t *key)
+{
+    unsigned int i, run = 0;
+    unsigned int limit = MIN(patt->length[0], patt->depth + UINT8_MAX + sizeof(*key));
+    for (i = patt->depth; i < limit; i++) {
+        switch (patt->pattern[i] & CLI_MATCH_METADATA) {
+            case CLI_MATCH_CHAR:
+                if (++run == sizeof(*key)) {
+                    unsigned int start = i + 1 - run;
+                    if (key) {
+                        unsigned char bytes[sizeof(*key)];
+                        unsigned int j;
+                        for (j = 0; j < sizeof(bytes); j++)
+                            bytes[j] = (unsigned char)patt->pattern[start + j];
+                        memcpy(key, bytes, sizeof(bytes));
+                    }
+                    return start - patt->depth;
+                }
+                break;
+            case CLI_MATCH_NOCASE:
+            case CLI_MATCH_IGNORE:
+            case CLI_MATCH_NIBBLE_HIGH:
+            case CLI_MATCH_NIBBLE_LOW:
+                run = 0;
+                break;
+            default:
+                return -1;
+        }
+    }
+    return -1;
+}
+
+struct ac_guard_group_slot {
+    uint32_t key;
+    uint16_t head_index, count;
+};
+
+/* A dispatch record has a null pattern. This lets the ordinary records keep
+ * their layout and allocation order, which native tie-breaks depend on. */
+struct ac_guard_dispatch {
+    struct cli_ac_list entry;
+    struct cli_ac_guard_group *group;
+};
+
+struct cli_ac_guard_group {
+    struct cli_ac_guard_group *next;
+    struct ac_guard_dispatch enter, exit;
+    struct cli_ac_list *last;
+    unsigned int count, mask, skip;
+    struct ac_guard_group_slot slots[];
+};
+
+struct ac_guard_group_run {
+    struct cli_ac_list **link, **heads;
+    unsigned int count, skip;
+};
+
+struct ac_guard_group_build {
+    size_t budget;
+    struct ac_guard_group_run *runs;
+    unsigned int count, capacity;
+};
+
+static size_t ac_guard_group_size(unsigned int count, unsigned int capacity)
+{
+    return sizeof(struct cli_ac_guard_group) + capacity * sizeof(struct ac_guard_group_slot) +
+           count * sizeof(struct cli_ac_list);
+}
+
+static inline struct cli_ac_list *ac_guard_group_copies(struct cli_ac_guard_group *group)
+{
+    /* sizeof includes any alignment padding between the flexible slot array
+     * and a following array of pointer-aligned list records. */
+    return (struct cli_ac_list *)((unsigned char *)group + sizeof(*group) +
+                                 (group->mask + 1) * sizeof(struct ac_guard_group_slot));
+}
+
+static inline struct ac_guard_group_slot *ac_guard_group_slot(struct cli_ac_guard_group *group, uint32_t key)
+{
+    uint32_t hash = key ^ (key >> 16);
+    hash *= UINT32_C(0x7feb352d);
+    hash ^= hash >> 15;
+
+    unsigned int i = hash & group->mask;
+    while (group->slots[i].head_index && group->slots[i].key != key)
+        i = (i + 1) & group->mask;
+
+    return &group->slots[i];
+}
+
+static unsigned int ac_guard_group_capacity(unsigned int count)
+{
+    unsigned int capacity = 1;
+    while (capacity < 2 * count)
+        capacity *= 2;
+    return capacity;
+}
+
+static struct cli_ac_guard_group *ac_build_guard_group(struct cli_matcher *root,
+                                                       struct cli_ac_list **heads, unsigned int count,
+                                                       unsigned int skip, size_t *remaining)
+{
+    unsigned int capacity = ac_guard_group_capacity(count), i;
+
+    size_t bytes = ac_guard_group_size(count, capacity);
+    if (bytes > *remaining)
+        return NULL;
+
+    /* The native pointer-order tie-break is sensitive to its memory pool.
+     * Allocate optional groups on the heap and cap their requested payload. */
+    struct cli_ac_guard_group *group = cli_max_calloc(1, bytes);
+    if (!group)
+        return NULL;
+
+    group->next = root->extra->literal_guard_groups;
+    root->extra->literal_guard_groups = group;
+    *remaining -= bytes;
+    group->count = count;
+    group->mask = capacity - 1;
+    group->skip = skip;
+    group->last = heads[count - 1];
+    group->enter.group = group;
+    group->enter.entry.next = heads[0];
+    group->exit.group = group;
+
+    /* The original list stays reachable for a short window and for trie
+     * construction. Build each key's chain in original head order. Its exit
+     * follows the live last->next link, including any appended fail list. */
+    struct cli_ac_list *copies = ac_guard_group_copies(group);
+    for (i = count; i-- > 0;) {
+        uint32_t key = 0;
+        ac_literal_guard_key(heads[i]->me, &key);
+        struct ac_guard_group_slot *slot = ac_guard_group_slot(group, key);
+        copies[i] = *heads[i];
+        copies[i].next = slot->head_index ? &copies[slot->head_index - 1] : &group->exit.entry;
+        slot->head_index = i + 1;
+        slot->key = key;
+        slot->count++;
+    }
+    return group;
+}
+
+/* Keep at most as many candidate runs as could fit at minimum run size.
+ * Later, larger runs displace the smallest candidate in the min-heap. */
+static void ac_offer_guard_run(struct ac_guard_group_build *build, struct ac_guard_group_run run)
+{
+    unsigned int i;
+    if (ac_guard_group_size(run.count, ac_guard_group_capacity(run.count)) > build->budget)
+        return;
+    if (build->count < build->capacity) {
+        i = build->count++;
+        while (i) {
+            unsigned int parent = (i - 1) / 2;
+            if (build->runs[parent].count <= run.count)
+                break;
+            build->runs[i] = build->runs[parent];
+            i = parent;
+        }
+    } else {
+        if (run.count <= build->runs[0].count)
+            return;
+        i = 0;
+        while (2 * i + 1 < build->count) {
+            unsigned int child = 2 * i + 1;
+            if (child + 1 < build->count && build->runs[child + 1].count < build->runs[child].count)
+                child++;
+            if (build->runs[child].count >= run.count)
+                break;
+            build->runs[i] = build->runs[child];
+            i = child;
+        }
+    }
+    build->runs[i] = run;
+}
+
+static void ac_group_guard_runs(struct ac_guard_group_build *build, struct cli_ac_node *node,
+                                struct cli_ac_list **heads, unsigned int count)
+{
+    unsigned int start, end;
+    for (start = 0; start < count && !heads[start]->me->partno; start = end) {
+        end = start + 1;
+        int skip = ac_literal_guard_key(heads[start]->me, NULL);
+        if (skip < 0)
+            continue;
+
+        while (end < count && end - start < AC_GUARD_GROUP_MAX && !heads[end]->me->partno &&
+               skip == ac_literal_guard_key(heads[end]->me, NULL))
+            end++;
+
+        if (end - start >= AC_GUARD_GROUP_MIN) {
+            struct ac_guard_group_run run = {
+                .link = start ? &heads[start - 1]->next : &node->list,
+                .heads = &heads[start],
+                .count = end - start,
+                .skip = skip,
+            };
+            ac_offer_guard_run(build, run);
+        }
+    }
+}
+
+static int ac_guard_largest_run_first(const void *a, const void *b)
+{
+    const struct ac_guard_group_run *run_a = a;
+    const struct ac_guard_group_run *run_b = b;
+    RETURN_RES_IF_NE(run_b->count, run_a->count);
+    return 0;
+}
+
+static void ac_install_guard_groups(struct cli_matcher *root, struct ac_guard_group_build *build, size_t *budget)
+{
+    unsigned int i;
+    cli_qsort(build->runs, build->count, sizeof(build->runs[0]), ac_guard_largest_run_first);
+    for (i = 0; i < build->count; i++) {
+        const struct ac_guard_group_run *run = &build->runs[i];
+        struct cli_ac_guard_group *group = ac_build_guard_group(root, run->heads, run->count, run->skip, budget);
+        if (group)
+            *run->link = &group->enter.entry;
+    }
+}
+
+static inline void link_node_lists(struct cli_ac_list **listtable, unsigned int nentries,
+                                   struct ac_guard_group_build *group_build)
 {
     struct cli_ac_list *prev = listtable[0];
     struct cli_ac_node *node = prev->node;
@@ -403,9 +633,11 @@ static inline void link_node_lists(struct cli_ac_list **listtable, unsigned int 
     for (i = 1; i < nheads; i++)
         listtable[i - 1]->next = listtable[i];
     listtable[nheads - 1]->next = NULL;
+    if (group_build)
+        ac_group_guard_runs(group_build, node, listtable, nheads);
 }
 
-static void link_lists(struct cli_matcher *root)
+static void link_lists(struct cli_matcher *root, struct ac_guard_group_build *group_build)
 {
     struct cli_ac_node *curnode;
     unsigned int i, grouplen;
@@ -419,7 +651,7 @@ static void link_lists(struct cli_matcher *root)
     curnode = root->ac_listtable[0]->node;
     for (i = 1, grouplen = 1; i <= root->ac_lists; i++, grouplen++) {
         if (i == root->ac_lists || root->ac_listtable[i]->node != curnode) {
-            link_node_lists(&root->ac_listtable[i - grouplen], grouplen);
+            link_node_lists(&root->ac_listtable[i - grouplen], grouplen, group_build);
             if (i < root->ac_lists) {
                 grouplen = 0;
                 curnode  = root->ac_listtable[i]->node;
@@ -440,15 +672,19 @@ static void link_lists(struct cli_matcher *root)
 static bool store_trans_node(struct cli_matcher *root, struct cli_ac_node **trans)
 {
     bool bRet = false;
+    if (!cli_matcher_extra_ensure(root)) {
+        cli_errmsg("cli_ac_addpatt: Can't allocate transition metadata\n");
+        return false;
+    }
 
-    if (root->trans_cnt + 1 > root->trans_capacity) {
-        size_t newCapacity        = root->trans_capacity + 1024;
+    if (root->trans_cnt + 1 > root->extra->trans_capacity) {
+        size_t newCapacity        = root->extra->trans_capacity + 1024;
         struct cli_ac_node ***ret = MPOOL_REALLOC(root->mempool, root->trans_array, newCapacity * sizeof(struct cli_ac_node **));
         if (NULL == ret) {
             cli_errmsg("cli_ac_addpatt: Can't allocate memory for cleanup storage of trans\n");
             goto done;
         }
-        root->trans_capacity = newCapacity;
+        root->extra->trans_capacity = newCapacity;
         root->trans_array    = ret;
     }
 
@@ -476,7 +712,9 @@ static void free_trans_nodes(struct cli_matcher *root)
     MPOOL_FREE(root->mempool, root->trans_array);
     root->trans_array    = NULL;
     root->trans_cnt      = 0;
-    root->trans_capacity = 0;
+    if (root->extra)
+        root->extra->trans_capacity = 0;
+    cli_matcher_extra_release(root);
 }
 
 static inline struct cli_ac_node *add_new_node(struct cli_matcher *root, uint16_t i, uint16_t len)
@@ -760,7 +998,37 @@ cl_error_t cli_ac_buildtrie(struct cli_matcher *root)
     if (root->filter)
         cli_dbgmsg("Using filter for trie %d\n", root->type);
 
-    link_lists(root);
+    const char *guard = getenv("CLAMAV_LITERAL_GUARD");
+    const char *guard_trace = getenv("CLAMAV_LITERAL_GUARD_TRACE");
+    const char *guard_group = getenv("CLAMAV_LITERAL_GUARD_GROUP");
+    bool use_guard = guard && !strcmp(guard, "1");
+    bool use_group = use_guard && guard_group && !strcmp(guard_group, "1");
+    size_t budget = AC_GUARD_GROUP_BUDGET;
+    if (use_group) {
+        const char *cap = getenv("CLAMAV_LITERAL_GUARD_GROUP_CAP_BYTES");
+        if (cap && *cap) {
+            char *end;
+            unsigned long parsed = strtoul(cap, &end, 10);
+            if (!*end)
+                budget = MIN(parsed, budget);
+        }
+    }
+    const size_t initial_budget = budget;
+    struct ac_guard_group_build group_build = {.budget = budget};
+    if (use_group && cli_matcher_extra_ensure(root)) {
+        size_t min_group_bytes = ac_guard_group_size(AC_GUARD_GROUP_MIN, 2 * AC_GUARD_GROUP_MIN);
+        group_build.capacity = MIN(root->ac_lists / AC_GUARD_GROUP_MIN, budget / min_group_bytes);
+        if (group_build.capacity)
+            group_build.runs = cli_max_calloc(group_build.capacity, sizeof(group_build.runs[0]));
+    }
+    root->literal_group_trace = use_group && guard_trace && !strcmp(guard_trace, "1");
+    link_lists(root, group_build.runs ? &group_build : NULL);
+    if (group_build.runs) {
+        ac_install_guard_groups(root, &group_build, &budget);
+        free(group_build.runs);
+    }
+    if (root->literal_group_trace)
+        cli_warnmsg("Literal guard group build target=%u table_payload_bytes=%zu\n", root->type, initial_budget - budget);
 
     return ac_maketrans(root);
 }
@@ -891,6 +1159,11 @@ void cli_ac_free(struct cli_matcher *root)
         MPOOL_FREE(root->mempool, root->filter);
     }
 
+    while (root->extra && root->extra->literal_guard_groups) {
+        struct cli_ac_guard_group *group = root->extra->literal_guard_groups;
+        root->extra->literal_guard_groups = group->next;
+        free(group);
+    }
     free_trans_nodes(root);
 }
 
@@ -1978,7 +2251,39 @@ cl_error_t cli_ac_chkmacro(struct cli_matcher *root, struct cli_ac_data *data, u
     return CL_SUCCESS;
 }
 
-cl_error_t cli_ac_scanbuff(
+struct ac_literal_guard_stats {
+    uint64_t group_visits, group_hits, group_skipped, group_bounds;
+};
+
+static never_inline struct cli_ac_list *ac_dispatch_guard_group(struct cli_ac_list *entry,
+                                                                 const unsigned char *buffer,
+                                                                 uint32_t length, uint32_t after_key,
+                                                                 struct ac_literal_guard_stats *stats)
+{
+    struct ac_guard_dispatch *dispatch = (struct ac_guard_dispatch *)entry;
+    struct cli_ac_guard_group *group = dispatch->group;
+    if (dispatch == &group->exit)
+        return group->last->next;
+
+    if (stats)
+        stats->group_visits++;
+    if (group->skip + 4 > length - after_key) {
+        if (stats)
+            stats->group_bounds++;
+        return entry->next;
+    }
+
+    uint32_t key;
+    memcpy(&key, buffer + after_key + group->skip, sizeof(key));
+    const struct ac_guard_group_slot *slot = ac_guard_group_slot(group, key);
+    if (stats) {
+        stats->group_hits += slot->head_index != 0;
+        stats->group_skipped += group->count - slot->count;
+    }
+    return slot->head_index ? &ac_guard_group_copies(group)[slot->head_index - 1] : group->last->next;
+}
+
+static cl_error_t ac_scanbuff(
     const unsigned char *buffer,
     uint32_t length,
     const char **virname,
@@ -1990,6 +2295,7 @@ cl_error_t cli_ac_scanbuff(
     cli_file_t ftype,
     struct cli_matched_type **ftoffset,
     unsigned int mode,
+    struct ac_literal_guard_stats *guard_stats,
     cli_ctx *ctx)
 {
     struct cli_ac_node *current;
@@ -2022,6 +2328,10 @@ cl_error_t cli_ac_scanbuff(
             pattN                        = current->list;
             while (pattN) {
                 patt = pattN->me;
+                if (UNLIKELY(!patt)) {
+                    pattN = ac_dispatch_guard_group(pattN, buffer, length, i + 1, guard_stats);
+                    continue;
+                }
                 if (patt->partno > mdata->min_partno) {
                     pattN    = faillist;
                     faillist = NULL;
@@ -2405,6 +2715,32 @@ cl_error_t cli_ac_scanbuff(
         return CL_VIRUS;
 
     return (mode & AC_SCAN_FT) ? type : CL_CLEAN;
+}
+
+cl_error_t cli_ac_scanbuff(
+    const unsigned char *buffer,
+    uint32_t length,
+    const char **virname,
+    void **customdata,
+    struct cli_ac_result **res,
+    const struct cli_matcher *root,
+    struct cli_ac_data *mdata,
+    uint32_t offset,
+    cli_file_t ftype,
+    struct cli_matched_type **ftoffset,
+    unsigned int mode,
+    cli_ctx *ctx)
+{
+    struct ac_literal_guard_stats stats = {0};
+    struct ac_literal_guard_stats *guard_stats = root->literal_group_trace ? &stats : NULL;
+    cl_error_t ret = ac_scanbuff(buffer, length, virname, customdata, res, root, mdata, offset,
+                                ftype, ftoffset, mode, guard_stats, ctx);
+    if (stats.group_visits)
+        cli_warnmsg("Literal guard target=%u bytes=%u group_visits=%" PRIu64
+                    " group_hits=%" PRIu64 " group_skipped=%" PRIu64 " group_bounds=%" PRIu64 "\n",
+                    root->type, length, stats.group_visits, stats.group_hits,
+                    stats.group_skipped, stats.group_bounds);
+    return ret;
 }
 
 static int qcompare_byte(const void *a, const void *b)

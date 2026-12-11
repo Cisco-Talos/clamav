@@ -60,6 +60,21 @@
 #include "yara_exec.h"
 #endif
 
+struct cli_matcher_extra *cli_matcher_extra_ensure(struct cli_matcher *root)
+{
+    if (!root->extra)
+        root->extra = cli_max_calloc(1, sizeof(*root->extra));
+    return root->extra;
+}
+
+void cli_matcher_extra_release(struct cli_matcher *root)
+{
+    if (!root->extra || root->trans_array || root->extra->literal_guard_groups)
+        return;
+    free(root->extra);
+    root->extra = NULL;
+}
+
 #ifdef CLI_PERF_LOGGING
 
 static inline void perf_log_filter(int32_t pos, int32_t length, int8_t trie)
