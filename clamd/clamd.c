@@ -40,9 +40,6 @@
 #ifdef HAVE_PWD_H
 #include <pwd.h>
 #endif
-#ifdef HAVE_GRP_H
-#include <grp.h>
-#endif
 #include <signal.h>
 #include <errno.h>
 #include <locale.h>
@@ -148,7 +145,8 @@ int main(int argc, char **argv)
 #ifndef _WIN32
     struct passwd *user = NULL;
     struct sigaction sa;
-    int dropPrivRet = 0;
+    struct local_socket_path local_socket_path = {.directory_fd = -1};
+    int dropPrivRet                            = 0;
 #endif
 #if defined(C_LINUX) || defined(__GLIBC__) || (defined(RLIMIT_DATA) && defined(C_BSD))
     struct rlimit rlim;
@@ -784,7 +782,6 @@ int main(int argc, char **argv)
 #ifndef _WIN32
         if (localsock && num_fd == 0) {
             int *t;
-            mode_t sock_mode, umsk = umask(0777); /* socket is created with 000 to avoid races */
 
             t = realloc(lsockets, sizeof(int) * (nlsockets + 1));
             if (!(t)) {
@@ -793,50 +790,7 @@ int main(int argc, char **argv)
             }
             lsockets = t;
 
-            if ((lsockets[nlsockets] = localserver(opts)) == -1) {
-                ret = 1;
-                umask(umsk);
-                break;
-            }
-            umask(umsk); /* restore umask */
-
-            if (optget(opts, "LocalSocketGroup")->enabled) {
-                char *gname    = optget(opts, "LocalSocketGroup")->strarg, *end;
-                gid_t sock_gid = strtol(gname, &end, 10);
-
-                if (*end) {
-                    struct group *pgrp = getgrnam(gname);
-
-                    if (!pgrp) {
-                        logg(LOGG_ERROR, "Unknown group %s\n", gname);
-                        ret = 1;
-                        break;
-                    }
-
-                    sock_gid = pgrp->gr_gid;
-                }
-                if (chown(optget(opts, "LocalSocket")->strarg, -1, sock_gid)) {
-                    logg(LOGG_ERROR, "Failed to change socket ownership to group %s\n", gname);
-                    ret = 1;
-                    break;
-                }
-            }
-            if (optget(opts, "LocalSocketMode")->enabled) {
-                char *end;
-
-                sock_mode = strtol(optget(opts, "LocalSocketMode")->strarg, &end, 8);
-
-                if (*end) {
-                    logg(LOGG_ERROR, "Invalid LocalSocketMode %s\n", optget(opts, "LocalSocketMode")->strarg);
-                    ret = 1;
-                    break;
-                }
-            } else {
-                sock_mode = 0777 /* & ~umsk*/; /* conservative default: umask was 0 in clamd < 0.96 */
-            }
-
-            if (chmod(optget(opts, "LocalSocket")->strarg, sock_mode & 0666)) {
-                logg(LOGG_ERROR, "Cannot set socket permission for %s to %3o\n", optget(opts, "LocalSocket")->strarg, sock_mode & 0666);
+            if ((lsockets[nlsockets] = localserver(opts, &local_socket_path)) == -1) {
                 ret = 1;
                 break;
             }
@@ -854,7 +808,7 @@ int main(int argc, char **argv)
             }
             lsockets = t;
 
-            lsockets[nlsockets] = localserver(opts);
+            lsockets[nlsockets] = localserver(opts, &local_socket_path);
             if (lsockets[nlsockets] == -1) {
                 ret = 1;
                 break;
@@ -907,14 +861,19 @@ int main(int argc, char **argv)
             closesocket(lsockets[i]);
         }
 #ifndef _WIN32
-        if (nlsockets && localsock) {
-            opt = optget(opts, "LocalSocket");
-
-            if (unlink(opt->strarg) == -1)
-                logg(LOGG_ERROR, "Can't unlink the socket file %s\n", opt->strarg);
-            else
+        if (local_socket_path.identity_valid) {
+            if (local_socket_path_remove_recorded(&local_socket_path) == -1) {
+                if (ENOENT == errno) {
+                    logg(LOGG_WARNING, "Socket file %s was already removed.\n", local_socket_path.name);
+                } else {
+                    logg(LOGG_ERROR, "Can't safely remove the socket file %s: %s\n",
+                         local_socket_path.name, strerror(errno));
+                }
+            } else {
                 logg(LOGG_INFO, "Socket file removed.\n");
+            }
         }
+        local_socket_path_close(&local_socket_path);
 #endif
     }
 
