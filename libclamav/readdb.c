@@ -2184,6 +2184,8 @@ static cl_error_t load_oneldb(char *buffer, int chkpua, struct cl_engine *engine
     }
 
     if (engine->cb_sigload && engine->cb_sigload("ldb", virname, ~options & CL_DB_OFFICIAL, engine->cb_sigload_ctx)) {
+        if (skip)
+            *skip = 1;
         cli_dbgmsg("cli_loadldb: skipping %s due to callback\n", virname);
         status = CL_BREAK;
         goto done;
