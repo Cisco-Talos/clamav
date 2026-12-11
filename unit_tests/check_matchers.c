@@ -33,6 +33,9 @@
 #include "matcher-ac.h"
 #include "matcher-bm.h"
 #include "matcher-pcre.h"
+#include "matcher-hash.h"
+#include "fusefilter.h"
+#include "str.h"
 #include "others.h"
 #include "default.h"
 #include "clamav_rust.h"
@@ -221,7 +224,7 @@ START_TEST(test_ac_logical_pattern_does_not_keep_borrowed_virname)
     ck_assert_uint_eq(root->ac_patterns, 1);
     ck_assert_msg(root->ac_pattable[0]->lsigid[0] == 1,
                   "pattern was not recorded as a logical subsignature");
-    ck_assert_ptr_null(root->ac_pattable[0]->virname);
+    ck_assert_ptr_null(cli_ac_ext(root->ac_pattable[0])->virname);
 }
 END_TEST
 
@@ -294,9 +297,9 @@ START_TEST(test_ac_repeated_prefix_does_not_shift_to_repeated_window)
     ck_assert_ptr_nonnull(pattern);
     ck_assert_uint_eq(pattern->prefix_length[0], 2);
     ck_assert_uint_eq(pattern->depth, CLI_DEFAULT_AC_MAXDEPTH);
-    ck_assert_uint_eq(pattern->pattern[0] & 0xff, 0xff);
-    ck_assert_uint_eq(pattern->pattern[1] & 0xff, 0x00);
-    ck_assert_uint_eq(pattern->pattern[2] & 0xff, 0x00);
+    ck_assert_uint_eq(cli_ac_patt_sym(pattern, 0, 0) & 0xff, 0xff);
+    ck_assert_uint_eq(cli_ac_patt_sym(pattern, 0, 1) & 0xff, 0x00);
+    ck_assert_uint_eq(cli_ac_patt_sym(pattern, 0, 2) & 0xff, 0x00);
 
     status = cli_ac_buildtrie(root);
     ck_assert_msg(status == CL_SUCCESS, "cli_ac_buildtrie() failed");
@@ -342,15 +345,15 @@ START_TEST(test_ac_native_hex_negation_representation)
     ck_assert_uint_eq(root->ac_patterns, 1);
 
     pattern = root->ac_pattable[0];
-    tokens  = pattern->prefix ? pattern->prefix : pattern->pattern;
+    tokens  = cli_ac_patt_storage(pattern);
 
     /*
      * Each negation must remain one matcher unit and must not allocate the
      * special-alternate representation used by !(...).
      */
     ck_assert_uint_eq(pattern->prefix_length[0] + pattern->length[0], 7);
-    ck_assert_uint_eq(pattern->special, 0);
-    ck_assert_ptr_null(pattern->special_table);
+    ck_assert_uint_eq(cli_ac_ext(pattern)->special, 0);
+    ck_assert_ptr_null(cli_ac_ext(pattern)->special_table);
     ck_assert_uint_eq(tokens[2] & CLI_MATCH_METADATA, CLI_MATCH_NOT_BYTE);
     ck_assert_uint_eq(tokens[3] & CLI_MATCH_METADATA, CLI_MATCH_NOT_NIBBLE_LOW);
     ck_assert_uint_eq(tokens[4] & CLI_MATCH_METADATA, CLI_MATCH_NOT_NIBBLE_HIGH);
@@ -692,11 +695,142 @@ START_TEST(test_pcre_scanbuff_allscan)
 }
 END_TEST
 
+static void hm_add(struct cl_engine *engine, hash_purpose_t purpose, const char *hex, uint32_t size, const char *name)
+{
+    char *virname = NULL;
+    if (name) {
+        /* hm_addhash_str() takes over a name allocated from the engine's pool */
+        virname = MPOOL_CALLOC(engine->mempool, 1, strlen(name) + 1);
+        ck_assert_msg(virname != NULL, "MPOOL_CALLOC failed");
+        memcpy(virname, name, strlen(name));
+    }
+    ck_assert_msg(CL_SUCCESS == hm_addhash_str(engine, purpose, hex, size, virname), "hm_addhash_str(%s) failed", hex);
+}
+
+static void hm_digest(const char *hex, uint8_t *out)
+{
+    char *bin = cli_hex2str(hex);
+    ck_assert_msg(bin != NULL, "bad hex");
+    memcpy(out, bin, strlen(hex) / 2);
+    free(bin);
+}
+
+static void hm_check_store(uint32_t use_mmap)
+{
+    struct cl_engine *engine = cl_engine_new();
+    const char *name;
+    char hex[65], vn[64];
+    uint8_t d[32];
+    uint32_t i;
+
+    ck_assert_msg(engine != NULL, "cl_engine_new() failed");
+    if (use_mmap)
+        ck_assert_msg(CL_SUCCESS == cl_engine_set_num(engine, CL_ENGINE_HASH_STORE_MMAP, 1), "set CL_ENGINE_HASH_STORE_MMAP failed");
+
+    hm_add(engine, HASH_PURPOSE_WHOLE_FILE_DETECT, "44d88612fea8a8f36de82e1278abb02f", 68, "Test.A");
+    hm_add(engine, HASH_PURPOSE_WHOLE_FILE_DETECT, "44d88612fea8a8f36de82e1278abb02f", 68, "Test.A2");
+    hm_add(engine, HASH_PURPOSE_WHOLE_FILE_DETECT, "00000000000000000000000000000001", 68, "Test.B");
+    hm_add(engine, HASH_PURPOSE_WHOLE_FILE_DETECT, "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f", 100, "Test.C");
+    hm_add(engine, HASH_PURPOSE_WHOLE_FILE_DETECT, "3395856ce81f2b7382dee72602f798b642f14140", 0, "Test.W");
+    hm_add(engine, HASH_PURPOSE_WHOLE_FILE_FP_CHECK, "44d88612fea8a8f36de82e1278abb02f", 68, NULL);
+    hm_add(engine, HASH_PURPOSE_PE_SECTION_DETECT, "0123456789abcdef0123456789abcdef", 4096, "Test.Section");
+    for (i = 0; i < 5000; i++) {
+        snprintf(hex, sizeof(hex), "%08x%08xcafef00d%08x", i * 2654435761u, i, i ^ 0x5a5a5a5au);
+        snprintf(vn, sizeof(vn), "Test.Fill-%u", i);
+        hm_add(engine, HASH_PURPOSE_WHOLE_FILE_DETECT, hex, 1 + i % 50, vn);
+    }
+    ck_assert_msg(CL_SUCCESS == cl_engine_compile(engine), "cl_engine_compile() failed");
+
+    /* duplicates: the same name as the previous per-size arrays returned (checked with ClamAV 1.5) */
+    hm_digest("44d88612fea8a8f36de82e1278abb02f", d);
+    ck_assert_msg(CL_VIRUS == cli_hm_scan(d, 68, &name, engine->hm_hdb, CLI_HASH_MD5), "hash A not found");
+    ck_assert_msg(!strcmp(name, "Test.A"), "unexpected name %s for a duplicate hash", name);
+    ck_assert_msg(CL_CLEAN == cli_hm_scan(d, 69, &name, engine->hm_hdb, CLI_HASH_MD5), "hash A found with the wrong size");
+    ck_assert_msg(CL_CLEAN == cli_hm_scan_wild(d, &name, engine->hm_hdb, CLI_HASH_MD5), "hash A found as wildcard");
+    ck_assert_msg(cli_hm_have_size(engine->hm_hdb, CLI_HASH_MD5, 68), "size 68 missing");
+    ck_assert_msg(!cli_hm_have_size(engine->hm_hdb, CLI_HASH_MD5, 69), "size 69 present");
+    ck_assert_msg(!cli_hm_have_size(engine->hm_hdb, CLI_HASH_MD5, 0xffffffff), "size -1 present");
+
+    hm_digest("00000000000000000000000000000001", d);
+    ck_assert_msg(CL_VIRUS == cli_hm_scan(d, 68, &name, engine->hm_hdb, CLI_HASH_MD5) && !strcmp(name, "Test.B"), "hash B not found");
+
+    hm_digest("275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f", d);
+    ck_assert_msg(CL_VIRUS == cli_hm_scan(d, 100, &name, engine->hm_hdb, CLI_HASH_SHA2_256) && !strcmp(name, "Test.C"), "hash C not found");
+    ck_assert_msg(cli_hm_have_size(engine->hm_hdb, CLI_HASH_SHA2_256, 100), "sha256 size 100 missing");
+    ck_assert_msg(!cli_hm_have_size(engine->hm_hdb, CLI_HASH_MD5, 100), "md5 size 100 present");
+
+    hm_digest("3395856ce81f2b7382dee72602f798b642f14140", d);
+    ck_assert_msg(cli_hm_have_wild(engine->hm_hdb, CLI_HASH_SHA1), "no sha1 wildcard");
+    ck_assert_msg(!cli_hm_have_wild(engine->hm_hdb, CLI_HASH_MD5), "md5 wildcard present");
+    ck_assert_msg(CL_VIRUS == cli_hm_scan_wild(d, &name, engine->hm_hdb, CLI_HASH_SHA1) && !strcmp(name, "Test.W"), "wildcard hash not found");
+    ck_assert_msg(CL_CLEAN == cli_hm_scan(d, 5, &name, engine->hm_hdb, CLI_HASH_SHA1), "wildcard hash found as sized");
+    ck_assert_msg(cli_hm_have_any(engine->hm_hdb, CLI_HASH_SHA1), "no sha1 hashes");
+
+    hm_digest("44d88612fea8a8f36de82e1278abb02f", d);
+    name = "unset";
+    ck_assert_msg(CL_VIRUS == cli_hm_scan(d, 68, &name, engine->hm_fp, CLI_HASH_MD5) && name == NULL, "FP hash not found or has a name");
+    ck_assert_msg(!cli_hm_have_any(engine->hm_fp, CLI_HASH_SHA1), "unexpected sha1 FP hashes");
+
+    hm_digest("0123456789abcdef0123456789abcdef", d);
+    ck_assert_msg(CL_VIRUS == cli_hm_scan(d, 4096, &name, engine->hm_mdb, CLI_HASH_MD5) && !strcmp(name, "Test.Section"), "section hash not found");
+    ck_assert_msg(!cli_hm_have_any(engine->hm_imp, CLI_HASH_MD5), "unexpected import hashes");
+
+    for (i = 0; i < 5000; i++) {
+        snprintf(hex, sizeof(hex), "%08x%08xcafef00d%08x", i * 2654435761u, i, i ^ 0x5a5a5a5au);
+        snprintf(vn, sizeof(vn), "Test.Fill-%u", i);
+        hm_digest(hex, d);
+        ck_assert_msg(CL_VIRUS == cli_hm_scan(d, 1 + i % 50, &name, engine->hm_hdb, CLI_HASH_MD5) && !strcmp(name, vn), "filler %u not found", i);
+        d[15] ^= 0x80;
+        ck_assert_msg(CL_CLEAN == cli_hm_scan(d, 1 + i % 50, &name, engine->hm_hdb, CLI_HASH_MD5), "modified filler %u found", i);
+    }
+
+    cl_engine_free(engine);
+}
+
+START_TEST(test_hm_store_memory)
+{
+    hm_check_store(0);
+}
+END_TEST
+
+START_TEST(test_hm_store_mmap)
+{
+    hm_check_store(1);
+}
+END_TEST
+
+static uint64_t fuse_test_key(void *ctx, size_t idx, uint64_t seed)
+{
+    (void)ctx;
+    return cli_fuse8_mix(cli_fuse8_mix(idx + 1) ^ seed);
+}
+
+START_TEST(test_fuse8_filter)
+{
+    static const size_t sizes[] = {1, 2, 3, 100, 10000, 300000};
+    size_t k;
+
+    for (k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+        struct cli_fuse8 f;
+        size_t i, n = sizes[k], hits = 0;
+
+        ck_assert_msg(CL_SUCCESS == cli_fuse8_build(&f, n, fuse_test_key, NULL), "cli_fuse8_build(%zu) failed", n);
+        for (i = 0; i < n; i++)
+            ck_assert_msg(cli_fuse8_contain(&f, fuse_test_key(NULL, i, f.seed)), "false negative for key %zu of %zu", i, n);
+        for (i = 0; i < 100000; i++)
+            hits += cli_fuse8_contain(&f, fuse_test_key(NULL, n + i, f.seed));
+        ck_assert_msg(hits < 1000, "false positive rate too high: %zu of 100000", hits);
+        cli_fuse8_free(&f);
+    }
+}
+END_TEST
+
 Suite *test_matchers_suite(void)
 {
     Suite *s = suite_create("matchers");
     TCase *tc_matchers;
     TCase *tc_hex_negation;
+    TCase *tc_hash;
     tc_matchers = tcase_create("matchers");
     suite_add_tcase(s, tc_matchers);
     tcase_add_checked_fixture(tc_matchers, setup, teardown);
@@ -710,6 +844,12 @@ Suite *test_matchers_suite(void)
     tcase_add_test(tc_matchers, test_ac_scanbuff_allscan_ex);
     tcase_add_test(tc_matchers, test_bm_scanbuff_allscan);
     tcase_add_test(tc_matchers, test_pcre_scanbuff_allscan);
+
+    tc_hash = tcase_create("hash");
+    suite_add_tcase(s, tc_hash);
+    tcase_add_test(tc_hash, test_hm_store_memory);
+    tcase_add_test(tc_hash, test_hm_store_mmap);
+    tcase_add_test(tc_hash, test_fuse8_filter);
 
     tc_hex_negation = tcase_create("hex negation");
     suite_add_tcase(s, tc_hex_negation);

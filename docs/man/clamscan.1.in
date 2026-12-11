@@ -283,6 +283,9 @@ Maximum size file to perform PCRE subsig matching (default: 100 MB).
 \fB\-\-disable\-cache\fR
 Disable caching and cache checks for hash sums of scanned files.
 .TP
+\fB\-\-hash\-store\-mmap\fR
+Keep the tables of hash signatures in a temporary file (in the temporary directory, removed right away) that is memory mapped read-only, instead of on the heap. Only a small in-memory filter and the pages touched by lookups then need to stay resident.
+.TP
 \fB\-\-hash\-hint\fR
 The file hash so that libclamav does not need to calculate it. The type of hash must match the '\-\-hash-alg'.
 .TP
