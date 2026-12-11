@@ -286,6 +286,36 @@ class TC(testcase.TestCase):
         expected_results.append('Infected files: 0')
         self.verify_output(output.out, expected=expected_results)
 
+    def test_onenote_desktop_embedded_file(self):
+        self.step_name('Scan an embedded file in a desktop OneNote section')
+
+        section = TC.path_source / 'unit_tests' / 'input' / 'onenote' / '2016-with-file-data.one'
+        signature = TC.path_tmp / 'onenote-desktop.hdb'
+        # SHA-256 of the 14,660-byte testing.docx attachment, not the outer .one file.
+        signature.write_text(
+            '8e99dc44681b8399608f7a181e44d3e41dc36fbacd35a9cfb2d1fc330ac68459:'
+            '14660:OneNote-Desktop-Attachment\n'
+        )
+
+        output = self.execute_command(
+            '{clamscan} -d {signature} {section}'.format(
+                clamscan=TC.clamscan, signature=signature, section=section
+            )
+        )
+        assert output.ec == 1
+        self.verify_output(
+            output.out,
+            expected=['2016-with-file-data.one: OneNote-Desktop-Attachment.UNOFFICIAL FOUND'],
+        )
+
+        disabled = self.execute_command(
+            '{clamscan} -d {signature} --scan-onenote=no {section}'.format(
+                clamscan=TC.clamscan, signature=signature, section=section
+            )
+        )
+        assert disabled.ec == 0
+        self.verify_output(disabled.out, expected=['2016-with-file-data.one: OK'])
+
     def test_split_zip(self):
         self.step_name('Test scanning a split zip archive containing 4 identical logo files.')
 
