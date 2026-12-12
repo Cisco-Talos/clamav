@@ -93,12 +93,15 @@ static const enum normalize_action char_action[256] = {
 size_t text_normalize_buffer(struct text_norm_state *state, const unsigned char *buf, const size_t buf_len)
 {
     size_t i;
-    const unsigned char *out_end = state->out + state->out_len;
-    unsigned char *p             = state->out + state->out_pos;
+    const unsigned char *out_end;
+    unsigned char *p;
 
-    if (NULL == buf) {
+    if (!state || !buf || !buf_len || !state->out || state->out_pos >= state->out_len) {
         return 0;
     }
+
+    out_end = state->out + state->out_len;
+    p       = state->out + state->out_pos;
 
     for (i = 0; i < buf_len && p < out_end; i++) {
         unsigned char c = buf[i];
