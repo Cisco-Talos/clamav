@@ -932,8 +932,8 @@ static bool arj_read_main_header(arj_metadata_t *metadata)
     text_normalize_buffer(&fnstate, (const unsigned char *)filename, filename_len);
     text_normalize_buffer(&comstate, (const unsigned char *)comment, comment_len);
 
-    cli_dbgmsg("Filename: %s\n", fnnorm);
-    cli_dbgmsg("Comment: %s\n", comnorm);
+    cli_dbgmsg("Filename: %s\n", fnnorm ? (const char *)fnnorm : "");
+    cli_dbgmsg("Comment: %s\n", comnorm ? (const char *)comnorm : "");
 
     metadata->offset += 4; /* crc */
     /* Skip past any extended header data */
@@ -1087,8 +1087,8 @@ static cl_error_t arj_read_file_header(arj_metadata_t *metadata)
     text_normalize_buffer(&fnstate, (const unsigned char *)filename, filename_len);
     text_normalize_buffer(&comstate, (const unsigned char *)comment, comment_len);
 
-    cli_dbgmsg("Filename: %s\n", fnnorm);
-    cli_dbgmsg("Comment: %s\n", comnorm);
+    cli_dbgmsg("Filename: %s\n", fnnorm ? (const char *)fnnorm : "");
+    cli_dbgmsg("Comment: %s\n", comnorm ? (const char *)comnorm : "");
     metadata->filename = CLI_STRNDUP(filename, filename_len);
 
     /* Skip CRC */
