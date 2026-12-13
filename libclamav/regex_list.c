@@ -726,7 +726,7 @@ static cl_error_t add_newsuffix(struct regex_matcher *matcher, struct regex_list
         new->pattern[i] = suffix[i]; /*new->pattern is short int* */
     }
 
-    if (!cli_ac_patt_ext(matcher->mempool, new)) {
+    if (!CLI_AC_PATT_EXT(matcher, new)) {
         ret = CL_EMEM;
         goto done;
     }

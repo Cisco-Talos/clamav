@@ -94,6 +94,8 @@ const struct cli_ac_patt_ext cli_ac_patt_ext_default = {
 
 struct cli_ac_patt_ext *cli_ac_patt_ext(void *mempool, struct cli_ac_patt *patt)
 {
+    UNUSEDPARAM(mempool); /* without the memory pool, MPOOL_MALLOC ignores it */
+
     if (!patt->ext) {
         patt->ext = MPOOL_MALLOC((mpool_t *)mempool, sizeof(*patt->ext));
         if (!patt->ext) {
@@ -2919,6 +2921,8 @@ static cl_error_t ac_patt_to_bytes(struct cli_matcher *root, struct cli_ac_patt 
     size_t n            = off + patt->length[0], i;
     uint8_t *bytes;
 
+    UNUSEDPARAM(root); /* without the memory pool, MPOOL_* ignore it */
+
     if (patt->bytes8 || cli_ac_ext(patt)->special || !n)
         return CL_SUCCESS;
     for (i = 0; i < n; i++)
@@ -2970,7 +2974,7 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
     new->parts  = parts;
     new->partno = partno;
     if (mindist || maxdist) {
-        if (!cli_ac_patt_ext(root->mempool, new)) {
+        if (!CLI_AC_PATT_EXT(root, new)) {
             MPOOL_FREE(root->mempool, new->ext);
             MPOOL_FREE(root->mempool, new);
             return CL_EMEM;
@@ -3035,7 +3039,7 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
                     break;
                 }
 
-                if (!cli_ac_patt_ext(root->mempool, new)) {
+                if (!CLI_AC_PATT_EXT(root, new)) {
                     free(dec);
                     error = CL_EMEM;
                     break;
@@ -3057,7 +3061,7 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
                     break;
                 }
 
-                if (!cli_ac_patt_ext(root->mempool, new)) {
+                if (!CLI_AC_PATT_EXT(root, new)) {
                     free(dec);
                     error = CL_EMEM;
                     break;
@@ -3208,7 +3212,7 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
                 }
             }
             cli_strlcat(hexnew, "()", hexnewsz);
-            if (!cli_ac_patt_ext(root->mempool, new)) {
+            if (!CLI_AC_PATT_EXT(root, new)) {
                 MPOOL_FREE(root->mempool, newspecial);
                 error = CL_EMEM;
                 break;
@@ -3453,7 +3457,7 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
             return CL_EMEM;
         }
 
-        if (!cli_ac_patt_ext(root->mempool, new)) {
+        if (!CLI_AC_PATT_EXT(root, new)) {
             MPOOL_FREE(root->mempool, virname_copy);
             MPOOL_FREE(root->mempool, cli_ac_patt_storage(new));
             mpool_ac_free_special(root->mempool, new);
@@ -3468,7 +3472,7 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
     if (ret == CL_SUCCESS) {
         new->offtype = offdata[0];
         if (offdata[1] || offdata[2] || offdata[3]) {
-            if (!cli_ac_patt_ext(root->mempool, new))
+            if (!CLI_AC_PATT_EXT(root, new))
                 ret = CL_EMEM;
             else
                 memcpy(new->ext->offdata, &offdata[1], sizeof(new->ext->offdata));

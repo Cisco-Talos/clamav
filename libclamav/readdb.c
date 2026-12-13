@@ -505,7 +505,7 @@ cl_error_t readdb_parse_ldb_subsignature(struct cli_matcher *root, const char *v
 
         /* this is not a pattern that will be matched by AC itself, rather it is a
          * pattern checked by the lsig code */
-        if (!cli_ac_patt_ext(root->mempool, patt)) {
+        if (!CLI_AC_PATT_EXT(root, patt)) {
             MPOOL_FREE(root->mempool, patt);
             status = CL_EMEM;
             goto done;

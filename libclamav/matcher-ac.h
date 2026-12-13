@@ -138,6 +138,14 @@ static inline const struct cli_ac_patt_ext *cli_ac_ext(const struct cli_ac_patt 
 /* The writable extension of a pattern, allocated on first use. */
 struct cli_ac_patt_ext *cli_ac_patt_ext(void *mempool, struct cli_ac_patt *patt);
 
+/* cli_ac_patt_ext() with the memory pool of owner (a matcher), which has no
+ * mempool member when ClamAV is built without the memory pool. */
+#ifdef USE_MPOOL
+#define CLI_AC_PATT_EXT(owner, patt) cli_ac_patt_ext((owner)->mempool, (patt))
+#else
+#define CLI_AC_PATT_EXT(owner, patt) cli_ac_patt_ext(NULL, (patt))
+#endif
+
 /* Symbol i of the pattern (prefix = 0) or of the prefix (prefix = 1). */
 static inline uint16_t cli_ac_patt_sym(const struct cli_ac_patt *patt, int prefix, size_t i)
 {
