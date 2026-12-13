@@ -106,20 +106,27 @@ ClamAVState kClamAVState;
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 {
-    FILE* fuzzfile          = NULL;
     char tmp_file_name[200] = {0};
-
-    __pid_t pid = getpid();
 
     const char* tmpdir = getenv("TMPDIR");
     if (NULL == tmpdir) {
         tmpdir = "/tmp";
     }
 
-    snprintf(tmp_file_name, sizeof(tmp_file_name), "%s/tmp.scanfile.%d", tmpdir, pid);
+    int n = snprintf(tmp_file_name, sizeof(tmp_file_name), "%s/tmp.scanfile.XXXXXX", tmpdir);
+    if (n < 0 || (size_t)n >= sizeof(tmp_file_name)) {
+        return 0;
+    }
 
-    fuzzfile = fopen(tmp_file_name, "w");
+    int tmp_fd = mkstemp(tmp_file_name);
+    if (tmp_fd < 0) {
+        return 0;
+    }
+
+    FILE* fuzzfile = fdopen(tmp_fd, "w");
     if (NULL == fuzzfile) {
+        close(tmp_fd);
+        unlink(tmp_file_name);
         return 0;
     }
     if (size != 0 && 1 != fwrite(data, size, 1, fuzzfile)) {
