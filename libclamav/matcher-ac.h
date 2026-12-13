@@ -167,7 +167,10 @@ static inline void *cli_ac_patt_storage(const struct cli_ac_patt *patt)
 struct cli_ac_list {
     struct cli_ac_patt *me;
     union {
-        uint32_t node; /* while building: index of the owning node */
+        struct {
+            uint32_t node; /* while building: index of the owning node */
+            uint32_t seq;  /* while building: order in which the entry was added */
+        };
         struct cli_ac_list *next;
     };
     struct cli_ac_list *next_same;

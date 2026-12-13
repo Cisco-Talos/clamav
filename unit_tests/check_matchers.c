@@ -314,6 +314,86 @@ START_TEST(test_ac_repeated_prefix_does_not_shift_to_repeated_window)
 }
 END_TEST
 
+/* Load the signatures in order and return the name of the first one that
+ * cli_ac_scanbuff() reports for data. */
+static const char *ac_first_alert(const char *const sigs[][2], size_t nsigs, const char *data)
+{
+    struct cli_ac_data mdata;
+    struct cli_matcher *root;
+    cl_error_t status;
+    size_t i;
+
+    root = ctx.engine->root[0];
+    ck_assert_msg(root != NULL, "root == NULL");
+    root->ac_only = 1;
+
+#ifdef USE_MPOOL
+    root->mempool = mpool_create();
+#endif
+    status = cli_ac_init(root, CLI_DEFAULT_AC_MINDEPTH, CLI_DEFAULT_AC_MAXDEPTH, 1);
+    ck_assert_msg(status == CL_SUCCESS, "cli_ac_init() failed");
+
+    for (i = 0; i < nsigs; i++) {
+        status = cli_add_content_match_pattern(root, sigs[i][0], sigs[i][1], 0, 0, 0, "*", NULL, 0);
+        ck_assert_msg(status == CL_SUCCESS, "cli_add_content_match_pattern failed for %s", sigs[i][0]);
+    }
+
+    status = cli_ac_buildtrie(root);
+    ck_assert_msg(status == CL_SUCCESS, "cli_ac_buildtrie() failed");
+    status = cli_ac_initdata(&mdata, root->ac_partsigs, 0, 0, CLI_DEFAULT_AC_TRACKLEN);
+    ck_assert_msg(status == CL_SUCCESS, "cli_ac_initdata() failed");
+
+    virname = NULL;
+    status  = cli_ac_scanbuff((const unsigned char *)data, strlen(data), &virname, NULL, NULL, root, &mdata, 0, 0, NULL, AC_SCAN_VIR, NULL);
+    ck_assert_msg(status == CL_VIRUS, "cli_ac_scanbuff() failed");
+    ck_assert_ptr_nonnull(virname);
+
+    cli_ac_freedata(&mdata);
+    return virname;
+}
+
+/* When several signatures match at the same place, the one loaded first is
+ * reported, whatever the allocator does with the patterns. */
+START_TEST(test_ac_overlapping_first_alert_follows_load_order)
+{
+    /* <html> <html><body> <htm */
+    static const char *const forward[][2] = {
+        {"OverlapA", "3c68746d6c3e"},
+        {"OverlapB", "3c68746d6c3e3c626f64793e"},
+        {"OverlapC", "3c68746d"},
+    };
+    static const char *const backward[][2] = {
+        {"OverlapC", "3c68746d"},
+        {"OverlapB", "3c68746d6c3e3c626f64793e"},
+        {"OverlapA", "3c68746d6c3e"},
+    };
+    const char *data = "<html><body>payload</body></html>";
+    const char *name;
+
+    if (_i == 0) {
+        name = ac_first_alert(forward, sizeof(forward) / sizeof(forward[0]), data);
+        ck_assert_msg(!strncmp(name, "OverlapA", strlen("OverlapA")), "expected OverlapA, got %s", name);
+    } else {
+        name = ac_first_alert(backward, sizeof(backward) / sizeof(backward[0]), data);
+        ck_assert_msg(!strncmp(name, "OverlapC", strlen("OverlapC")), "expected OverlapC, got %s", name);
+    }
+}
+END_TEST
+
+/* Equal patterns: the one loaded first is reported. */
+START_TEST(test_ac_equal_patterns_first_alert_follows_load_order)
+{
+    static const char *const sigs[][2] = {
+        {"EqualFirst", "3c68746d6c3e"},
+        {"EqualSecond", "3c68746d6c3e"},
+        {"EqualThird", "3c68746d6c3e"},
+    };
+    const char *name = ac_first_alert(sigs, sizeof(sigs) / sizeof(sigs[0]), "<html><body>payload</body></html>");
+
+    ck_assert_msg(!strncmp(name, "EqualFirst", strlen("EqualFirst")), "expected EqualFirst, got %s", name);
+}
+END_TEST
+
 START_TEST(test_ac_native_hex_negation_representation)
 {
     struct cli_ac_patt *pattern;
@@ -837,6 +917,8 @@ Suite *test_matchers_suite(void)
     tcase_add_test(tc_matchers, test_ac_logical_pattern_does_not_keep_borrowed_virname);
     tcase_add_test(tc_matchers, test_ac_scanbuff);
     tcase_add_test(tc_matchers, test_ac_repeated_prefix_does_not_shift_to_repeated_window);
+    tcase_add_loop_test(tc_matchers, test_ac_overlapping_first_alert_follows_load_order, 0, 2);
+    tcase_add_test(tc_matchers, test_ac_equal_patterns_first_alert_follows_load_order);
     tcase_add_test(tc_matchers, test_ac_scanbuff_ex);
     tcase_add_test(tc_matchers, test_bm_scanbuff);
     tcase_add_test(tc_matchers, test_pcre_scanbuff);

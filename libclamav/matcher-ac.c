@@ -145,6 +145,7 @@ static inline int insert_list(struct cli_matcher *root, struct cli_ac_patt *patt
     new       = &block->lists[block->used++];
     new->me   = pattern;
     new->node = pt;
+    new->seq  = root->ac_lists;
 
     root->ac_listtable[root->ac_lists++] = new;
     return CL_SUCCESS;
@@ -268,9 +269,11 @@ static int sort_list_fn(const void *a, const void *b)
      * (this is required by the matcher) */
     RETURN_RES_IF_NE(patt_a->partno, patt_b->partno);
 
-    /* 4. Keep close patterns close
-     * (this is for performance) */
-    RETURN_RES_IF_NE(patt_a, patt_b);
+    /* 4. Keep the order in which the patterns were added. This makes the
+     * order, and so which of several overlapping signatures is reported
+     * first, the same in every build: it does not depend on where the
+     * allocator placed the patterns. */
+    RETURN_RES_IF_NE((*(const struct cli_ac_list **)a)->seq, (*(const struct cli_ac_list **)b)->seq);
 
     return 0;
 }
@@ -281,6 +284,8 @@ static int sort_heads_by_partno_fn(const void *a, const void *b)
     const struct cli_ac_list *list_b = *(const struct cli_ac_list **)b;
     const struct cli_ac_patt *patt_a = list_a->me;
     const struct cli_ac_patt *patt_b = list_b->me;
+    uint32_t seq_a                   = list_a->seq;
+    uint32_t seq_b                   = list_b->seq;
 
     /* 1. Sort heads by partno
      * (this is required by the matcher) */
@@ -301,9 +306,10 @@ static int sort_heads_by_partno_fn(const void *a, const void *b)
         list_b = list_b->next_same;
     }
 
-    /* 3. Keep close patterns close
-     * (this is for performance) */
-    RETURN_RES_IF_NE(patt_a, patt_b);
+    /* 3. Keep the order in which the patterns were added, so that the
+     * first match reported for overlapping signatures is the same in every
+     * build (see sort_list_fn) */
+    RETURN_RES_IF_NE(seq_a, seq_b);
 
     return 0;
 }
@@ -450,13 +456,18 @@ static inline void link_node_lists(struct cli_matcher *root, struct cli_ac_list 
             }
             nheads++;
         } else {
+            /* next is set below: it shares storage with node and seq,
+             * which the heads still need for sorting */
             prev->next_same = listtable[i];
-            prev->next      = NULL;
             prev            = listtable[i];
         }
     }
 
     cli_qsort(listtable, nheads, sizeof(listtable[0]), sort_heads_by_partno_fn);
+
+    /* Entries after the heads are only reached through next_same */
+    for (i = nheads; i < nentries; i++)
+        listtable[i]->next = NULL;
 
     /* Link heads in the next list */
     node->list = listtable[0];
