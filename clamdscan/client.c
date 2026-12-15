@@ -29,6 +29,7 @@
 #include <unistd.h>
 #endif
 #include <string.h>
+#include <time.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #ifdef HAVE_SYS_LIMITS_H
@@ -178,7 +179,6 @@ int16_t ping_clamd(const struct optstruct *opts)
     int64_t sockd               = -1;
     struct RCVLN rcv;
     char *buff   = NULL;
-    int len      = 0;
     uint16_t ret = 0;
 
     if (opts == NULL) {
@@ -222,38 +222,41 @@ int16_t ping_clamd(const struct optstruct *opts)
 
     isremote(opts);
     do {
+        uint64_t waited = 0;
+
         if ((sockd = dconnect(clamdopts)) >= 0) {
             const char zPING[] = "zPING";
+            time_t ping_start;
 
-            /*
-             * Bound the wait for the reply, so a peer that accepts the connection
-             * but never answers cannot block forever. Affects this socket only.
-             */
+            /* Bound the wait for the reply, so a peer that never answers cannot block forever. */
             uint64_t recv_seconds = interval > 0 ? interval : 1;
 #ifdef _WIN32
             DWORD recv_timeout = (DWORD)(recv_seconds * 1000);
-            if (setsockopt((SOCKET)sockd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&recv_timeout, sizeof(recv_timeout)) == -1) {
-                logg(LOGG_DEBUG, "setsockopt(SO_RCVTIMEO) failed, waiting for PONG without a timeout\n");
-            }
 #else
             struct timeval recv_timeout;
             recv_timeout.tv_sec  = (time_t)recv_seconds;
             recv_timeout.tv_usec = 0;
+#endif
             if (setsockopt((int)sockd, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout, sizeof(recv_timeout)) == -1) {
                 logg(LOGG_DEBUG, "setsockopt(SO_RCVTIMEO) error: %s\n", strerror(errno));
             }
-#endif
 
             recvlninit(&rcv, sockd);
+            ping_start = time(NULL);
 
             if (sendln(sockd, zPING, sizeof(zPING))) {
                 logg(LOGG_DEBUG, "PING failed...\n");
                 closesocket(sockd);
                 sockd = -1;
-            } else if (!(len = recvln(&rcv, &buff, NULL)) || len < 5 || memcmp(buff, "PONG", 4)) {
+            } else if (recvln(&rcv, &buff, NULL) != sizeof("PONG") || memcmp(buff, "PONG", sizeof("PONG"))) {
+                time_t ping_elapsed = time(NULL) - ping_start;
+
                 logg(LOGG_DEBUG, "PING sent, but clamd did not reply with PONG...\n");
                 closesocket(sockd);
                 sockd = -1;
+                if (ping_elapsed > 0) {
+                    waited = (uint64_t)ping_elapsed;
+                }
             } else {
                 if (!optget(opts, "wait")->enabled) {
                     logg(LOGG_INFO, "PONG\n");
@@ -275,7 +278,9 @@ int16_t ping_clamd(const struct optstruct *opts)
                 else
                     logg(LOGG_INFO, "Could not connect, will PING again in %lu seconds\n", interval);
             }
-            sleep(interval);
+            if (waited < interval) {
+                sleep(interval - waited);
+            }
         }
         i++;
     } while (i < attempts);

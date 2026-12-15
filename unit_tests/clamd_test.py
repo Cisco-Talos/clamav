@@ -40,6 +40,84 @@ def check_port_available(port_num: int) -> bool:
 
     return port_is_available
 
+
+class FakeClamd:
+    '''
+    A TCP peer standing in for clamd, used as a context manager.
+
+    reply=None:  read zPING, then stay silent with the connection open.
+    reply=b'':   close without replying.
+    reply=bytes: read zPING, send these bytes, then close.
+
+    accept() polls a stop event, because closing the listener does not unblock it on Linux.
+    '''
+    POLL_SECONDS = 0.2
+
+    def __init__(self, reply=None):
+        self.reply = reply
+        self.pings_received = 0
+        self._stop = threading.Event()
+        self._conns = []
+
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._listener.bind(('127.0.0.1', 0))
+        self.port = self._listener.getsockname()[1]
+        self._listener.listen(2)
+        self._listener.settimeout(self.POLL_SECONDS)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=10)
+        for conn in self._conns:
+            conn.close()
+        self._listener.close()
+        assert not self._thread.is_alive(), 'FakeClamd thread did not stop'
+
+    def _read_command(self, conn):
+        data = b''
+        while not self._stop.is_set() and b'\0' not in data:
+            try:
+                chunk = conn.recv(64)
+            except socket.timeout:
+                continue
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            data += chunk
+        if data.startswith(b'zPING\0'):
+            self.pings_received += 1
+        return b'\0' in data
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            conn.settimeout(self.POLL_SECONDS)
+
+            if self.reply is None:
+                self._conns.append(conn)
+                self._read_command(conn)
+                continue
+
+            try:
+                if self.reply and self._read_command(conn):
+                    conn.sendall(self.reply)
+            except OSError:
+                pass
+            finally:
+                conn.close()
+
+
 class TC(testcase.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -321,48 +399,54 @@ class TC(testcase.TestCase):
         assert output.ec == 0  # success
         self.verify_output(output.out, expected=['PONG'])
 
-    def test_clamd_01a_ping_requires_pong(self):
+    def _ping_fake_clamd(self, peer):
         '''
-        Verify that clamdscan --ping fails when the peer does not reply with PONG.
-
-        A listener that accepts the connection but never sends a reply must not be
-        mistaken for a working clamd.
+        Run "clamdscan -p 2:1" against a FakeClamd peer, verify that it fails with
+        its own ping timeout, and return the elapsed seconds.
         '''
-        self.step_name('Testing clamdscan PING without a PONG reply')
-
-        fake_port = TC.clamd_port_num + 1
-        while not check_port_available(fake_port):
-            fake_port += 1
-
         fake_config = TC.path_tmp / 'fake-clamd.conf'
-        fake_config.write_text('TCPSocket {port}\nTCPAddr 127.0.0.1\n'.format(port=fake_port))
+        fake_config.write_text('TCPSocket {port}\nTCPAddr 127.0.0.1\n'.format(port=peer.port))
 
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(('127.0.0.1', fake_port))
-        listener.listen(2)
+        start = time.monotonic()
+        output = self.execute_command('{clamdscan} -p 2:1 -c {config}'.format(
+            clamdscan=TC.clamdscan, config=fake_config))
+        elapsed = time.monotonic() - start
 
-        def accept_and_close():
-            while True:
-                try:
-                    conn, _ = listener.accept()
-                except OSError:
-                    return  # the listener was closed, we are done
-                conn.close()  # accept the connection, but never send a reply
+        assert output.ec == 21  # CL_ETIMEOUT
+        self.verify_output(output.out, expected=['PING timeout exceeded'], unexpected=['PONG'])
+        return elapsed
 
-        acceptor = threading.Thread(target=accept_and_close)
-        acceptor.daemon = True
-        acceptor.start()
+    def test_clamd_01a_ping_peer_closes(self):
+        '''
+        Verify that clamdscan --ping fails when the peer closes the connection without replying.
+        '''
+        self.step_name('Testing clamdscan PING against a peer that closes without a reply')
 
-        try:
-            output = self.execute_command('{clamdscan} -p 2:1 -c {config}'.format(
-                clamdscan=TC.clamdscan, config=fake_config))
-        finally:
-            listener.close()
-            acceptor.join(timeout=5)
+        with FakeClamd(reply=b'') as peer:
+            self._ping_fake_clamd(peer)
 
-        assert output.ec != 0  # must not report success
-        self.verify_output(output.out, unexpected=['PONG'])
+    def test_clamd_01b_ping_silent_peer_times_out(self):
+        '''
+        Verify that clamdscan --ping gives up on a peer that accepts the connection,
+        reads the PING, and then never answers while keeping the connection open.
+        '''
+        self.step_name('Testing clamdscan PING receive timeout against a silent peer')
+
+        with FakeClamd(reply=None) as peer:
+            elapsed = self._ping_fake_clamd(peer)
+            assert peer.pings_received >= 1
+
+        assert elapsed < 15, 'clamdscan --ping took {:.1f}s'.format(elapsed)
+
+    def test_clamd_01c_ping_rejects_malformed_pong(self):
+        '''
+        Verify that clamdscan --ping only accepts an exact "PONG" reply,
+        not a reply that merely starts with PONG.
+        '''
+        self.step_name('Testing clamdscan PING rejects a malformed PONG reply')
+
+        with FakeClamd(reply=b'PONG-not-clamd\0') as peer:
+            self._ping_fake_clamd(peer)
 
     def test_clamd_02_clamdscan_version(self):
         '''
