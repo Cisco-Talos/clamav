@@ -159,8 +159,8 @@ fn unpack_mapped_image(
     let ep = usize::try_from(ep).map_err(|_| "aspack_entrypoint_overflow")?;
     let mut stream = AspackStream::new();
     let mut j = 0u32;
-    for i in 0..58usize {
-        stream.init_array[i] = j;
+    for (i, slot) in stream.init_array.iter_mut().enumerate() {
+        *slot = j;
         let multiplier_offset = ep
             .checked_add(i)
             .and_then(|offset| offset.checked_add(offsets.stream_init_multiplier))
@@ -236,14 +236,13 @@ fn unpack_mapped_image(
             .checked_add(offsets.block_step)
             .ok_or("aspack_blocks_offset_overflow")?;
         if offsets.block_step == 12 {
+            // These versions skip the record whose size plus 0x10e wraps to zero.
             while read_u32_le(
                 image,
                 blocks
                     .checked_add(4)
                     .ok_or("aspack_blocks_offset_overflow")?,
-            )
-            .and_then(|size| size.checked_add(0x10e))
-                == Some(0)
+            ) == Some(0xffff_fef2)
             {
                 blocks = blocks
                     .checked_add(12)
@@ -434,14 +433,21 @@ impl AspackStream {
         Ok(())
     }
 
-    fn getbits(&mut self, num: u32) -> Result<u8, &'static str> {
+    fn read_bits(&mut self, width: u32) -> Result<u32, &'static str> {
+        if width > 24 {
+            return Err("aspack_bit_width_invalid");
+        }
         self.readstream()?;
-        let value = ((self.hash >> (8 - self.bitpos)) & 0x00ff_ffff) >> (24 - num);
+        let value = ((self.hash >> (8 - self.bitpos)) & 0x00ff_ffff) >> (24 - width);
         self.bitpos = self
             .bitpos
-            .checked_add(num)
+            .checked_add(width)
             .ok_or("aspack_bitpos_overflow")?;
-        u8::try_from(value).map_err(|_| "aspack_bit_value_overflow")
+        Ok(value)
+    }
+
+    fn getbits(&mut self, num: u32) -> Result<u8, &'static str> {
+        u8::try_from(self.read_bits(num)?).map_err(|_| "aspack_bit_value_overflow")
     }
 
     fn getdec(&mut self, which: usize) -> Result<u32, &'static str> {
@@ -502,8 +508,11 @@ impl AspackStream {
         self.decarray4[which][0] = 0;
         let mut i = 0usize;
         while counter >= 9 {
+            let width_sum = bus[i + 1]
+                .checked_mul(1 << counter)
+                .ok_or("aspack_dictionary_sum_overflow")?;
             sum = sum
-                .checked_add(bus[i + 1].checked_shl(counter).unwrap_or(0))
+                .checked_add(width_sum)
                 .ok_or("aspack_dictionary_sum_overflow")?;
             if sum > 0x0100_0000 {
                 return Err("aspack_dictionary_sum_invalid");
@@ -637,9 +646,7 @@ impl AspackStream {
                 let width = *stuff
                     .get(index + 0x1c)
                     .ok_or("aspack_length_table_missing")?;
-                self.readstream()?;
-                let extra = ((self.hash >> (8 - self.bitpos)) & 0x00ff_ffff) >> (0x18 - width);
-                self.bitpos += u32::from(width);
+                let extra = self.read_bits(u32::from(width))?;
                 backsize = backsize
                     .checked_add(u32::from(
                         *stuff.get(index).ok_or("aspack_length_table_missing")?,
@@ -660,20 +667,14 @@ impl AspackStream {
                     .ok_or("aspack_backref_table_missing")?,
             );
             if !self.dict_ok || width < 3 {
-                self.readstream()?;
                 useold = useold
-                    .checked_add(((self.hash >> (8 - self.bitpos)) & 0x00ff_ffff) >> (24 - width))
+                    .checked_add(self.read_bits(width)?)
                     .ok_or("aspack_backref_overflow")?;
-                self.bitpos += width;
             } else {
                 width -= 3;
-                self.readstream()?;
                 useold = useold
-                    .checked_add(
-                        (((self.hash >> (8 - self.bitpos)) & 0x00ff_ffff) >> (24 - width)) * 8,
-                    )
+                    .checked_add(self.read_bits(width)? * 8)
                     .ok_or("aspack_backref_overflow")?;
-                self.bitpos += width;
                 useold = useold
                     .checked_add(self.getdec(2)?)
                     .ok_or("aspack_backref_overflow")?;
@@ -796,6 +797,21 @@ fn write_u32(bytes: &mut [u8], offset: usize, value: u32) -> Result<(), &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_dictionary_weight_that_overflows_before_accumulation() {
+        let mut stream = AspackStream::new();
+        assert_eq!(
+            stream.build_decrypt_array(&[1; 512], 0),
+            Err("aspack_dictionary_sum_overflow")
+        );
+    }
+
+    #[test]
+    fn rejects_widths_larger_than_the_aspack_bit_window() {
+        let mut stream = AspackStream::new();
+        assert_eq!(stream.read_bits(25), Err("aspack_bit_width_invalid"));
+    }
 
     #[test]
     fn rejects_empty_aspack_image() {

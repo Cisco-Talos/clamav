@@ -452,6 +452,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_negative_adjustments_before_the_yc_section() {
+        let section = PeSection {
+            raw_offset: 0x17,
+            ..PeSection::default()
+        };
+        assert_eq!(
+            yc_working_len(&section, 0x900, -0x18, 0x1000),
+            Err("yc_offset_underflow")
+        );
+    }
+
+    #[test]
     fn working_len_omits_unused_yc_section_tail() {
         let yc_section = PeSection {
             raw_offset: 0x2000,

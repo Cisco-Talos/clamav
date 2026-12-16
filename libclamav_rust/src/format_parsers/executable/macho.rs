@@ -1226,11 +1226,17 @@ fn append_dyld_bind_symbols(
                 let _ = immediate;
             }
             BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB
-            | BIND_OPCODE_SET_ADDEND_SLEB
             | BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
             | BIND_OPCODE_ADD_ADDR_ULEB
             | BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB => {
                 if read_uleb(bytes, &mut offset).is_none() {
+                    push_file_error(file, "macho_dyld_bind_operand_invalid".to_owned());
+                    break;
+                }
+            }
+            BIND_OPCODE_SET_ADDEND_SLEB => {
+                if skip_sleb(bytes, &mut offset).is_none() {
+                    push_file_error(file, "macho_dyld_bind_operand_invalid".to_owned());
                     break;
                 }
             }
@@ -1267,6 +1273,7 @@ fn append_dyld_bind_symbols(
                 if read_uleb(bytes, &mut offset).is_none()
                     || read_uleb(bytes, &mut offset).is_none()
                 {
+                    push_file_error(file, "macho_dyld_bind_operand_invalid".to_owned());
                     break;
                 }
             }
@@ -1508,11 +1515,25 @@ fn read_uleb(bytes: &[u8], offset: &mut usize) -> Option<u64> {
     while *offset < bytes.len() && shift < 64 {
         let byte = bytes[*offset];
         *offset += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         result |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Some(result);
         }
         shift += 7;
+    }
+    None
+}
+
+fn skip_sleb(bytes: &[u8], offset: &mut usize) -> Option<()> {
+    for index in 0..10 {
+        let byte = *bytes.get(*offset)?;
+        *offset += 1;
+        if byte & 0x80 == 0 {
+            return (index < 9 || matches!(byte, 0 | 0x7f)).then_some(());
+        }
     }
     None
 }
@@ -1557,6 +1578,20 @@ fn push_file_error(file: &mut MachoFile, message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leb128_operands_respect_their_wire_width_and_signedness() {
+        let mut bytes = [0xff; 10];
+        bytes[9] = 1;
+        assert_eq!(read_uleb(&bytes, &mut 0), Some(u64::MAX));
+        bytes[9] = 2;
+        assert_eq!(read_uleb(&bytes, &mut 0), None);
+        bytes[9] = 0x7f;
+        let mut offset = 0;
+        assert_eq!(skip_sleb(&bytes, &mut offset), Some(()));
+        assert_eq!(offset, bytes.len());
+        assert_eq!(read_uleb(&bytes, &mut 0), None);
+    }
 
     fn fixture_usize_to_u32(value: usize) -> u32 {
         u32::try_from(value).expect("fixture value fits u32")

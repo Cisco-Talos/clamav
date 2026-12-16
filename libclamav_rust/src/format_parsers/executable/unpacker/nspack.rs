@@ -16,10 +16,13 @@
 //! Output bytes and table bytes are capped. PE64 inputs are reported as
 //! unsupported because `ClamAV`'s legacy path is PE32-only.
 
+#[cfg(test)]
+use crate::format_parsers::executable::pe::PeSection;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
+    common::Endian,
     pe::{
-        PeAnalysis, PeSection,
+        PeAnalysis, file_offset_for_rva,
         rebuild::{self, RebuildOptions, RebuildSection},
     },
 };
@@ -58,8 +61,13 @@ pub(crate) fn unpack_pe(
             })
             .and_then(|value| u32::try_from(value).ok())
             .ok_or("nspack_jump_target_invalid")?;
-        rep = rva_to_offset(eprva, &analysis.sections, bytes.len())
-            .ok_or("nspack_jump_target_out_of_bounds")?;
+        rep = file_offset_for_rva(
+            eprva,
+            &analysis.sections,
+            analysis.size_of_headers.unwrap_or_default(),
+            bytes.len(),
+        )
+        .ok_or("nspack_jump_target_out_of_bounds")?;
         src = bytes
             .get(rep..rep.checked_add(24).ok_or("nspack_jump_sample_invalid")?)
             .ok_or("nspack_jump_sample_invalid")?;
@@ -122,8 +130,13 @@ pub(crate) fn unpack_pe(
         .ok_or("nspack_source_range_invalid")?;
 
     eprva = eprva.checked_add(0x27a).ok_or("nspack_oep_overflow")?;
-    let oep_ref =
-        rva_to_offset(eprva, &analysis.sections, bytes.len()).ok_or("nspack_oep_ref_invalid")?;
+    let oep_ref = file_offset_for_rva(
+        eprva,
+        &analysis.sections,
+        analysis.size_of_headers.unwrap_or_default(),
+        bytes.len(),
+    )
+    .ok_or("nspack_oep_ref_invalid")?;
     let oep_delta = read_i32_le(
         bytes,
         oep_ref.checked_add(1).ok_or("nspack_oep_ref_invalid")?,
@@ -328,15 +341,13 @@ fn very_real_unpack(
                 oldbackbytes = backbytes;
                 backbytes = tpos;
                 backsize = get_n_bits_from_tablesize(table, 0x534, &mut read, backsize_seed)?;
-                damian = u32::from(damian.cast_signed() >= 7).wrapping_sub(1) & 0xffff_fffd;
-                damian += 0x0b;
+                damian = if damian < 7 { 8 } else { 11 };
             } else {
                 tpos = damian + 0x0f;
                 tpos = (tpos << 4) + backsize_seed;
                 if getbit_from_table(table, tpos as usize, &mut read)? {
                     backsize = get_n_bits_from_tablesize(table, 0x534, &mut read, backsize_seed)?;
-                    damian = u32::from(damian.cast_signed() >= 7).wrapping_sub(1) & 0xffff_fffd;
-                    damian += 0x0b;
+                    damian = if damian < 7 { 8 } else { 11 };
                 } else {
                     if unpacked_so_far == 0 {
                         return Err("nspack_empty_backref");
@@ -358,8 +369,7 @@ fn very_real_unpack(
         } else {
             old_oldbackbytes = oldbackbytes;
             oldbackbytes = backbytes;
-            damian = u32::from(damian.cast_signed() >= 7).wrapping_sub(1) & 0xffff_fffd;
-            damian += 0x0a;
+            damian = if damian < 7 { 7 } else { 10 };
             backsize = get_n_bits_from_tablesize(table, 0x332, &mut read, backsize_seed)?;
             tpos = if (backsize.cast_signed()) >= 4 {
                 3
@@ -396,7 +406,8 @@ fn very_real_unpack(
             } else {
                 tpos
             };
-            backbytes = temp + 1;
+            // The maximum encoded distance is the end marker and maps to zero.
+            backbytes = temp.wrapping_add(1);
         }
 
         if backbytes == 0 {
@@ -650,35 +661,12 @@ fn checked_add_signed(value: usize, delta: i64) -> Option<usize> {
     }
 }
 
-fn rva_to_offset(rva: u32, sections: &[PeSection], file_len: usize) -> Option<usize> {
-    for section in sections {
-        let section_span = section.virtual_size.max(section.raw_size);
-        let start = section.virtual_address;
-        let Some(end) = start.checked_add(section_span) else {
-            continue;
-        };
-        if section_span != 0 && rva >= start && rva < end {
-            let delta = rva.checked_sub(start)?;
-            if delta >= section.raw_size {
-                return None;
-            }
-            let offset = section.raw_offset.checked_add(delta)?;
-            let offset = usize::try_from(offset).ok()?;
-            return (offset < file_len).then_some(offset);
-        }
-    }
-    usize::try_from(rva)
-        .ok()
-        .filter(|offset| *offset <= file_len)
-}
-
 fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
-    read_u32_le(bytes, offset).map(u32::cast_signed)
+    Endian::Little.read_i32(bytes, offset)
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
-    let raw = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    Endian::Little.read_u32(bytes, offset)
 }
 
 #[cfg(test)]
@@ -692,6 +680,21 @@ mod tests {
             unpack_pe(&[], &analysis).unwrap_err(),
             "nspack_section_count_too_low"
         );
+    }
+
+    #[test]
+    fn rejects_match_tokens_before_the_first_literal() {
+        for range_code in [0x80, 0xd0, 0xe0] {
+            let mut source = [0; 32];
+            source[5] = 32;
+            source[9] = 1;
+            // Select a new match or either long repeat from decoder state zero.
+            source[14] = range_code;
+            assert_eq!(
+                unspack_section(&source).unwrap_err(),
+                "nspack_backref_before_start"
+            );
+        }
     }
 
     #[test]
@@ -712,8 +715,16 @@ mod tests {
             sha256: None,
         }];
 
-        assert_eq!(rva_to_offset(0x11ff, &sections, 0x500), Some(0x3ff));
-        assert_eq!(rva_to_offset(0x1200, &sections, 0x500), None);
-        assert_eq!(rva_to_offset(0x1300, &sections, 0x500), None);
+        assert_eq!(
+            file_offset_for_rva(0x11ff, &sections, 0x200, 0x500),
+            Some(0x3ff)
+        );
+        assert_eq!(file_offset_for_rva(0x1200, &sections, 0x200, 0x500), None);
+        assert_eq!(file_offset_for_rva(0x1300, &sections, 0x200, 0x500), None);
+        assert_eq!(
+            file_offset_for_rva(0x1ff, &sections, 0x200, 0x500),
+            Some(0x1ff)
+        );
+        assert_eq!(file_offset_for_rva(0x200, &sections, 0x200, 0x500), None);
     }
 }
