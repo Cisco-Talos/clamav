@@ -672,11 +672,6 @@ static void link_lists(struct cli_matcher *root, struct ac_guard_group_build *gr
 static bool store_trans_node(struct cli_matcher *root, struct cli_ac_node **trans)
 {
     bool bRet = false;
-    if (!cli_matcher_extra_ensure(root)) {
-        cli_errmsg("cli_ac_addpatt: Can't allocate transition metadata\n");
-        return false;
-    }
-
     if (root->trans_cnt + 1 > root->extra->trans_capacity) {
         size_t newCapacity        = root->extra->trans_capacity + 1024;
         struct cli_ac_node ***ret = MPOOL_REALLOC(root->mempool, root->trans_array, newCapacity * sizeof(struct cli_ac_node **));
@@ -737,7 +732,8 @@ static inline struct cli_ac_node *add_new_node(struct cli_matcher *root, uint16_
         }
 
         if (!store_trans_node(root, new->trans)) {
-            /* Error printed in store_trans_node */
+            /* store_trans_node did not take ownership. */
+            MPOOL_FREE(root->mempool, new->trans);
             MPOOL_FREE(root->mempool, new);
             return NULL;
         }
@@ -748,8 +744,7 @@ static inline struct cli_ac_node *add_new_node(struct cli_matcher *root, uint16_
     if (!newtable) {
         root->ac_nodes--;
         cli_errmsg("cli_ac_addpatt: Can't realloc ac_nodetable\n");
-        if (new->trans)
-            MPOOL_FREE(root->mempool, new->trans);
+        /* The registered transition table stays owned by the matcher. */
         MPOOL_FREE(root->mempool, new);
         return NULL;
     }
@@ -778,7 +773,8 @@ static int cli_ac_addpatt_recursive(struct cli_matcher *root, struct cli_ac_patt
             return CL_EMEM;
         }
         if (!store_trans_node(root, pt->trans)) {
-            /* Error printed in store_trans_node */
+            MPOOL_FREE(root->mempool, pt->trans);
+            pt->trans = NULL;
             return CL_EMEM;
         }
     }
@@ -827,6 +823,12 @@ cl_error_t cli_ac_addpatt(struct cli_matcher *root, struct cli_ac_patt *pattern)
     if (len < root->ac_mindepth) {
         /* cli_errmsg("cli_ac_addpatt: Signature for %s is too short\n", pattern->virname); */
         return CL_EMALFDB;
+    }
+
+    /* Obtain transition bookkeeping before publishing the pattern. */
+    if (!root->extra && !cli_matcher_extra_ensure(root)) {
+        cli_errmsg("cli_ac_addpatt: Can't allocate transition metadata\n");
+        return CL_EMEM;
     }
 
     /* pattern added to master list */
