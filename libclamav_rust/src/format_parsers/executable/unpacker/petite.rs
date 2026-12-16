@@ -401,12 +401,14 @@ fn inflate_petite(
                         break;
                     }
                 }
-                backsize += 2;
+                backsize = backsize.checked_add(2).ok_or("petite_backsize_overflow")?;
             }
             backsize = backsize
                 .checked_add(addsize)
                 .ok_or("petite_backsize_overflow")?;
-            size = size.wrapping_sub(backsize);
+            size = size
+                .checked_sub(backsize)
+                .ok_or("petite_backref_exceeds_section_size")?;
             copy_from_signed_backref(buf, &mut ddst, backbytes, backsize as usize)?;
             backbytes = 0;
         }

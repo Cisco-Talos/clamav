@@ -16,10 +16,6 @@
 //! Segment counts, temporary buffers, decoded bytes, and PE64 dispatch are
 //! bounded to match the legacy scanner behavior without unbounded allocation.
 
-use std::io::Read;
-
-use lzma_rust2::LzmaReader;
-
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{
@@ -30,7 +26,6 @@ use crate::format_parsers::executable::{
 
 const MAX_MEW_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MEW_SEGMENTS: usize = 64;
-const INITIAL_LZMA_OUTPUT_CAPACITY: usize = 64 * 1024;
 
 pub(crate) type MewUnpacked = UnpackedArtifact;
 
@@ -416,20 +411,7 @@ fn try_mew_lzma_standard(source: &[u8], output_size: usize) -> Option<Vec<u8>> {
         return None;
     }
     let dict_size = read_u32_le(source, 1)?.max(lzma_rust2::DICT_SIZE_MIN);
-    let reader = LzmaReader::new(
-        &source[5..],
-        output_size as u64,
-        lc,
-        lp,
-        pb,
-        dict_size,
-        None,
-    )
-    .ok()?;
-    let mut output = Vec::with_capacity(output_size.min(INITIAL_LZMA_OUTPUT_CAPACITY));
-    let read_limit = (output_size as u64).checked_add(1)?;
-    reader.take(read_limit).read_to_end(&mut output).ok()?;
-    (!output.is_empty() && output.len() <= output_size).then_some(output)
+    super::decode_lzma_exact(&source[5..], output_size, lc, lp, pb, dict_size)
 }
 
 fn unmew_into(
@@ -468,6 +450,9 @@ fn unmew_into(
                     }
                     let value = value & 0xff;
                     if value == 0 {
+                        if dcur >= dend {
+                            return Err("mew_output_out_of_bounds");
+                        }
                         let out = buffer.get_mut(dcur).ok_or("mew_output_out_of_bounds")?;
                         *out = 0;
                         dcur += 1;
@@ -523,7 +508,7 @@ fn unmew_into(
                         .checked_add(
                             backsize
                                 .checked_sub(1)
-                                .and_then(|value| value.checked_shl(8))
+                                .and_then(|value| value.checked_mul(256))
                                 .ok_or("mew_integer_overflow")?,
                         )
                         .ok_or("mew_integer_overflow")?;
@@ -538,15 +523,10 @@ fn unmew_into(
                             break;
                         }
                     }
-                    if backbytes >= 0x7d00 {
-                        backsize += 1;
-                    }
-                    if backbytes >= 0x500 {
-                        backsize += 1;
-                    }
-                    if backbytes <= 0x7f {
-                        backsize += 2;
-                    }
+                    let extra = usize::from(backbytes >= 0x7d00)
+                        + usize::from(backbytes >= 0x500)
+                        + 2 * usize::from(backbytes <= 0x7f);
+                    backsize = backsize.checked_add(extra).ok_or("mew_integer_overflow")?;
                     oldback = backbytes;
                 }
                 lostbit = false;
@@ -679,6 +659,16 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_literal_cannot_write_past_the_declared_output() {
+        let mut image = [b'A', 0xe1, 0x80, 0, 0, b'X'];
+        assert_eq!(
+            unmew_into(&mut image, 0, 4, 4, 1),
+            Err("mew_output_out_of_bounds")
+        );
+        assert_eq!(&image[4..], b"AX");
+    }
 
     #[test]
     fn rejects_empty_mew_image() {

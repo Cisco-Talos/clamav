@@ -22,10 +22,6 @@
 //! preserves `ClamAV`'s forged-header fallback when a normal rebuilt header cannot
 //! be recovered.
 
-use std::io::Read;
-
-use lzma_rust2::LzmaReader;
-
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{
@@ -36,7 +32,6 @@ use crate::format_parsers::executable::{
 
 const MAX_UPX_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
 const UPX_REBUILD_HEADROOM: usize = 8192;
-const INITIAL_LZMA_OUTPUT_CAPACITY: usize = 64 * 1024;
 const PE32_REBUILD_HEADER_SIZE: usize = 0xf8;
 const PE64_REBUILD_HEADER_SIZE: usize = 0x108;
 const MAX_REBUILD_SECTIONS: usize = 96;
@@ -171,6 +166,16 @@ fn unpack_pe32_raw(
     image_base: u32,
     ep_sample: &[u8],
 ) -> Result<RawUpxUnpacked, &'static str> {
+    if let Some((properties, strict_size)) = x86_lzma_properties(dest_size, ep_sample) {
+        let output_size = strict_size.min(dest_size);
+        if let Some(result) = try_lzma(source, output_size, properties) {
+            return Ok(RawUpxUnpacked {
+                dend: result.len(),
+                bytes: result,
+                magic: MAGIC_LZMA_PE32,
+            });
+        }
+    }
     let skew = x86_skew(source.len(), upx1_rva, image_base, ep_sample);
     for (variant, magic) in [
         (NrvVariant::Nrv2b, MAGIC_2B_PE32),
@@ -205,16 +210,6 @@ fn unpack_pe32_raw(
             return Ok(result);
         }
     }
-    if let Some((properties, strict_size)) = x86_lzma_properties(dest_size, ep_sample) {
-        let output_size = strict_size.min(dest_size);
-        if let Some(result) = try_lzma(source, output_size, properties) {
-            return Ok(RawUpxUnpacked {
-                dend: result.len(),
-                bytes: result,
-                magic: MAGIC_LZMA_PE32,
-            });
-        }
-    }
     Err("upx_decompression_failed")
 }
 
@@ -233,8 +228,7 @@ fn try_nrv(
         return None;
     }
     let source = &source[skew..];
-    let dest_len = dest_size.checked_add(UPX_REBUILD_HEADROOM)?;
-    let mut dest = vec![0u8; dest_len];
+    let mut dest = vec![0u8; dest_size];
     let written = match variant {
         NrvVariant::Nrv2b => inflate2b(source, &mut dest).ok()?,
         NrvVariant::Nrv2d => inflate2d(source, &mut dest).ok()?,
@@ -476,20 +470,7 @@ pub(super) fn try_lzma(source: &[u8], output_size: usize, properties: u32) -> Op
     let dict_size = u32::try_from(output_size)
         .ok()?
         .max(lzma_rust2::DICT_SIZE_MIN);
-    let reader = LzmaReader::new(
-        &source[2..],
-        output_size as u64,
-        lc,
-        lp,
-        pb,
-        dict_size,
-        None,
-    )
-    .ok()?;
-    let mut output = Vec::with_capacity(output_size.min(INITIAL_LZMA_OUTPUT_CAPACITY));
-    let read_limit = (output_size as u64).checked_add(1)?;
-    reader.take(read_limit).read_to_end(&mut output).ok()?;
-    (!output.is_empty() && output.len() <= output_size).then_some(output)
+    super::decode_lzma_exact(&source[2..], output_size, lc, lp, pb, dict_size)
 }
 
 pub(super) fn inflate_nrv(
@@ -513,19 +494,36 @@ fn rebuild_from_upx(
     upx1: u32,
     is_64bit: bool,
 ) -> Result<Vec<u8>, &'static str> {
-    let capacity = dsize
+    let output_base = dsize.max(raw.bytes.len());
+    let capacity = output_base
         .checked_add(UPX_REBUILD_HEADROOM)
-        .ok_or("upx_rebuild_size_overflow")?
-        .max(raw.bytes.len());
+        .ok_or("upx_rebuild_size_overflow")?;
     if capacity as u64 > MAX_UPX_UNPACKED_BYTES + UPX_REBUILD_HEADROOM as u64 {
         return Err("upx_rebuild_size_limit_exceeded");
     }
-    let mut dst = vec![0u8; capacity];
-    dst[..raw.bytes.len()].copy_from_slice(&raw.bytes);
+    let mut dst = raw.bytes.clone();
     if is_64bit {
-        pe64_from_upx(source, &mut dst, dsize, ep, upx0, upx1, raw.magic, raw.dend)
+        pe64_from_upx(
+            source,
+            &mut dst,
+            output_base,
+            ep,
+            upx0,
+            upx1,
+            raw.magic,
+            raw.dend,
+        )
     } else {
-        pe32_from_upx(source, &mut dst, dsize, ep, upx0, upx1, raw.magic, raw.dend)
+        pe32_from_upx(
+            source,
+            &mut dst,
+            output_base,
+            ep,
+            upx0,
+            upx1,
+            raw.magic,
+            raw.dend,
+        )
     }
 }
 
@@ -630,10 +628,15 @@ fn pe_from_upx(
     dend: usize,
     flavor: PeRebuildFlavor,
 ) -> Result<Vec<u8>, &'static str> {
-    if dsize == 0 || dsize > dst.len() {
+    if dend == 0 || dend > dsize {
         return Err("upx_rebuild_destination_invalid");
     }
-    let dend = dend.min(dsize);
+    let dst = dst
+        .get_mut(..dend)
+        .ok_or("upx_rebuild_invalid_decoded_size")?;
+    let output_limit = dsize
+        .checked_add(UPX_REBUILD_HEADROOM)
+        .ok_or("upx_rebuild_size_overflow")?;
     let mut realstuffsz = 0usize;
     let mut pehdr = None;
     let mut sections = None;
@@ -642,7 +645,7 @@ fn pe_from_upx(
 
     if let Some(candidate) = find_import_valign(source, ep, upx1, magic)
         && let Some((header, align, count, section_offset, real_size)) =
-            header_after_upx_imports(dst, dsize, source, ep, upx1, candidate, flavor)
+            header_after_upx_imports(dst, dend, source, ep, upx1, candidate, flavor)
     {
         realstuffsz = real_size;
         pehdr = Some(header);
@@ -653,7 +656,7 @@ fn pe_from_upx(
 
     if pehdr.is_none()
         && let Some((header, align, count, section_offset, real_size)) =
-            scan_backwards_for_pe(dst, dsize, dend, flavor)
+            scan_backwards_for_pe(dst, dend, dend, flavor)
     {
         realstuffsz = real_size;
         pehdr = Some(header);
@@ -685,7 +688,7 @@ fn pe_from_upx(
     .ok_or("upx_rebuild_header_size_overflow")?;
 
     for _ in 0..sectcnt {
-        require_range(dst, sections, 0x28, dsize)?;
+        require_range(dst, sections, 0x28, dend)?;
         let vsize = align_usize(
             usize::try_from(read_u32_le(dst, sections + 8).ok_or("upx_section_vsize_missing")?)
                 .map_err(|_| "upx_section_vsize_overflow")?,
@@ -702,7 +705,7 @@ fn pe_from_upx(
         }
         if foffset
             .checked_add(vsize)
-            .is_none_or(|end| end > dsize + UPX_REBUILD_HEADROOM)
+            .is_none_or(|end| end > output_limit)
         {
             return Err("upx_rebuild_raw_size_overflow");
         }
@@ -717,11 +720,9 @@ fn pe_from_upx(
     write_u32_checked(dst, pehdr + 8, 0x4d41_4c43)?;
     write_u32_checked(dst, pehdr + flavor.file_alignment_offset(), valign)?;
 
-    if foffset == 0 || foffset > dsize + UPX_REBUILD_HEADROOM {
+    if foffset == 0 || foffset > output_limit {
         return Err("upx_rebuild_final_size_invalid");
     }
-    let mut out = vec![0u8; foffset];
-    rebuild::write_mz_stub(&mut out, 0xd0)?;
     let header_copy = flavor
         .header_size()
         .checked_add(
@@ -730,13 +731,18 @@ fn pe_from_upx(
                 .ok_or("upx_rebuild_header_copy_overflow")?,
         )
         .ok_or("upx_rebuild_header_copy_overflow")?;
-    require_range(dst, pehdr, header_copy, dsize)?;
-    require_range(&out, 0xd0, header_copy, out.len())?;
-    out[0xd0..0xd0 + header_copy].copy_from_slice(&dst[pehdr..pehdr + header_copy]);
+    require_range(dst, pehdr, header_copy, dend)?;
+    let header_end = 0xd0usize
+        .checked_add(header_copy)
+        .filter(|&end| end <= foffset)
+        .ok_or("upx_rebuild_header_copy_overflow")?;
+    let mut out = vec![0u8; foffset];
+    rebuild::write_mz_stub(&mut out, 0xd0)?;
+    out[0xd0..header_end].copy_from_slice(&dst[pehdr..pehdr + header_copy]);
 
     let mut section = pehdr + flavor.section_table_offset();
     for _ in 0..sectcnt {
-        require_range(dst, section, 0x28, dsize)?;
+        require_range(dst, section, 0x28, dend)?;
         let raw_off =
             usize::try_from(read_u32_le(dst, section + 20).ok_or("upx_section_raw_missing")?)
                 .map_err(|_| "upx_section_raw_overflow")?;
@@ -749,7 +755,7 @@ fn pe_from_upx(
             .checked_sub(upx0 as usize)
             .ok_or("upx_section_source_before_upx0")?;
         require_range(&out, raw_off, raw_size, out.len())?;
-        require_range(dst, src_off, raw_size, dsize)?;
+        require_range(dst, src_off, raw_size, dend)?;
         out[raw_off..raw_off + raw_size].copy_from_slice(&dst[src_off..src_off + raw_size]);
         section += 0x28;
     }
@@ -964,8 +970,7 @@ fn inflate2b(source: &[u8], dest: &mut [u8]) -> Result<usize, ()> {
         }
         backbytes -= 3;
         if backbytes >= 0 {
-            let byte = i32::from(next_source_byte(source, &mut bits.scur)?);
-            backbytes = !((backbytes << 8) + byte);
+            backbytes = decode_nrv_offset(backbytes, next_source_byte(source, &mut bits.scur)?)?;
             if backbytes == 0 {
                 break;
             }
@@ -1012,8 +1017,7 @@ fn inflate2d(source: &[u8], dest: &mut [u8]) -> Result<usize, ()> {
         let mut backsize;
         backbytes -= 3;
         if backbytes >= 0 {
-            let byte = i32::from(next_source_byte(source, &mut bits.scur)?);
-            backbytes = !((backbytes << 8) + byte);
+            backbytes = decode_nrv_offset(backbytes, next_source_byte(source, &mut bits.scur)?)?;
             if backbytes == 0 {
                 break;
             }
@@ -1063,8 +1067,7 @@ fn inflate2e(source: &[u8], dest: &mut [u8]) -> Result<usize, ()> {
         backbytes -= 3;
         let mut backsize;
         if backbytes >= 0 {
-            let byte = i32::from(next_source_byte(source, &mut bits.scur)?);
-            backbytes = !((backbytes << 8) + byte);
+            backbytes = decode_nrv_offset(backbytes, next_source_byte(source, &mut bits.scur)?)?;
             if backbytes == 0 {
                 break;
             }
@@ -1171,6 +1174,14 @@ fn copy_backref(
     Ok(())
 }
 
+fn decode_nrv_offset(prefix: i32, suffix: u8) -> Result<i32, ()> {
+    let high = u32::try_from(prefix)
+        .map_err(|_| ())?
+        .checked_mul(256)
+        .ok_or(())?;
+    Ok((!(high | u32::from(suffix))).cast_signed())
+}
+
 fn checked_double_i32(value: i32, bit: bool) -> Result<i32, ()> {
     value
         .checked_mul(2)
@@ -1210,6 +1221,13 @@ fn write_u32(out: &mut [u8], offset: usize, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nrv_offset_accepts_the_end_marker_and_rejects_an_oversized_prefix() {
+        assert_eq!(decode_nrv_offset(0, 0), Ok(-1));
+        assert_eq!(decode_nrv_offset(0x00ff_ffff, 0xff), Ok(0));
+        assert_eq!(decode_nrv_offset(0x0100_0000, 0), Err(()));
+    }
 
     fn fixture_usize_to_u32(value: usize) -> u32 {
         u32::try_from(value).expect("fixture value fits u32")
@@ -1255,6 +1273,31 @@ mod tests {
         let mut source = vec![fixture_u32_to_u8(property_0), fixture_u32_to_u8(property_1)];
         source.extend_from_slice(&compressed);
         source
+    }
+
+    #[test]
+    fn upx_lzma_requires_complete_output_and_bounded_decoder_memory() {
+        let payload = b"harmless UPX LZMA fixture";
+        let source = upx_lzma_source(payload);
+        let properties = x64_lzma_properties(&source).expect("valid properties");
+
+        assert_eq!(
+            try_lzma(&source, payload.len(), properties).as_deref(),
+            Some(payload.as_slice())
+        );
+        assert!(try_lzma(&source[..source.len() - 8], payload.len(), properties).is_none());
+        assert!(try_lzma(&source, payload.len() - 1, properties).is_none());
+        assert!(
+            super::super::decode_lzma_exact(
+                &source[2..],
+                payload.len(),
+                3,
+                0,
+                2,
+                128 * 1024 * 1024
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1380,6 +1423,23 @@ mod tests {
         assert_eq!(
             scan_backwards_for_pe(&dst, dsize, dend, PeRebuildFlavor::Pe32),
             None
+        );
+    }
+
+    #[test]
+    fn upx_rebuild_can_use_a_shorter_decoded_extent() {
+        let payload = b"UPX decoded bytes";
+        let raw = RawUpxUnpacked {
+            bytes: payload.to_vec(),
+            dend: payload.len(),
+            magic: &[],
+        };
+        let rebuilt = rebuild_from_upx(&[], &raw, 0x2000, 0, 0x1000, 0x2000, false)
+            .expect("valid decoded bytes with a larger destination bound");
+        assert!(
+            rebuilt
+                .windows(payload.len())
+                .any(|window| window == payload)
         );
     }
 

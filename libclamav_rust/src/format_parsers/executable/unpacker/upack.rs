@@ -284,7 +284,7 @@ fn decode_upack(
                 vma,
             )?;
             let ep = usize::try_from(ep_file).map_err(|_| "upack_entrypoint_offset_overflow")?;
-            require(dest, ep + 0x0a, 2)?;
+            require(dest, ep, 0x0c)?;
             if dest[ep + 0x0a] != 0xeb {
                 return Err("upack_stub_jump_missing");
             }
@@ -305,7 +305,7 @@ fn decode_upack(
             (loc, 8usize)
         } else {
             let ep = usize::try_from(ep_file).map_err(|_| "upack_entrypoint_offset_overflow")?;
-            require(dest, ep + 7, 5)?;
+            require(dest, ep, 0x0c)?;
             if dest[ep + 7] != 0xe9 {
                 return Err("upack_stub_long_jump_missing");
             }
@@ -476,13 +476,14 @@ fn decode_upack(
                 .ok_or("upack_entrypoint_overflow")?,
         )
         .map_err(|_| "upack_entrypoint_overflow")?;
-        let (ep_jmp_offs, rep_stosd_count_offs, context_bits_offs, mut loc_esi) =
+        let (ep_jmp_offs, rep_stosd_count_offs, context_bits_offs, stub_offset) =
             if matches!(version, UpackVersion::V1112) {
-                (0x1a4usize, 0x1busize, 0x41usize, loc_esi_start + 0x184)
+                (0x1a4usize, 0x1busize, 0x41usize, 0x184)
             } else {
-                (0x217usize, 0x3ausize, 0x5fusize, loc_esi_start + 0x1c1)
+                (0x217usize, 0x3ausize, 0x5fusize, 0x1c1)
             };
         require(dest, loc_esi_start, ep_jmp_offs + 4)?;
+        let mut loc_esi = loc_esi_start + stub_offset;
         original_ep = checked_add_signed(
             loc_esi_start + ep_jmp_offs + 4,
             read_i32_le(dest, loc_esi_start + ep_jmp_offs)
@@ -513,11 +514,9 @@ fn decode_upack(
                 .ok_or("upack_offset_overflow")?;
             loc_ecx = read_u32_le(dest, loc_esi + 2).ok_or("upack_relocation_missing")?;
             write_u32_le(dest, loc_esi + 2, 0)?;
-            if loc_ecx == 0 {
-                return Err("upack_relocation_invalid");
-            }
+            let relocation = loc_ecx.checked_sub(2).ok_or("upack_relocation_invalid")?;
             loc_esi = loc_esi
-                .checked_sub(usize::try_from(loc_ecx - 2).map_err(|_| "upack_relocation_overflow")?)
+                .checked_sub(usize::try_from(relocation).map_err(|_| "upack_relocation_overflow")?)
                 .ok_or("upack_relocation_underflow")?;
             require(dest, loc_esi, 12)?;
             let loc_ebx_u = i64::try_from(loc_esi)
@@ -557,14 +556,15 @@ fn decode_upack(
             }
             require(dest, save2, 8)?;
             loc_ecx = read_u32_le(dest, save2).ok_or("upack_state_count_missing")?;
-            let mut p = save2 + 4;
-            for _ in 0..loc_ecx {
-                p = checked_add_signed(
-                    p + 4,
-                    i32::try_from(loc_ebx_u).map_err(|_| "upack_ebx_overflow")?,
-                )
+            let loc_ebx_delta = i32::try_from(loc_ebx_u).map_err(|_| "upack_ebx_overflow")?;
+            // Each iteration moves a fixed stride without reading the input.
+            let stride = i64::from(loc_ebx_delta) + 4;
+            let start = i64::try_from(save2 + 4).map_err(|_| "upack_state_walk_invalid")?;
+            let mut p = stride
+                .checked_mul(i64::from(loc_ecx))
+                .and_then(|offset| start.checked_add(offset))
+                .and_then(|offset| usize::try_from(offset).ok())
                 .ok_or("upack_state_walk_invalid")?;
-            }
             save3 = read_u32_le(dest, p).ok_or("upack_state_value_missing")?;
             p += 4;
             for _ in 0..count {
@@ -575,12 +575,9 @@ fn decode_upack(
             let pointer_adjust =
                 usize::try_from(read_u32_le(dest, p + 0x10).ok_or("upack_pointer_adjust_missing")?)
                     .map_err(|_| "upack_pointer_adjust_invalid")?;
-            let adjusted = checked_add_signed(
-                pointer_adjust,
-                i32::try_from(loc_ebx_u).map_err(|_| "upack_ebx_overflow")?,
-            )
-            .and_then(|value| u32::try_from(value).ok())
-            .ok_or("upack_pointer_adjust_invalid")?;
+            let adjusted = checked_add_signed(pointer_adjust, loc_ebx_delta)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or("upack_pointer_adjust_invalid")?;
             write_u32_le(dest, p + 0x10, adjusted)?;
             loc_ebx = p + 0x14;
             let loc_esi2 = save2 + 4;
@@ -1175,6 +1172,16 @@ fn write_u32_le(bytes: &mut [u8], offset: usize, value: u32) -> Result<(), &'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_relocation_smaller_than_its_instruction_prefix() {
+        let mut image = [0; 0x300];
+        image[6] = 1;
+        assert_eq!(
+            decode_upack(UpackKind::TwoSection039, &mut image, &[], 0, 0, 0, 0),
+            Err("upack_relocation_invalid")
+        );
+    }
 
     #[test]
     fn rejects_empty_upack_image() {

@@ -223,30 +223,95 @@ fn rejected(
     })
 }
 
+// PKWARE APPNOTE, chapters 4.3.12–4.3.16. A candidate footer backed
+// by a central directory takes precedence over marker bytes in a comment.
 fn validate_zip_size(bytes: &[u8]) -> Result<u64, &'static str> {
-    if bytes.len() < 22 {
+    const FOOTER_LEN: usize = 22;
+    if bytes.len() < FOOTER_LEN {
         return Err("zip_candidate_too_short");
     }
-    let search_start = bytes.len().saturating_sub(65_557);
-    for offset in (search_start..=bytes.len() - 22).rev() {
-        let Some(signature_end) = offset.checked_add(4) else {
-            continue;
-        };
-        if bytes.get(offset..signature_end) != Some(b"PK\x05\x06") {
+    let start = bytes
+        .len()
+        .saturating_sub(FOOTER_LEN + usize::from(u16::MAX));
+    let mut fallback = None;
+    for (index, footer) in bytes[start..].windows(FOOTER_LEN).enumerate().rev() {
+        if !footer.starts_with(b"PK\x05\x06") {
             continue;
         }
-        let comment_len_offset = offset.checked_add(20).ok_or("zip_eocd_size_overflow")?;
-        let comment_len =
-            read_u16_le(bytes, comment_len_offset).ok_or("zip_eocd_not_found")? as usize;
-        let end = offset
-            .checked_add(22)
-            .and_then(|end| end.checked_add(comment_len))
-            .ok_or("zip_eocd_size_overflow")?;
-        if end <= bytes.len() {
-            return Ok(end as u64);
+        let offset = start + index;
+        let comment = usize::from(u16::from_le_bytes([footer[20], footer[21]]));
+        if comment > bytes.len() - offset - FOOTER_LEN {
+            continue;
+        }
+        let end = (offset + FOOTER_LEN + comment) as u64;
+        fallback.get_or_insert(end);
+        if let Some(directory) = zip_directory_at(bytes, offset, footer)
+            && directory.supports_footer(bytes, offset as u64)
+        {
+            return Ok(end);
         }
     }
-    Err("zip_eocd_not_found")
+    fallback.ok_or("zip_eocd_not_found")
+}
+
+struct ZipDirectory {
+    entries: u64,
+    length: u64,
+    offset: u64,
+}
+
+impl ZipDirectory {
+    fn supports_footer(&self, bytes: &[u8], footer: u64) -> bool {
+        if self.entries == 0 {
+            return self.length == 0 && self.offset == footer;
+        }
+        self.length >= 46
+            && self
+                .offset
+                .checked_add(self.length)
+                .is_some_and(|end| end <= footer)
+            && usize::try_from(self.offset)
+                .ok()
+                .and_then(|start| bytes.get(start..))
+                .is_some_and(|tail| tail.starts_with(b"PK\x01\x02"))
+    }
+}
+
+fn zip_directory_at(bytes: &[u8], offset: usize, footer: &[u8]) -> Option<ZipDirectory> {
+    let entries = read_u16_le(footer, 10)?;
+    let length = read_u32_le(footer, 12)?;
+    let start = read_u32_le(footer, 16)?;
+    if entries == u16::MAX || length == u32::MAX || start == u32::MAX {
+        let locator_start = offset.checked_sub(20)?;
+        let locator = bytes.get(locator_start..offset)?;
+        if !locator.starts_with(b"PK\x06\x07") {
+            return None;
+        }
+        let start = usize::try_from(read_u64_le(locator, 8)?).ok()?;
+        let record = bytes.get(start..start.checked_add(56)?)?;
+        let declared_length = usize::try_from(read_u64_le(record, 4)?).ok()?;
+        if !record.starts_with(b"PK\x06\x06")
+            || declared_length < 44
+            || start.checked_add(12)?.checked_add(declared_length)? != locator_start
+        {
+            return None;
+        }
+        return Some(ZipDirectory {
+            entries: read_u64_le(record, 32)?,
+            length: read_u64_le(record, 40)?,
+            offset: read_u64_le(record, 48)?,
+        });
+    }
+    Some(ZipDirectory {
+        entries: u64::from(entries),
+        length: u64::from(length),
+        offset: u64::from(start),
+    })
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let raw = bytes.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_le_bytes(raw.try_into().ok()?))
 }
 
 fn validate_pdf_size(bytes: &[u8]) -> Result<u64, &'static str> {
@@ -289,12 +354,43 @@ fn validate_png_size(bytes: &[u8]) -> Result<u64, &'static str> {
     }
 }
 
+// ITU-T T.81 Annex B: only entropy-coded scan data uses byte stuffing.
+// Length-delimited marker payloads can contain arbitrary marker-like bytes.
 fn validate_jpeg_size(bytes: &[u8]) -> Result<u64, &'static str> {
-    for offset in 2..bytes.len().saturating_sub(1) {
-        let eoi_end = offset.checked_add(2).ok_or("jpeg_size_overflow")?;
-        if bytes.get(offset..eoi_end) == Some(b"\xff\xd9") {
-            return Ok(eoi_end as u64);
+    let mut remaining = bytes.get(2..).ok_or("jpeg_eoi_not_found")?;
+    let mut in_scan = false;
+    while !remaining.is_empty() {
+        if in_scan {
+            let marker = memchr::memchr(0xff, remaining).ok_or("jpeg_eoi_not_found")?;
+            remaining = &remaining[marker..];
         }
+        let Some(after_prefix) = remaining.strip_prefix(&[0xff]) else {
+            return Err("jpeg_marker_expected");
+        };
+        let marker_offset = after_prefix
+            .iter()
+            .position(|&byte| byte != 0xff)
+            .ok_or("jpeg_eoi_not_found")?;
+        let Some((&marker, payload)) = after_prefix[marker_offset..].split_first() else {
+            return Err("jpeg_eoi_not_found");
+        };
+        remaining = payload;
+        match marker {
+            0xd9 => return Ok((bytes.len() - remaining.len()) as u64),
+            0x00 | 0xd0..=0xd7 if in_scan => continue,
+            0x01 => continue, // Standalone TEM marker.
+            0x00 | 0xd0..=0xd8 => return Err("jpeg_unexpected_marker"),
+            _ => {}
+        }
+        let [high, low, ..] = payload else {
+            return Err("jpeg_segment_truncated");
+        };
+        let length = usize::from(u16::from_be_bytes([*high, *low]));
+        if length < 2 {
+            return Err("jpeg_invalid_segment_length");
+        }
+        remaining = payload.get(length..).ok_or("jpeg_segment_truncated")?;
+        in_scan = marker == 0xda;
     }
     Err("jpeg_eoi_not_found")
 }
@@ -487,6 +583,72 @@ fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zip_probe_preserves_comments_containing_decoy_footers() {
+        for zip64 in [false, true] {
+            let mut archive = b"PK\x03\x04".to_vec();
+            archive.resize(30, 0);
+            archive.extend_from_slice(b"PK\x01\x02");
+            archive.resize(76, 0);
+            if zip64 {
+                let mut record = [0u8; 56];
+                record[..4].copy_from_slice(b"PK\x06\x06");
+                record[4..12].copy_from_slice(&44u64.to_le_bytes());
+                record[32..40].copy_from_slice(&1u64.to_le_bytes());
+                record[40..48].copy_from_slice(&46u64.to_le_bytes());
+                record[48..56].copy_from_slice(&30u64.to_le_bytes());
+                archive.extend_from_slice(&record);
+                let mut locator = [0u8; 20];
+                locator[..4].copy_from_slice(b"PK\x06\x07");
+                locator[8..16].copy_from_slice(&76u64.to_le_bytes());
+                archive.extend_from_slice(&locator);
+            }
+
+            let mut footer = [0u8; 22];
+            footer[..4].copy_from_slice(b"PK\x05\x06");
+            let (count, length, offset) = if zip64 {
+                (u16::MAX, u32::MAX, u32::MAX)
+            } else {
+                (1, 46, 30)
+            };
+            footer[8..10].copy_from_slice(&count.to_le_bytes());
+            footer[10..12].copy_from_slice(&count.to_le_bytes());
+            footer[12..16].copy_from_slice(&length.to_le_bytes());
+            footer[16..20].copy_from_slice(&offset.to_le_bytes());
+            footer[20..22].copy_from_slice(&26u16.to_le_bytes());
+            archive.extend_from_slice(&footer);
+            archive.extend_from_slice(b"PK\x05\x06");
+            archive.extend_from_slice(&[0; 18]);
+            archive.extend_from_slice(b"note");
+            let expected = archive.len() as u64;
+            archive.extend_from_slice(b"outside the ZIP");
+            assert_eq!(validate_zip_size(&archive), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn jpeg_probe_skips_marker_bytes_inside_an_application_segment() {
+        let jpeg = b"\xff\xd8\xff\xe2\0\x05\xff\xd9\0\xff\xda\0\x02a\xff\xd9tail";
+        let Some(EmbeddedChildProbe::Valid(child)) = probe_embedded_child(jpeg) else {
+            panic!("expected complete JPEG");
+        };
+        assert_eq!(child.size, (jpeg.len() - 4) as u64);
+    }
+
+    #[test]
+    fn jpeg_range_probe_passes_stuffing_and_restart_markers_in_scan_data() {
+        let bytes = b"\xff\xd8\xff\xda\0\x02a\xff\0\xd9\xff\xd0b\xff\xff\xd9tail";
+        assert_eq!(validate_jpeg_size(bytes), Ok((bytes.len() - 4) as u64));
+        assert_eq!(
+            validate_jpeg_size(b"\xff\xd8\xff\xe1\x00\x08\xff\xd9"),
+            Err("jpeg_segment_truncated")
+        );
+        assert_eq!(
+            validate_jpeg_size(b"\xff\xd8\xff\xe1\0\x01\xff\xd9"),
+            Err("jpeg_invalid_segment_length")
+        );
+    }
 
     #[test]
     fn probes_exact_png_size() {

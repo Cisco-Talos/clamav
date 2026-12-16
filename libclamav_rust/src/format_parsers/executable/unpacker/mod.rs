@@ -54,6 +54,36 @@ type PeUnpackFn = fn(&[u8], &PeAnalysis) -> Result<UnpackedArtifact, &'static st
 
 const MAX_PE_ENTRYPOINT_SAMPLE: usize = 4096;
 
+const MAX_LZMA_DECODER_MEMORY_KIB: u32 = 64 * 1024;
+
+/// Decode a known-size raw stream once, checking the decoder's full work
+/// allocation before initialization and requiring its terminal state.
+fn decode_lzma_exact(
+    source: &[u8],
+    output_size: usize,
+    lc: u32,
+    lp: u32,
+    pb: u32,
+    dictionary_size: u32,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let memory_kib = lzma_rust2::lzma_get_memory_usage(dictionary_size, lc, lp).ok()?;
+    if memory_kib > MAX_LZMA_DECODER_MEMORY_KIB {
+        return None;
+    }
+    let size = u64::try_from(output_size).ok()?;
+    let mut reader =
+        lzma_rust2::LzmaReader::new(source, size, lc, lp, pb, dictionary_size, None).ok()?;
+    reader.set_relaxed_end_condition(false);
+    let mut bytes = Vec::with_capacity(output_size.min(8192));
+    reader
+        .take(size.checked_add(1)?)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() == output_size).then_some(bytes)
+}
+
 pub(super) fn pe_entrypoint_sample<'a>(bytes: &'a [u8], analysis: &PeAnalysis) -> &'a [u8] {
     let Some(offset) = analysis
         .entrypoint_offset

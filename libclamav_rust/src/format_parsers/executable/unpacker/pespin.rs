@@ -267,6 +267,14 @@ fn unspin(
     let mut output_size = 0u64;
     for section in &sections[..spin_index] {
         let raw = section_bytes(&src, section).ok_or("pespin_section_range_invalid")?;
+        let decoded_limit = if bitmap & 1 != 0 {
+            u64::from(section.virtual_size)
+        } else {
+            raw.len() as u64
+        };
+        if decoded_limit > MAX_PESPIN_OUTPUT_BYTES - output_size {
+            return Err("pespin_output_size_limit_exceeded");
+        }
         let decoded = if bitmap & 1 != 0 {
             fsg::unfsg_to_vec(
                 raw,
@@ -276,12 +284,7 @@ fn unspin(
         } else {
             raw.to_vec()
         };
-        output_size = output_size
-            .checked_add(decoded.len() as u64)
-            .ok_or("pespin_output_size_overflow")?;
-        if output_size > MAX_PESPIN_OUTPUT_BYTES {
-            return Err("pespin_output_size_limit_exceeded");
-        }
+        output_size += decoded.len() as u64;
         decoded_sections.push(decoded);
         bitmap >>= 1;
     }
@@ -298,6 +301,7 @@ fn unspin(
             &mut decoded_sections,
             compression_bitmap,
             resource_offset,
+            output_size,
         )?;
     }
 
@@ -341,13 +345,15 @@ fn maybe_grow_resource_section(
     decoded_sections: &mut [Vec<u8>],
     compression_bitmap: u32,
     key32: u32,
+    output_size: u64,
 ) -> Result<(), &'static str> {
     for (index, section) in sections[..decoded_sections.len()].iter().enumerate() {
+        let compressed = index < u32::BITS as usize && compression_bitmap & (1u32 << index) != 0;
         if section.virtual_address <= key32
             && key32
                 .checked_sub(section.virtual_address)
                 .is_some_and(|delta| delta < section.virtual_size && delta <= section.raw_size)
-            && compression_bitmap & (1 << index) == 0
+            && !compressed
         {
             let delta = usize::try_from(key32 - section.virtual_address)
                 .map_err(|_| "pespin_resource_delta_overflow")?;
@@ -355,11 +361,13 @@ fn maybe_grow_resource_section(
             if delta >= raw.len() {
                 return Ok(());
             }
-            let mut grown = vec![
-                0u8;
-                usize::try_from(section.virtual_size)
-                    .map_err(|_| "pespin_resource_size_overflow")?
-            ];
+            let retained_sections_size = output_size - decoded_sections[index].len() as u64;
+            if u64::from(section.virtual_size) > MAX_PESPIN_OUTPUT_BYTES - retained_sections_size {
+                return Err("pespin_output_size_limit_exceeded");
+            }
+            let size = usize::try_from(section.virtual_size)
+                .map_err(|_| "pespin_resource_size_overflow")?;
+            let mut grown = vec![0u8; size];
             grown[..delta].copy_from_slice(&raw[..delta]);
             if fsg::unfsg_into(&raw[delta..], &mut grown[delta..]).is_ok() {
                 decoded_sections[index] = grown;
@@ -566,6 +574,23 @@ fn low_byte_usize(value: usize) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_oversized_resource_after_the_bitmap_range() {
+        let mut sections = vec![PeSection::default(); 33];
+        sections[32] = PeSection {
+            virtual_address: 0x1000,
+            virtual_size: u32::MAX,
+            raw_size: 1,
+            ..PeSection::default()
+        };
+        let mut decoded = vec![Vec::new(); sections.len()];
+        decoded[32].push(1);
+        assert_eq!(
+            maybe_grow_resource_section(&[1], &sections, &mut decoded, u32::MAX, 0x1000, 1),
+            Err("pespin_output_size_limit_exceeded")
+        );
+    }
 
     #[test]
     fn rejects_empty_pespin_image() {

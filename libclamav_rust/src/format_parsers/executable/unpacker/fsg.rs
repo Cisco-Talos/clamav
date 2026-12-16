@@ -442,6 +442,12 @@ fn unpack_segments(
 }
 
 pub(super) fn unfsg_to_vec(source: &[u8], dsize: usize) -> Result<Vec<u8>, &'static str> {
+    if source.is_empty() || dsize == 0 {
+        return Err("fsg_empty_stream");
+    }
+    if dsize as u64 > MAX_FSG_UNPACKED_BYTES {
+        return Err("fsg_unpacked_size_limit_exceeded");
+    }
     let mut dest = vec![0u8; dsize];
     let (_, written) = unfsg_into(source, &mut dest)?;
     dest.truncate(written.max(1));
@@ -530,7 +536,7 @@ pub(super) fn unfsg_into(source: &[u8], dest: &mut [u8]) -> Result<(usize, usize
                         .checked_add(
                             backsize
                                 .checked_sub(1)
-                                .and_then(|value| value.checked_shl(8))
+                                .and_then(|value| value.checked_mul(256))
                                 .ok_or("fsg_integer_overflow")?,
                         )
                         .ok_or("fsg_integer_overflow")?;
@@ -545,15 +551,10 @@ pub(super) fn unfsg_into(source: &[u8], dest: &mut [u8]) -> Result<(usize, usize
                             break;
                         }
                     }
-                    if backbytes >= 0x7d00 {
-                        backsize += 1;
-                    }
-                    if backbytes >= 0x500 {
-                        backsize += 1;
-                    }
-                    if backbytes <= 0x7f {
-                        backsize += 2;
-                    }
+                    let extra = usize::from(backbytes >= 0x7d00)
+                        + usize::from(backbytes >= 0x500)
+                        + 2 * usize::from(backbytes <= 0x7f);
+                    backsize = backsize.checked_add(extra).ok_or("fsg_integer_overflow")?;
                     oldback = backbytes;
                 }
                 lostbit = false;
@@ -715,8 +716,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_overflow_in_the_match_length_adjustment() {
+        // A literal, a distance-one match, then a gamma-coded usize::MAX length.
+        let mut source = vec![b'A', 0xa0, 1];
+        let mut control_offset = 1;
+        let mut bit_index = 4;
+        for index in 1..usize::BITS {
+            for bit in [true, index + 1 < usize::BITS] {
+                if bit_index == 8 {
+                    control_offset = source.len();
+                    source.push(0);
+                    bit_index = 0;
+                }
+                if bit {
+                    source[control_offset] |= 0x80 >> bit_index;
+                }
+                bit_index += 1;
+            }
+        }
+        assert_eq!(unfsg_to_vec(&source, 16), Err("fsg_integer_overflow"));
+    }
+
+    #[test]
     fn unfsg_rejects_empty_inputs() {
         assert_eq!(unfsg_to_vec(&[], 16), Err("fsg_empty_stream"));
         assert_eq!(unfsg_to_vec(&[0], 0), Err("fsg_empty_stream"));
+    }
+
+    #[test]
+    fn unfsg_rejects_an_over_limit_output_before_allocating() {
+        assert_eq!(
+            unfsg_to_vec(&[0], 129 * 1024 * 1024),
+            Err("fsg_unpacked_size_limit_exceeded")
+        );
     }
 }
