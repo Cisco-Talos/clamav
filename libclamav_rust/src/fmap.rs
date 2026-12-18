@@ -43,6 +43,9 @@ pub enum Error {
 
     #[error("Attempted to create Rust FMap interface from NULL pointer")]
     Null,
+
+    #[error("Failed to allocate an FMap read buffer")]
+    Allocation,
 }
 
 #[derive(PartialEq, Eq, Hash, Debug)]
@@ -63,6 +66,30 @@ impl TryFrom<*mut sys::cl_fmap_t> for FMap {
 }
 
 impl<'a> FMap {
+    /// Copy an exact range without retaining an FMap page lock.
+    pub fn read_owned(&self, at: usize, len: usize) -> Result<Vec<u8>, Error> {
+        let size = self.len();
+        if at > size || len > size - at {
+            return Err(Error::NotContained(at, len, size));
+        }
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(len)
+            .map_err(|_| Error::Allocation)?;
+        if len == 0 {
+            return Ok(output);
+        }
+        let need = unsafe { (*self.fmap_ptr).need }.ok_or(Error::UninitializedPtr("need()"))?;
+        // The returned pointer stays valid until the next fmap operation.
+        // Copy it immediately, before any further access to this fmap.
+        let ptr = unsafe { need(self.fmap_ptr, at, len, 0) } as *const u8;
+        if ptr.is_null() {
+            return Err(Error::NotContained(at, len, size));
+        }
+        output.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
+        Ok(output)
+    }
+
     /// Simple wrapper around C FMAP module's fmap.need() method.
     pub fn need_off(&'a self, at: usize, len: usize) -> Result<&'a [u8], Error> {
         // Get the need() method function pointer from the fmap.
@@ -101,5 +128,41 @@ impl<'a> FMap {
                 .unwrap_or(Some("<invalid-utf8>"))
                 .unwrap_or("<unnamed>")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    unsafe extern "C" fn need(
+        map: *mut sys::fmap_t,
+        offset: usize,
+        _len: usize,
+        lock: i32,
+    ) -> *const c_void {
+        assert_eq!(lock, 0);
+        unsafe { ((*map).data as *const u8).add(offset).cast() }
+    }
+
+    #[test]
+    fn read_owned_checks_ranges_and_copies_without_locking() {
+        let bytes = b"example";
+        let mut raw: sys::cl_fmap_t = unsafe { std::mem::zeroed() };
+        raw.len = bytes.len();
+        raw.data = bytes.as_ptr().cast();
+        raw.need = Some(need);
+        let map = FMap::try_from(&mut raw as *mut _).unwrap();
+
+        assert_eq!(map.read_owned(2, 3).unwrap(), b"amp");
+        assert_eq!(map.read_owned(bytes.len(), 0).unwrap(), b"");
+        assert!(map.read_owned(bytes.len(), 1).is_err());
+        assert!(map.read_owned(usize::MAX, 2).is_err());
+        raw.need = None;
+        assert!(matches!(
+            map.read_owned(0, 1),
+            Err(Error::UninitializedPtr(_))
+        ));
     }
 }

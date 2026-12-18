@@ -301,7 +301,7 @@ set(LIBCLAMAV_SOURCES
     # install shield
     ishield.c           ishield.h
     # cab / chm
-    libmspack.c         libmspack.h
+    microsoft_archive.c microsoft_archive.h
     # msszdd
     msexpand.c          msexpand.h
     # nsis
@@ -434,7 +434,6 @@ if(ENABLE_SHARED_LIB)
             lzma_sdk
             yara
             bytecode_runtime
-            ${LIBMSPACK}
             ClamAV::libclamav_rust
             ClamAV::libunrar_iface_iface
             OpenSSL::SSL
@@ -559,7 +558,6 @@ if(ENABLE_STATIC_LIB)
             lzma_sdk
             yara
             bytecode_runtime
-            ${LIBMSPACK}
             ClamAV::libclamav_rust
             OpenSSL::SSL
             OpenSSL::Crypto

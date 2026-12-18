@@ -32,6 +32,7 @@ pub mod cvd;
 pub mod evidence;
 pub mod ffi_util;
 pub mod fmap;
+mod format_parsers;
 pub mod fuzzy_hash;
 pub mod logging;
 pub mod onenote;

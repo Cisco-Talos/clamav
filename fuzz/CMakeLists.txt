@@ -59,6 +59,17 @@ foreach(TARGET ${SCAN_TARGETS})
     set_target_properties(clamav_scanfile_${TARGET}_fuzzer PROPERTIES LINK_FLAGS "-fsanitize=fuzzer")
 endforeach()
 
+# Exercise the scanner-to-Rust archive path with format-preserving inputs.
+# CAB-SFX remains covered by the broader ARCHIVE target.
+foreach(TARGET CAB CHM)
+    add_executable(clamav_scanmap_${TARGET}_fuzzer)
+    target_sources(clamav_scanmap_${TARGET}_fuzzer
+        PRIVATE clamav_scanmap_fuzzer.cpp)
+    target_compile_definitions(clamav_scanmap_${TARGET}_fuzzer PRIVATE CLAMAV_FUZZ_${TARGET})
+    target_link_libraries(clamav_scanmap_${TARGET}_fuzzer ClamAV::libclamav)
+    set_target_properties(clamav_scanmap_${TARGET}_fuzzer PROPERTIES LINK_FLAGS "-fsanitize=fuzzer")
+endforeach()
+
 foreach(TARGET ${DBLOAD_TARGETS})
     add_executable(clamav_dbload_${TARGET}_fuzzer)
     target_sources(clamav_dbload_${TARGET}_fuzzer

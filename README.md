@@ -127,7 +127,9 @@ are licensed differently than ClamAV. These include:
 - pngcheck (png.c): MIT/X11-style license
 - getopt.c: MIT license
 - Curl: license inspired by MIT/X, but not identical
-- libmspack: LGPL license
+- CAB and CHM decoding uses `lzxd` and `flate2` (MIT or Apache 2.0),
+  `zlib-rs` (zlib), and `encoding_rs` (Apache 2.0 or MIT, with
+  BSD-3-Clause data).
 - UnRAR (libclamunrar): a non-free/restricted open source license
   - Note: The UnRAR license is incompatible with GPLv2 because it contains a
     clause that prohibits reverse engineering a RAR compression algorithm from

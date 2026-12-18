@@ -25,7 +25,6 @@ const LIB_ENV_LINK: &[&str] = &[
     "LIBXML2",
     "LIBCURL",
     "LIBJSONC",
-    "LIBCLAMMSPACK",
     "LIBCLAMUNRARIFACE",
     "LIBCLAMUNRAR",
     "LIBICONV",
@@ -38,7 +37,7 @@ const LIB_ENV_LINK_WINDOWS: &[&str] = &["LIBPTHREADW32", "LIBWIN32COMPAT"];
 const LIB_LINK_WINDOWS: &[&str] = &["wsock32", "ws2_32", "Shell32", "User32"];
 
 // Windows library names that must have the leading `lib` trimmed (if encountered)
-const WINDOWS_TRIM_LOCAL_LIB: &[&str] = &["libclamav", "libclammspack"];
+const WINDOWS_TRIM_LOCAL_LIB: &[&str] = &["libclamav"];
 
 // Generate bindings for these functions:
 const BINDGEN_FUNCTIONS: &[&str] = &[
@@ -81,11 +80,7 @@ const BINDGEN_HEADERS: &[&str] = &[
 ];
 
 // Find the required headers in these directories:
-const BINDGEN_INCLUDE_PATHS: &[&str] = &[
-    "-I../libclamav",
-    "-I../libclamunrar_iface",
-    "-I../libclammspack",
-];
+const BINDGEN_INCLUDE_PATHS: &[&str] = &["-I../libclamav", "-I../libclamunrar_iface"];
 
 // Write the bindings to this file:
 const BINDGEN_OUTPUT_FILE: &str = "src/sys.rs";
@@ -96,6 +91,11 @@ const C_HEADER_OUTPUT: &str = "clamav_rust.h";
 const ENV_PATTERNS: &[&str] = &["CARGO_", "RUST", "LIB"];
 
 fn main() -> Result<(), &'static str> {
+    println!("cargo:rustc-check-cfg=cfg(clamav_fuzzing)");
+    // The generated C declarations depend on Rust source and cbindgen config.
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=cbindgen.toml");
+
     // Dump the command line and interesting environment variables for diagnostic
     // purposes. These will end up in a 'stderr' file under the target directory,
     // in a ".../clamav_rust-<hex>" subdirectory

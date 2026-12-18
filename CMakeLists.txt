@@ -135,6 +135,11 @@ if(MAINTAINER_MODE)
     # TODO: Gperf required to generate JS-normalization code.
     # find_package(GPERF REQUIRED)
 endif()
+if(ENABLE_FUZZ)
+    # Preserve the production FFI panic boundary, but make a caught parser
+    # panic visible as a fuzz finding instead of a quiet format error.
+    string(APPEND RUSTFLAGS " --cfg clamav_fuzzing")
+endif()
 find_package(Rust REQUIRED)
 
 if(ENABLE_FUZZ)
@@ -1080,14 +1085,6 @@ if(ENABLE_UNRAR)
     add_subdirectory( libclamunrar )
 endif()
 add_subdirectory( libclamunrar_iface )
-
-if(NOT ENABLE_EXTERNAL_MSPACK)
-    add_subdirectory( libclammspack )
-    set(LIBMSPACK "ClamAV::libmspack")
-else()
-    find_package(MSPack REQUIRED)
-    set(LIBMSPACK "MSPack::mspack")
-endif()
 
 if(WIN32)
     add_subdirectory( win32/compat )

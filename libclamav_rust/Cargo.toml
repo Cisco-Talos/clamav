@@ -5,7 +5,9 @@ name = "clamav_rust"
 version = "0.0.1"
 
 [dependencies]
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+encoding_rs = "0.8"
+lzxd = "0.2.7"
 hex = "0.4"
 libc = "0.2"
 log = { version = "0.4", features = ["std"] }

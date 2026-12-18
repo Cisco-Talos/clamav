@@ -69,9 +69,6 @@ option(ENABLE_STRN_INTERNAL
 option(ENABLE_FUZZ
     "Build fuzz targets. Will enable ENABLE_STATIC_LIB for you.")
 
-option(ENABLE_EXTERNAL_MSPACK
-    "Use external mspack instead of internal libclammspack.")
-
 option(ENABLE_JSON_SHARED
     "Prefer linking with libjson-c shared library instead of static."
     ON)

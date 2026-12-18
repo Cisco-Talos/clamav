@@ -66,7 +66,7 @@
 #include "xlm_extract.h"
 #include "msexpand.h"
 #include "mbox.h"
-#include "libmspack.h"
+#include "microsoft_archive.h"
 #include "pe.h"
 #include "elf.h"
 #include "filetypes.h"

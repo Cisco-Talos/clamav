@@ -199,7 +199,6 @@ if(WIN32)
     else()
         file(TO_NATIVE_PATH $<TARGET_FILE:clamav>                               LIBCLAMAV)
     endif()
-    file(TO_NATIVE_PATH $<TARGET_FILE:${LIBMSPACK}>                             LIBCLAMMSPACK)
     file(TO_NATIVE_PATH $<TARGET_FILE:check_clamav>                             CHECK_CLAMAV)
     file(TO_NATIVE_PATH $<TARGET_FILE:check_xlm_scanmap>                        CHECK_XLM_SCANMAP)
     if(ENABLE_APP)
@@ -225,7 +224,7 @@ if(WIN32)
     # Convert the CVD_CERTS_DIR to a native path for Windows (replacing forward slashes with backslashes).
     file(TO_NATIVE_PATH ${CVD_CERTS_DIR} CVD_CERTS_DIR)
 else()
-    set(LD_LIBRARY_PATH     $<TARGET_FILE_DIR:ClamAV::libclamav>:$<TARGET_FILE_DIR:${LIBMSPACK}>:$ENV{LD_LIBRARY_PATH})
+    set(LD_LIBRARY_PATH     $<TARGET_FILE_DIR:ClamAV::libclamav>:$ENV{LD_LIBRARY_PATH})
     if(NOT ENABLE_LIBCLAMAV_ONLY)
         set(LD_LIBRARY_PATH $<TARGET_FILE_DIR:ClamAV::libfreshclam>:${LD_LIBRARY_PATH})
     endif()
@@ -263,7 +262,6 @@ else()
     else()
         set(LIBCLAMAV          $<TARGET_FILE:clamav>)
     endif()
-    set(LIBCLAMMSPACK          $<TARGET_FILE:${LIBMSPACK}>)
     set(CHECK_CLAMAV           $<TARGET_FILE:check_clamav>)
     set(CHECK_XLM_SCANMAP      $<TARGET_FILE:check_xlm_scanmap>)
     if(ENABLE_APP)
@@ -316,7 +314,6 @@ set(ENVIRONMENT
     LIBPTHREADW32=${LIBPTHREADW32}
     LIBWIN32COMPAT=${LIBWIN32COMPAT}
     LIBCLAMAV=${LIBCLAMAV}
-    LIBCLAMMSPACK=${LIBCLAMMSPACK}
     LIBCLAMUNRARIFACE=${LIBCLAMUNRARIFACE}
     LIBCLAMUNRAR=${LIBCLAMUNRAR}
     CHECK_CLAMAV=${CHECK_CLAMAV}
@@ -493,7 +490,7 @@ if(WIN32)
                 -P "${CMAKE_BINARY_DIR}/cmake_install.cmake"
                 DEPENDS
                     check_clamav check_clamd check_fpu_endian
-                    ClamAV::libclamav ClamAV::libfreshclam ClamAV::libunrar ClamAV::libunrar_iface ${LIBMSPACK}
+                    ClamAV::libclamav ClamAV::libfreshclam ClamAV::libunrar ClamAV::libunrar_iface
                     clambc clamd clamdscan clamdtop clamscan clamsubmit clamconf freshclam-bin sigtool
             )
         else()
@@ -505,7 +502,7 @@ if(WIN32)
                 -P "${CMAKE_BINARY_DIR}/cmake_install.cmake"
                 DEPENDS
                     check_clamav
-                    ClamAV::libclamav ClamAV::libfreshclam ClamAV::libunrar ClamAV::libunrar_iface ClamAV::libmspack
+                    ClamAV::libclamav ClamAV::libfreshclam ClamAV::libunrar ClamAV::libunrar_iface
             )
         endif()
     else()
@@ -558,9 +555,6 @@ if(WIN32)
                 # Collect our libs
                 file(COPY $<TARGET_FILE:ClamAV::libclamav> DESTINATION $<TARGET_FILE_DIR:check_clamav>)
                 file(COPY $<TARGET_FILE:ClamAV::libfreshclam> DESTINATION $<TARGET_FILE_DIR:check_clamav>)
-                if ($<TARGET_EXISTS:ClamAV::libmspack>)
-                    file(COPY $<TARGET_FILE:$<IF:$<TARGET_EXISTS:ClamAV::libmspack>,ClamAV::libmspack,check_clamav>> DESTINATION $<TARGET_FILE_DIR:check_clamav>)
-                endif()
                 if ($<TARGET_EXISTS:ClamAV::libunrar>)
                     file(COPY $<TARGET_FILE:$<IF:$<TARGET_EXISTS:ClamAV::libunrar>,ClamAV::libunrar,check_clamav>> DESTINATION $<TARGET_FILE_DIR:check_clamav>)
                 endif()
@@ -622,9 +616,6 @@ if(WIN32)
 
                 # Collect our libs
                 file(COPY $<TARGET_FILE:ClamAV::libclamav> DESTINATION $<TARGET_FILE_DIR:check_clamav>)
-                if ($<TARGET_EXISTS:ClamAV::libmspack>)
-                    file(COPY $<TARGET_FILE:$<IF:$<TARGET_EXISTS:ClamAV::libmspack>,ClamAV::libmspack,check_clamav>> DESTINATION $<TARGET_FILE_DIR:check_clamav>)
-                endif()
                 if ($<TARGET_EXISTS:ClamAV::libunrar>)
                     file(COPY $<TARGET_FILE:$<IF:$<TARGET_EXISTS:ClamAV::libunrar>,ClamAV::libunrar,check_clamav>> DESTINATION $<TARGET_FILE_DIR:check_clamav>)
                 endif()

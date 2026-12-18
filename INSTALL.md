@@ -43,7 +43,6 @@ configuration options.
     - [`libpcre2`](#libpcre2)
     - [`openssl` (`libcrypto`, `libssl`)](#openssl-libcrypto-libssl)
     - [`libjson-c`](#libjson-c)
-    - [`libmspack`](#libmspack)
     - [`iconv` (POSIX-only)](#iconv-posix-only)
     - [`pthreads-win32` (Windows-only)](#pthreads-win32-windows-only)
     - [`llvm` (optional, _see "Bytecode Runtime" section_)](#llvm-optional-see-bytecode-runtime-section)
@@ -119,11 +118,13 @@ libclamav requires these library dependencies:
 - `openssl`
 - `json-c`
 - `libjson-c` / `json-c`
-- `libmspack` (built-in by default, enable with `ENABLE_EXTERNAL_MSPACK=ON`)
 - `libiconv` (built-in to `libc` 99% of the time, not requires on Windows)
 - `pthreads` (provided by Linux/Unix; requires `pthreads-win32` on Windows)
 - `llvm` (optional, see: [Bytecode Runtime](#bytecode-runtime), below)
 - `libcheck` (default, disable with `ENABLE_TESTS=OFF`)
+
+ClamAV 1.6 uses built-in Rust CAB and CHM parsers. The
+`ENABLE_EXTERNAL_MSPACK` option available in earlier versions has been removed.
 
 #### libfreshclam dependencies
 
@@ -434,10 +435,6 @@ The following is a complete list of CMake options unique to configuring ClamAV:
 
   _Default: `OFF`_
 
-- `ENABLE_EXTERNAL_MSPACK`: Use external mspack instead of internal libclammspack.
-
-  _Default: `OFF`_
-
 - `ENABLE_JSON_SHARED`: Prefer linking with libjson-c shared library instead of
   static.
 
@@ -607,15 +604,6 @@ _Tip_: You're strongly encouraged to link with the a static json-c library.
 ```sh
   -D JSONC_INCLUDE_DIR="_path to json-c header directory_"
   -D JSONC_LIBRARY="_filepath of json-c library_"
-```
-
-### `libmspack`
-
-These options only apply if you use the `-D ENABLE_EXTERNAL_MSPACK=ON` option.
-
-```sh
-  -D MSPack_INCLUDE_DIR="_path to mspack header directory_"
-  -D MSPack_LIBRARY="_filepath of libmspack library_"
 ```
 
 ### `iconv` (POSIX-only)

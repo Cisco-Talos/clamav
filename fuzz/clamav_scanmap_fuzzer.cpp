@@ -37,6 +37,12 @@
 
 #include "clamav.h"
 
+#if defined(CLAMAV_FUZZ_CAB)
+static const uint8_t kArchiveMagic[] = {'M', 'S', 'C', 'F', 0, 0, 0, 0};
+#elif defined(CLAMAV_FUZZ_CHM)
+static const uint8_t kArchiveMagic[] = {'I', 'T', 'S', 'F'};
+#endif
+
 void clamav_message_callback(enum cl_msg severity, const char *fullmsg,
                              const char *msg, void *context)
 {
@@ -57,7 +63,7 @@ class ClamAVState
         memset(&scanopts, 0, sizeof(struct cl_scan_options));
 
         scanopts.parse |=
-#if defined(CLAMAV_FUZZ_ARCHIVE)
+#if defined(CLAMAV_FUZZ_ARCHIVE) || defined(CLAMAV_FUZZ_CAB) || defined(CLAMAV_FUZZ_CHM)
             CL_SCAN_PARSE_ARCHIVE;
 #elif defined(CLAMAV_FUZZ_MAIL)
             CL_SCAN_PARSE_MAIL;
@@ -99,10 +105,39 @@ class ClamAVState
 // that on each execution.
 ClamAVState kClamAVState;
 
+#if defined(CLAMAV_FUZZ_CAB) || defined(CLAMAV_FUZZ_CHM)
+extern "C" size_t LLVMFuzzerMutate(uint8_t *data, size_t size, size_t max_size);
+
+// Preserve the file type signature so mutations reach the archive parser.
+extern "C" size_t LLVMFuzzerCustomMutator(uint8_t *data, size_t size,
+                                         size_t max_size, unsigned int seed)
+{
+    (void)seed;
+    if (max_size < sizeof(kArchiveMagic)) {
+        return 0;
+    }
+    size = LLVMFuzzerMutate(data, size, max_size);
+    if (size < sizeof(kArchiveMagic)) {
+        size = sizeof(kArchiveMagic);
+    }
+    memcpy(data, kArchiveMagic, sizeof(kArchiveMagic));
+    return size;
+}
+#endif
+
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
+#if defined(CLAMAV_FUZZ_CAB) || defined(CLAMAV_FUZZ_CHM)
+    if (size < sizeof(kArchiveMagic) ||
+        memcmp(data, kArchiveMagic, sizeof(kArchiveMagic)) != 0) {
+        return 0;
+    }
+#endif
 
     cl_fmap_t *clamav_data = cl_fmap_open_memory(data, size);
+    if (clamav_data == nullptr) {
+        return 0;
+    }
 
     const char *virus_name = nullptr;
     unsigned long scanned  = 0;
