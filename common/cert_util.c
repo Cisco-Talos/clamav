@@ -618,7 +618,7 @@ void cert_store_export_certs(X509_STORE *store, X509 *additional_ca_cert)
         }
 
         /* On Linux, system certificates are loaded by OpenSSL */
-#if defined(_WIN32) || defined(DARWIN)
+#if defined(_WIN32) || defined(C_DARWIN)
         cert_fill_X509_store(store,
                              cert_store->system_certs.certificates,
                              cert_store->system_certs.count);
