@@ -21,14 +21,20 @@
  */
 
 use std::{
+    collections::HashSet,
     convert::TryInto,
-    mem, panic,
+    io::Read,
+    mem,
+    ops::Range,
+    panic,
     path::{Path, PathBuf},
 };
 
 use hex_literal::hex;
 use log::{debug, error};
 use onenote_parser;
+use onenote_parser::contents::FileDataStatus;
+use typed_path::TypedPath;
 
 /// Error enumerates all possible errors returned by this library.
 #[derive(thiserror::Error, Debug)]
@@ -77,6 +83,8 @@ pub struct ExtractedFile {
 #[derive(Default)]
 pub struct OneNote<'a> {
     embedded_files: Vec<ExtractedFile>,
+    unparsed_file_ranges: Vec<Range<usize>>,
+    unparsed_file_source: Option<&'a [u8]>,
     remaining_vec: Option<Vec<u8>>,
     remaining: Option<&'a [u8]>,
 }
@@ -98,6 +106,46 @@ const FILE_DATA_STORE_OBJECT: &[u8] = &hex!("e716e3bd65261145a4c48d4d0b7a9eac");
 // Hex sequence identifying the start of a OneNote file.
 const ONE_MAGIC: &[u8] = &hex!("e4525c7b8cd8a74daeb15378d02996d3");
 
+/// Locate a complete file-data payload without trusting its declared length.
+fn data_store_range(data: &[u8], object_start: usize) -> Option<Range<usize>> {
+    let length_start = object_start.checked_add(FILE_DATA_STORE_OBJECT.len())?;
+    let length_end = length_start.checked_add(8)?;
+    let length_bytes: [u8; 8] = data.get(length_start..length_end)?.try_into().ok()?;
+    let data_length: usize = u64::from_le_bytes(length_bytes).try_into().ok()?;
+    let data_start = object_start.checked_add(SIZE_OF_FILE_DATA_HEADER)?;
+    let data_end = data_start.checked_add(data_length)?;
+    data.get(data_start..data_end)?;
+    Some(data_start..data_end)
+}
+
+/// Find raw file data that the structured parser did not already extract.
+/// Store only ranges so the additional files are copied one at a time for scanning.
+fn unparsed_file_ranges(data: &[u8], parsed_files: &[ExtractedFile]) -> Vec<Range<usize>> {
+    let parsed_data: HashSet<&[u8]> = parsed_files
+        .iter()
+        .map(|file| file.data.as_slice())
+        .collect();
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+
+    while let Some(relative) = find_bytes(&data[cursor..], FILE_DATA_STORE_OBJECT) {
+        let object_start = cursor + relative;
+        let next_search = object_start + FILE_DATA_STORE_OBJECT.len();
+        let Some(range) = data_store_range(data, object_start) else {
+            cursor = next_search;
+            continue;
+        };
+
+        if !parsed_data.contains(&data[range.clone()]) {
+            ranges.push(range.clone());
+        }
+        cursor = range.end.max(next_search);
+    }
+
+    ranges.reverse();
+    ranges
+}
+
 impl<'a> OneNote<'a> {
     /// Open a OneNote document given a slice bytes.
     pub fn from_bytes(data: &'a [u8], filename: &Path) -> Result<OneNote<'a>, Error> {
@@ -108,9 +156,13 @@ impl<'a> OneNote<'a> {
 
         fn parse_section_buffer(data: &[u8], filename: &Path) -> Result<Vec<ExtractedFile>, Error> {
             let mut embedded_files: Vec<ExtractedFile> = vec![];
-            let mut parser = onenote_parser::Parser::new();
+            let mut read_failed = false;
+            let section_size = data.len() as u64;
+            let parser = onenote_parser::Parser::new();
 
-            if let Ok(section) = parser.parse_section_buffer(data, filename) {
+            if let Ok(section) = parser
+                .parse_section_buffer(data, TypedPath::derive(filename.to_string_lossy().as_ref()))
+            {
                 // file appears to be OneStore 2.8 `.one` file.
                 section.page_series().iter().for_each(|page_series| {
                     page_series.pages().iter().for_each(|page| {
@@ -120,7 +172,26 @@ impl<'a> OneNote<'a> {
                                     outline_item.element().iter().for_each(|&outline_element| {
                                         outline_element.contents().iter().for_each(|content| {
                                             if let Some(embedded_file) = content.embedded_file() {
-                                                let data = embedded_file.data();
+                                                if embedded_file.data_status() != FileDataStatus::Available {
+                                                    return;
+                                                }
+                                                let expected_size = embedded_file.size();
+                                                // An attachment cannot contain more source bytes than the section.
+                                                if expected_size > section_size {
+                                                    read_failed = true;
+                                                    return;
+                                                }
+                                                let mut data = Vec::new();
+                                                if let Err(err) = embedded_file.read().take(expected_size.saturating_add(1)).read_to_end(&mut data) {
+                                                    error!("Failed to read OneNote attachment: {err}");
+                                                    read_failed = true;
+                                                    return;
+                                                }
+                                                if data.len() as u64 != expected_size {
+                                                    error!("OneNote attachment length did not match its declared size");
+                                                    read_failed = true;
+                                                    return;
+                                                }
                                                 let name = embedded_file.filename();
 
                                                 // If name is empty, set to None.
@@ -134,7 +205,7 @@ impl<'a> OneNote<'a> {
 
                                                 embedded_files.push(ExtractedFile {
                                                     name,
-                                                    data: data.to_vec(),
+                                                    data,
                                                 });
                                             }
                                         });
@@ -144,6 +215,9 @@ impl<'a> OneNote<'a> {
                         });
                     });
                 });
+                if read_failed {
+                    return Err(Error::Parse);
+                }
             } else {
                 return Err(Error::Parse);
             }
@@ -162,8 +236,13 @@ impl<'a> OneNote<'a> {
 
         if let Ok(embedded_files) = result {
             // Successfully parsed the OneNote file with the onenote_parser crate.
+            // The parser's semantic tree may omit image icons and unreferenced
+            // data-store objects. The old raw scanner covered those objects.
+            let unparsed_file_ranges = unparsed_file_ranges(data, &embedded_files);
             Ok(OneNote {
                 embedded_files,
+                unparsed_file_ranges,
+                unparsed_file_source: Some(data),
                 ..Default::default()
             })
         } else {
@@ -201,18 +280,9 @@ impl<'a> OneNote<'a> {
                 return None;
             };
 
-            let data_length = if let Some(x) = remaining.get(16..20) {
-                u32::from_le_bytes(x.try_into().unwrap()) as u64
-            } else {
-                return None;
-            };
-
-            let data: &[u8] = remaining
-                .get(SIZE_OF_FILE_DATA_HEADER..SIZE_OF_FILE_DATA_HEADER + data_length as usize)?;
-
-            file_data = Some(data.to_vec());
-
-            Some(&remaining[SIZE_OF_FILE_DATA_HEADER + (data_length as usize)..remaining.len()])
+            let range = data_store_range(remaining, 0)?;
+            file_data = Some(remaining.get(range.clone())?.to_vec());
+            remaining.get(range.end..)
         } else {
             None
         };
@@ -237,20 +307,9 @@ impl<'a> OneNote<'a> {
                 return None;
             };
 
-            let data_length = if let Some(x) = remaining.get(16..20) {
-                u32::from_le_bytes(x.try_into().unwrap()) as u64
-            } else {
-                return None;
-            };
-
-            let data: &[u8] = remaining
-                .get(SIZE_OF_FILE_DATA_HEADER..SIZE_OF_FILE_DATA_HEADER + data_length as usize)?;
-
-            file_data = Some(data.to_vec());
-
-            Some(Vec::from(
-                &remaining[SIZE_OF_FILE_DATA_HEADER + (data_length as usize)..remaining.len()],
-            ))
+            let range = data_store_range(remaining, 0)?;
+            file_data = Some(remaining.get(range.clone())?.to_vec());
+            Some(Vec::from(remaining.get(range.end..)?))
         } else {
             None
         };
@@ -278,8 +337,60 @@ impl<'a> Iterator for OneNote<'a> {
         } else if !self.embedded_files.is_empty() {
             // Data stored in a Vec.
             self.next_file_parser()
+        } else if let Some(range) = self.unparsed_file_ranges.pop() {
+            let data = self.unparsed_file_source?.get(range)?.to_vec();
+            Some(ExtractedFile { data, name: None })
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        data_store_range, unparsed_file_ranges, ExtractedFile, OneNote, FILE_DATA_STORE_OBJECT,
+        SIZE_OF_FILE_DATA_HEADER,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn extracts_attachment_from_desktop_onenote_section() {
+        let section = include_bytes!("../../unit_tests/input/onenote/2016-with-file-data.one");
+        let files: Vec<_> = OneNote::from_bytes(section, Path::new("2016-with-file-data.one"))
+            .unwrap()
+            .collect();
+
+        assert_eq!(files.len(), 2);
+        let attachment = files
+            .iter()
+            .find(|file| file.name.as_deref() == Some("testing.docx"))
+            .unwrap();
+        assert!(attachment.data.starts_with(b"PK\x03\x04"));
+        let icon = files.iter().find(|file| file.name.is_none()).unwrap();
+        assert_eq!(icon.data.len(), 718);
+        assert!(icon.data.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn raw_data_store_ranges_reject_oversized_lengths_and_skip_parsed_data() {
+        let mut section = vec![0u8; SIZE_OF_FILE_DATA_HEADER + 3];
+        section[..FILE_DATA_STORE_OBJECT.len()].copy_from_slice(FILE_DATA_STORE_OBJECT);
+        section[16..24].copy_from_slice(&3u64.to_le_bytes());
+        section[SIZE_OF_FILE_DATA_HEADER..].copy_from_slice(b"ABC");
+
+        let range = data_store_range(&section, 0).unwrap();
+        assert_eq!(&section[range.clone()], b"ABC");
+        assert_eq!(unparsed_file_ranges(&section, &[]), vec![range]);
+
+        let parsed_file = ExtractedFile {
+            name: Some("a.txt".into()),
+            data: b"ABC".to_vec(),
+        };
+        assert!(unparsed_file_ranges(&section, &[parsed_file]).is_empty());
+
+        section[16..24].copy_from_slice(&(u32::MAX as u64 + 4).to_le_bytes());
+        assert!(data_store_range(&section, 0).is_none());
+        assert!(unparsed_file_ranges(&section, &[]).is_empty());
     }
 }
