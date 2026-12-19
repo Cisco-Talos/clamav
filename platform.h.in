@@ -1,6 +1,11 @@
 #ifndef __PLATFORM_H
 #define __PLATFORM_H
 
+#include <limits.h>
+#if !defined(LLONG_MAX) && defined(__LONG_LONG_MAX__)
+#define LLONG_MAX __LONG_LONG_MAX__
+#endif
+
 #ifdef _WIN32
 #include <winsock2.h>
 #include <windows.h>
