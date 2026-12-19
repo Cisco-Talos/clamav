@@ -589,6 +589,42 @@ START_TEST(test_cl_load)
 }
 END_TEST
 
+/* Skips every logical signature, bytecode triggers included. */
+static int skip_logical_signatures(const char *type, const char *name, unsigned int custom, void *context)
+{
+    UNUSEDPARAM(name);
+    UNUSEDPARAM(custom);
+    UNUSEDPARAM(context);
+    return 0 == strcmp(type, "ldb");
+}
+
+/* A bytecode whose trigger the sigload callback skips is skipped along with it. */
+START_TEST(test_cl_load_sigload_skips_bytecode_trigger)
+{
+    cl_error_t ret;
+    struct cl_engine *engine;
+    unsigned int sigs = 0;
+    const char *testfile;
+
+    ret = cl_init(CL_INIT_DEFAULT);
+    ck_assert_msg(ret == CL_SUCCESS, "cl_init failed: %s", cl_strerror(ret));
+
+    engine = cl_engine_new();
+    ck_assert_msg(engine != NULL, "cl_engine_new failed");
+    cl_engine_set_clcb_sigload(engine, skip_logical_signatures, NULL);
+
+    testfile = SRCDIR PATHSEP "input" PATHSEP "bytecode_sigs" PATHSEP "Clamav-Unit-Test-Signature.cbc";
+    ret      = cl_load(testfile, engine, &sigs, CL_DB_BYTECODE | CL_DB_BYTECODE_UNSIGNED);
+    ck_assert_msg(ret == CL_SUCCESS, "cl_load failed for: %s -- %s", testfile, cl_strerror(ret));
+    ck_assert_msg(sigs == 0, "expected no signatures, loaded %u", sigs);
+
+    ret = cl_engine_compile(engine);
+    ck_assert_msg(ret == CL_SUCCESS, "cl_engine_compile failed: %s", cl_strerror(ret));
+
+    cl_engine_free(engine);
+}
+END_TEST
+
 /* cl_error_t cl_cvdverify_ex(const char *file, const char *certs_directory, uint32_t dboptions) */
 START_TEST(test_cl_cvdverify)
 {
@@ -1625,6 +1661,7 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_cl, test_cl_cvdhead);
     tcase_add_test(tc_cl, test_cl_cvdparse);
     tcase_add_test(tc_cl, test_cl_load);
+    tcase_add_test(tc_cl, test_cl_load_sigload_skips_bytecode_trigger);
     tcase_add_test(tc_cl, test_cl_cvdverify);
     tcase_add_test(tc_cl, test_cl_statinidir);
     tcase_add_test(tc_cl, test_cl_statchkdir);
