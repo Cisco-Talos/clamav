@@ -134,6 +134,13 @@ struct cli_ac_lsig {
 
 typedef void *fuzzyhashmap_t;
 
+/* Keep pooled matchers and PCRE records at upstream allocation sizes.
+ * Native tie-breaks depend on the allocation order of pooled patterns. */
+struct cli_matcher_extra {
+    size_t trans_capacity;
+    struct cli_ac_guard_group *literal_guard_groups;
+};
+
 struct cli_matcher {
     unsigned int type;
 
@@ -160,6 +167,7 @@ struct cli_matcher {
 
     uint16_t maxpatlen;
     uint8_t ac_only;
+    bool literal_group_trace;
 
     /* Perl-Compiled Regular Expressions */
     uint32_t pcre_metas;
@@ -179,7 +187,7 @@ struct cli_matcher {
     /*Store pointers to malloced trans values so that they can be more easily freed*/
     struct cli_ac_node ***trans_array;
     size_t trans_cnt;
-    size_t trans_capacity;
+    struct cli_matcher_extra *extra;
 
 #ifdef USE_MPOOL
     mpool_t *mempool;
@@ -187,6 +195,9 @@ struct cli_matcher {
     void *_padding_mempool;
 #endif
 };
+
+struct cli_matcher_extra *cli_matcher_extra_ensure(struct cli_matcher *root);
+void cli_matcher_extra_release(struct cli_matcher *root);
 
 struct cli_cdb {
     char *virname;           /* virus name */

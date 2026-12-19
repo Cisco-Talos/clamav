@@ -1108,6 +1108,17 @@ pub union cli_ac_lsig__bindgen_ty_1 {
 pub type fuzzyhashmap_t = *mut ::std::os::raw::c_void;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct cli_ac_guard_group {
+    _unused: [u8; 0],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cli_matcher_extra {
+    pub trans_capacity: usize,
+    pub literal_guard_groups: *mut cli_ac_guard_group,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct cli_matcher {
     pub type_: ::std::os::raw::c_uint,
     pub bm_shift: *mut u8,
@@ -1139,6 +1150,7 @@ pub struct cli_matcher {
     pub filter: *mut filter,
     pub maxpatlen: u16,
     pub ac_only: u8,
+    pub literal_group_trace: bool,
     pub pcre_metas: u32,
     pub pcre_metatable: *mut *mut cli_pcre_meta,
     pub pcre_reloff_num: u32,
@@ -1149,7 +1161,7 @@ pub struct cli_matcher {
     pub linked_bcs: u32,
     pub trans_array: *mut *mut *mut cli_ac_node,
     pub trans_cnt: usize,
-    pub trans_capacity: usize,
+    pub extra: *mut cli_matcher_extra,
     pub mempool: *mut mpool_t,
 }
 #[repr(C)]
