@@ -1740,6 +1740,19 @@ START_TEST(test_cli_readint32)
 }
 END_TEST
 
+START_TEST(test_cli_readint_high_bit)
+{
+    uint8_t high_bit32[5] = {0};
+    uint8_t high_bit64[9] = {0};
+
+    high_bit32[4] = 0x80;
+    high_bit64[8] = 0x80;
+
+    ck_assert_msg(cli_readint32(high_bit32 + 1) == INT32_MIN, "32-bit read must preserve the high bit");
+    ck_assert_msg(cli_readint64(high_bit64 + 1) == INT64_MIN, "64-bit read must preserve the high bit");
+}
+END_TEST
+
 /* test writing with different alignments, _i is parameter from tcase_add_loop_test */
 START_TEST(test_cli_writeint32)
 {
@@ -2374,6 +2387,7 @@ static Suite *test_cli_suite(void)
     suite_add_tcase(s, tc_cli_others);
     tcase_add_checked_fixture(tc_cli_others, data_setup, data_teardown);
     tcase_add_loop_test(tc_cli_others, test_cli_readint32, 0, 16);
+    tcase_add_test(tc_cli_others, test_cli_readint_high_bit);
     tcase_add_loop_test(tc_cli_others, test_cli_readint16, 0, 16);
     tcase_add_loop_test(tc_cli_others, test_cli_writeint32, 0, 16);
 
