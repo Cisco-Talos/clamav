@@ -250,20 +250,19 @@ def add_rust(out, reports):
 
 def add_native(out, native_paths, mussels_path, link_maps):
     sbom, packages = dep_document(mussels_path)
-    bundle = Path(mussels_path).absolute().parent
-    root = bundle.resolve()
+    root = Path(mussels_path).parent.resolve()
     manifest = read_json(root / "sbom.native.json")
     if manifest["sbomSha256"] != digest(mussels_path):
         raise ValueError("Mussels SBOM and native file manifest do not match")
     records = manifest["files"]
-    # Static archives used by another archive may not appear among the direct
-    # CMake targets. Match their absolute paths in the release link maps.
+    # Check the actual archive members from the GNU and Apple link maps.
+    # Match by basename first so a library from a stale bundle is rejected.
+    archive_names = {Path(path).name for path in records if path.endswith(".a")}
     for link_map in link_maps:
         contents = Path(link_map).read_text(encoding="utf-8", errors="replace")
+        archives = re.findall(r"^(?:\[\s*\d+\][ \t]+|[ \t]*)(/[^\n]*?\.a)\(", contents, re.MULTILINE)
         native_paths.extend(
-            str(root / path) for path in records
-            if any(re.search(re.escape(str(directory / path)) + r"(?=[\s(]|$)", contents)
-                   for directory in {bundle, root})
+            path for path in archives if Path(path).name in archive_names
         )
     selected = set()
     for path in native_paths:
@@ -328,7 +327,10 @@ def compose(args):
 
 
 def source_archive(args):
-    out = document(args.release, "source")
+    release = re.fullmatch(r"clamav-(.+)\.tar\.gz", Path(args.archive).name)
+    if not release:
+        raise ValueError(f"Expected a ClamAV source tarball, got {args.archive}")
+    out = document(release[1], "source")
     metadata = read_json(args.metadata)
     crates = defaultdict(list)
     for pkg in metadata["packages"]:
@@ -469,7 +471,6 @@ def main():
     source = commands.add_parser("source")
     source.add_argument("archive")
     source.add_argument("metadata")
-    source.add_argument("release")
     bind = commands.add_parser("bind")
     bind.add_argument("sbom")
     bind.add_argument("artifacts", nargs="+")

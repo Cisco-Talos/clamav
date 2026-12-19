@@ -123,7 +123,7 @@ pipeline {
                                     sh '''
                                         (cd .. && cargo metadata --locked --offline --format-version=1) > cargo-metadata.json
                                         for archive in clamav-"$CLAMAV_RELEASE"*.tar.gz; do
-                                            python3 ../cmake/sbom.py source "$archive" cargo-metadata.json "$CLAMAV_RELEASE"
+                                            python3 ../cmake/sbom.py source "$archive" cargo-metadata.json
                                         done
                                     '''
                                 }

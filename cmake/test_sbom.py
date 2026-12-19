@@ -55,6 +55,9 @@ class ReleaseSbomTests(unittest.TestCase):
         library.write_bytes(b"substituted archive")
         with self.assertRaisesRegex(ValueError, "mismatched"):
             sbom.add_native(release, [], inventory_path, [link_map])
+        link_map.write_text("[ 10] /different/host-static/libz.a(example.o)\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Expected a library from the Mussels bundle"):
+            sbom.add_native(release, [], inventory_path, [link_map])
 
 
 if __name__ == "__main__":
