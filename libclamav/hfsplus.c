@@ -1381,14 +1381,10 @@ static cl_error_t hfsplus_walk_catalog(cli_ctx *ctx, hfsPlusVolumeHeader *volHea
                                 streamInitialized = 1;
 
                                 z_ret = inflate(&stream, Z_NO_FLUSH);
-                                if (z_ret != Z_OK && z_ret != Z_STREAM_END) {
-                                    cli_dbgmsg("hfsplus_walk_catalog: inflateSync failed to extract compressed stream (%d)\n", z_ret);
-                                    if (streamInitialized) {
-                                        (void)inflateEnd(&stream);
-                                        streamInitialized = 0;
-                                    }
+                                if (z_ret != Z_STREAM_END || stream.total_out != header.fileSize) {
+                                    cli_dbgmsg("hfsplus_walk_catalog: Failed to extract the complete compressed stream: expected %" PRIu64 " bytes, got %" PRIu64 " (%d)\n",
+                                               header.fileSize, (uint64_t)stream.total_out, z_ret);
                                     status = CL_EFORMAT;
-                                    goto done;
                                 }
 
                                 if (streamInitialized) {
@@ -1397,6 +1393,10 @@ static cl_error_t hfsplus_walk_catalog(cli_ctx *ctx, hfsPlusVolumeHeader *volHea
                                     if (z_ret == Z_STREAM_ERROR) {
                                         cli_dbgmsg("hfsplus_walk_catalog: inflateEnd failed (%d)\n", z_ret);
                                     }
+                                }
+
+                                if (status != CL_SUCCESS) {
+                                    goto done;
                                 }
 
                                 written = cli_writen(ofd, uncompressed, header.fileSize);
