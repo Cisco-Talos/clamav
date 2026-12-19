@@ -248,6 +248,16 @@ static size_t pdf_decodestream_internal(
                 *status = CL_EPARSE;
                 goto done;
             }
+            if (0 == obj->numfilters) {
+                /*
+                 * The forced decryption above produced plaintext, but it is
+                 * normally the filter loop below that marks the stream as
+                 * decoded. With no filters that loop never runs, so the
+                 * decrypted buffer would be discarded and pdf_decodestream()
+                 * would fall back to scanning the raw stream, i.e. ciphertext.
+                 */
+                token->success++;
+            }
         }
     }
 
