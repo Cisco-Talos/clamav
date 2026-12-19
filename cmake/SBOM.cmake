@@ -59,13 +59,23 @@ function(clamav_install_sbom)
         if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
             foreach(target clamav freshclam freshclam-bin clamdtop clamscan clamsubmit)
                 if(TARGET ${target})
-                    set(map "${CMAKE_CURRENT_BINARY_DIR}/sbom/${target}-$<CONFIG>.map")
-                    if(APPLE)
-                        target_link_options(${target} PRIVATE "LINKER:-map,${map}")
+                    set(map_base "${CMAKE_CURRENT_BINARY_DIR}/sbom/${target}-$<CONFIG>")
+                    if(APPLE AND CMAKE_GENERATOR STREQUAL "Xcode" AND CMAKE_OSX_ARCHITECTURES)
+                        set_target_properties(${target} PROPERTIES
+                            XCODE_ATTRIBUTE_LD_GENERATE_MAP_FILE YES
+                            XCODE_ATTRIBUTE_LD_MAP_FILE_PATH "${map_base}-$(CURRENT_ARCH).map")
+                        foreach(arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+                            list(APPEND map_paths "${map_base}-${arch}.map")
+                        endforeach()
                     else()
-                        target_link_options(${target} PRIVATE "LINKER:-Map,${map}")
+                        set(map "${map_base}.map")
+                        if(APPLE)
+                            target_link_options(${target} PRIVATE "LINKER:-map,${map}")
+                        else()
+                            target_link_options(${target} PRIVATE "LINKER:-Map,${map}")
+                        endif()
+                        list(APPEND map_paths "${map}")
                     endif()
-                    list(APPEND map_paths "${map}")
                     list(APPEND sbom_targets ${target})
                 endif()
             endforeach()
@@ -92,10 +102,14 @@ function(clamav_install_sbom)
             endif()
         endif()
     endif()
+    set(architecture "${CMAKE_SYSTEM_PROCESSOR}")
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        string(JOIN "+" architecture ${CMAKE_OSX_ARCHITECTURES})
+    endif()
     add_custom_target(clamav_sbom ALL
         COMMAND "${CLAMAV_SBOM_PYTHON}" "${CLAMAV_SBOM_SCRIPT}" compose
             --release "${PROJECT_VERSION}${VERSION_SUFFIX}"
-            --context "${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}-$<CONFIG>"
+            --context "${CMAKE_SYSTEM_NAME}-${architecture}-$<CONFIG>"
             --selection "${selection}" ${mussels_args} --rust ${rust_reports}
             --output "${directory}/sbom.spdx.json"
         DEPENDS ${sbom_targets}
