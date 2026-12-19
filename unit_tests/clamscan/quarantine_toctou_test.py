@@ -48,19 +48,6 @@ class TC(testcase.TestCase):
         )
 
     @staticmethod
-    def _write_padding_hdb(sig_path: Path, count: int):
-        with sig_path.open('w') as handle:
-            for i in range(count):
-                pad = 'padding-entry-{:05d}'.format(i).encode('utf-8')
-                handle.write(
-                    '{}:{}:Padding-{:05d}\n'.format(
-                        hashlib.sha256(pad).hexdigest(),
-                        len(pad),
-                        i,
-                    )
-                )
-
-    @staticmethod
     def _watch_debug_output(stream, milestone_lines, matched_event, collected_lines):
         try:
             for line in iter(stream.readline, ''):
@@ -72,15 +59,6 @@ class TC(testcase.TestCase):
                             break
         finally:
             stream.close()
-
-    @staticmethod
-    def _quarantine_lock_exists(quarantine_dir: Path):
-        try:
-            return any(entry.name.startswith('.clamav-quarantine-lock.') for entry in quarantine_dir.iterdir())
-        except FileNotFoundError:
-            return False
-        except NotADirectoryError:
-            return False
 
     @staticmethod
     def _can_create_directory_symlink(parent_dir: Path):
@@ -204,9 +182,6 @@ class TC(testcase.TestCase):
         payload_path.write_bytes(payload)
 
         self._write_hdb_signature(db_dir / 'trigger.hdb', payload, 'CLAM-2959-TOCTOU')
-        # Pad the database a bit so we have a more reliable window to replace the
-        # quarantine directory after argument setup but before the copy/move action.
-        self._write_padding_hdb(db_dir / 'padding.hdb', 500000)
 
         parent_dir = TC.path_tmp / ('srv-{}'.format(action_mode))
         parent_dir.mkdir()
@@ -230,84 +205,65 @@ class TC(testcase.TestCase):
                 '-d',
                 str(db_dir),
                 '--{}={}'.format(action_mode, quarantine_dir),
+                '-',
                 str(scan_dir),
             ]
         )
-
-        milestone_lines = ['{} loaded'.format(db_dir / 'trigger.hdb')]
-        if operating_system == 'windows':
-            milestone_lines.append('{} loaded'.format(str(db_dir / 'trigger.hdb')).replace('/', '\\'))
 
         self.log.info('Starting clamscan command: %s', ' '.join(command))
         proc = subprocess.Popen(
             command,
             cwd=str(TC.path_tmp),
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             universal_newlines=True,
-            preexec_fn=os.setsid if operating_system != 'windows' else None,
         )
         output_lines = []
         saw_db_load_event = threading.Event()
         output_thread = threading.Thread(
             target=self._watch_debug_output,
-            args=(proc.stdout, milestone_lines, saw_db_load_event, output_lines),
+            args=(proc.stdout, ('trigger.hdb loaded',), saw_db_load_event, output_lines),
             daemon=True,
         )
         output_thread.start()
 
         try:
-            swapped = False
-            replacement_blocked = False
-            saw_setup_event = False
-            deadline = time.time() + 10
-
-            while time.time() < deadline and proc.poll() is None:
-                if operating_system == 'windows':
-                    saw_setup_event = saw_db_load_event.is_set()
-                else:
-                    # POSIX action setup creates this lock in the validated
-                    # destination. Watching the filesystem avoids depending on
-                    # debug stdout timing, which is fragile under Valgrind.
-                    saw_setup_event = self._quarantine_lock_exists(quarantine_dir)
-
-                if not saw_setup_event:
-                    time.sleep(0.01)
-                    continue
-
-                try:
-                    quarantine_dir.rmdir()
-                    self._create_directory_redirect(quarantine_dir, redirect_dir)
-                    swapped = True
-                    self.log.info('Replaced quarantine directory with symlink to %s', redirect_dir)
+            # Clamscan opens the quarantine directory before loading signatures.
+            # Its first scan target ("-") waits for EOF on stdin, so we can try
+            # the replacement after setup and before the infected file is scanned.
+            deadline = time.monotonic() + 60
+            while proc.poll() is None and time.monotonic() < deadline:
+                if saw_db_load_event.wait(timeout=0.05):
                     break
-                except FileNotFoundError:
-                    pass
-                except OSError as err:
-                    if err.errno == errno.ENOTEMPTY:
-                        replacement_blocked = True
-                        self.log.info('Quarantine directory replacement was blocked while clamscan was running.')
-                        break
-                    time.sleep(0.01)
+            self.assertTrue(saw_db_load_event.is_set(), 'Failed to observe clamscan setup before attempting the directory replacement.')
+            self.assertIsNone(proc.poll(), 'Clamscan exited before the quarantine directory replacement attempt.')
 
+            try:
+                quarantine_dir.rmdir()
+            except OSError as err:
+                if err.errno != errno.ENOTEMPTY:
+                    raise
+                self.log.info('Quarantine directory replacement was blocked while clamscan was running.')
+            else:
+                self._create_directory_redirect(quarantine_dir, redirect_dir)
+                self.log.info('Replaced quarantine directory with symlink to %s', redirect_dir)
+
+            proc.stdin.close()
             proc.wait(timeout=60)
         finally:
             if proc.poll() is None:
-                proc.terminate()
+                proc.kill()
                 proc.wait(timeout=10)
+            proc.stdin.close()
             output_thread.join(timeout=10)
-
-        stdout = ''.join(output_lines)
-        self.log.info('clamscan stdout:\n%s', stdout)
+            stdout = ''.join(output_lines)
+            self.log.info('clamscan stdout:\n%s', stdout)
 
         return {
             'payload_path': payload_path,
             'quarantine_dir': quarantine_dir,
             'redirect_dir': redirect_dir,
-            'saw_setup_event': saw_setup_event,
-            'saw_db_load_event': saw_db_load_event,
-            'swapped': swapped,
-            'replacement_blocked': replacement_blocked,
             'returncode': proc.returncode,
             'stdout': stdout,
         }
@@ -628,8 +584,6 @@ class TC(testcase.TestCase):
         redirect_dir = result['redirect_dir']
         stdout = result['stdout']
 
-        assert result['saw_setup_event'], 'Failed to observe clamscan setup before attempting the directory replacement.'
-        assert (result['swapped'] or result['replacement_blocked']), 'Failed to replace or pin the quarantine directory during the test window.'
         assert result['returncode'] == 1, 'Expected a virus-found exit code from clamscan.'
 
         redirected_payload = redirect_dir / payload_path.name
@@ -665,8 +619,6 @@ class TC(testcase.TestCase):
         redirect_dir = result['redirect_dir']
         stdout = result['stdout']
 
-        assert result['saw_setup_event'], 'Failed to observe clamscan setup before attempting the directory replacement.'
-        assert (result['swapped'] or result['replacement_blocked']), 'Failed to replace or pin the quarantine directory during the test window.'
         assert result['returncode'] == 1, 'Expected a virus-found exit code from clamscan.'
 
         redirected_payload = redirect_dir / payload_path.name
