@@ -18,6 +18,9 @@
 //! Decode buffers and rebuilt output are capped. The imperfect rebuild behavior
 //! is intentional compatibility with `ClamAV`'s scanner-oriented `PESpin` path.
 
+#[cfg(test)]
+use super::super::UNLIMITED_UNPACK;
+use super::super::UnpackLimit;
 use super::fsg;
 
 use crate::format_parsers::executable::{
@@ -41,6 +44,7 @@ struct SpinDecoded {
 pub(crate) fn unpack_pe(
     bytes: &[u8],
     analysis: &PeAnalysis,
+    limit: &UnpackLimit<'_>,
 ) -> Result<PESpinUnpacked, &'static str> {
     if analysis.is_64bit {
         return Err("pespin_pe64_not_supported_by_clamav");
@@ -68,11 +72,12 @@ pub(crate) fn unpack_pe(
     if ep.get(4..14) != Some(&[0xe8, 0, 0, 0, 0, 0x8b, 0x1c, 0x24, 0x83, 0xc3]) {
         return Err("pespin_stub_not_recognized");
     }
-    let decoded = unspin(bytes, &analysis.sections, last_index, ep_rva)?;
+    let decoded = unspin(bytes, &analysis.sections, last_index, ep_rva, limit)?;
     let bytes = rebuild::rebuild_pe_from_sections(
         &decoded.bytes,
         &decoded.sections,
         RebuildOptions::pe32(0x0040_0000, 0x1000),
+        limit,
     )?;
     Ok(UnpackedArtifact {
         bytes,
@@ -90,11 +95,13 @@ fn unspin(
     sections: &[PeSection],
     spin_index: usize,
     nep: u32,
+    limit: &UnpackLimit<'_>,
 ) -> Result<SpinDecoded, &'static str> {
     let spin_section = &sections[spin_index];
     if bytes.len() > MAX_PESPIN_IMAGE_BYTES {
         return Err("pespin_image_size_limit_exceeded");
     }
+    limit(u64::from(spin_section.raw_size))?;
     let mut spinned = section_bytes(bytes, spin_section)
         .ok_or("pespin_spin_section_range_invalid")?
         .to_vec();
@@ -115,6 +122,7 @@ fn unspin(
         return Err("pespin_length_marker_missing");
     }
     let src_len = mutable_section_prefix_len(bytes, sections, spin_index)?;
+    limit(src_len as u64)?;
     let mut src = bytes[..src_len].to_vec();
     let mut len = read_u32_le(&spinned, checked_offset(curr, 6, "pespin_offset_overflow")?)
         .ok_or("pespin_first_length_missing")?;
@@ -275,6 +283,7 @@ fn unspin(
         if decoded_limit > MAX_PESPIN_OUTPUT_BYTES - output_size {
             return Err("pespin_output_size_limit_exceeded");
         }
+        limit(output_size + decoded_limit)?;
         let decoded = if bitmap & 1 != 0 {
             fsg::unfsg_to_vec(
                 raw,
@@ -302,6 +311,7 @@ fn unspin(
             compression_bitmap,
             resource_offset,
             output_size,
+            limit,
         )?;
     }
 
@@ -313,6 +323,7 @@ fn unspin(
     if u64::try_from(payload_size).map_or(true, |size| size > MAX_PESPIN_OUTPUT_BYTES) {
         return Err("pespin_output_size_limit_exceeded");
     }
+    limit(payload_size as u64)?;
     let mut payload = Vec::with_capacity(payload_size);
     let mut rebuild_sections = Vec::with_capacity(decoded_sections.len());
     for (index, section) in decoded_sections.into_iter().enumerate() {
@@ -346,6 +357,7 @@ fn maybe_grow_resource_section(
     compression_bitmap: u32,
     key32: u32,
     output_size: u64,
+    limit: &UnpackLimit<'_>,
 ) -> Result<(), &'static str> {
     for (index, section) in sections[..decoded_sections.len()].iter().enumerate() {
         let compressed = index < u32::BITS as usize && compression_bitmap & (1u32 << index) != 0;
@@ -367,6 +379,7 @@ fn maybe_grow_resource_section(
             }
             let size = usize::try_from(section.virtual_size)
                 .map_err(|_| "pespin_resource_size_overflow")?;
+            limit(retained_sections_size + u64::from(section.virtual_size))?;
             let mut grown = vec![0u8; size];
             grown[..delta].copy_from_slice(&raw[..delta]);
             if fsg::unfsg_into(&raw[delta..], &mut grown[delta..]).is_ok() {
@@ -587,7 +600,15 @@ mod tests {
         let mut decoded = vec![Vec::new(); sections.len()];
         decoded[32].push(1);
         assert_eq!(
-            maybe_grow_resource_section(&[1], &sections, &mut decoded, u32::MAX, 0x1000, 1),
+            maybe_grow_resource_section(
+                &[1],
+                &sections,
+                &mut decoded,
+                u32::MAX,
+                0x1000,
+                1,
+                UNLIMITED_UNPACK
+            ),
             Err("pespin_output_size_limit_exceeded")
         );
     }
@@ -596,7 +617,7 @@ mod tests {
     fn rejects_empty_pespin_image() {
         let analysis = PeAnalysis::default();
         assert_eq!(
-            unpack_pe(&[], &analysis).unwrap_err(),
+            unpack_pe(&[], &analysis, UNLIMITED_UNPACK).unwrap_err(),
             "pespin_section_count_too_low"
         );
     }

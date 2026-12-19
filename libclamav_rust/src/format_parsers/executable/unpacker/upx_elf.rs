@@ -22,6 +22,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+use super::super::UNLIMITED_UNPACK;
+use super::super::UnpackLimit;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     elf::{ElfAnalysis, ElfSegment},
@@ -58,6 +61,7 @@ struct UpxElfLayout {
 pub(super) fn unpack_elf(
     bytes: &[u8],
     analysis: &ElfAnalysis,
+    limit: &UnpackLimit<'_>,
 ) -> Result<UnpackedArtifact, &'static str> {
     if !analysis.is_elf {
         return Err("elf_upx_not_elf");
@@ -67,9 +71,9 @@ pub(super) fn unpack_elf(
     }
     let layout = locate_upx_layout(bytes, analysis).ok_or("elf_upx_layout_not_found")?;
     let unpacked = if layout.version == 1 {
-        decompress_v1_blocks(bytes, layout)?
+        decompress_v1_blocks(bytes, layout, limit)?
     } else {
-        decompress_modern_blocks(bytes, layout)?
+        decompress_modern_blocks(bytes, layout, limit)?
     };
     if !unpacked.starts_with(b"\x7fELF") {
         return Err("elf_upx_output_not_elf");
@@ -229,7 +233,11 @@ fn p_info_original_size_plausible(bytes: &[u8], l_info_offset: usize) -> bool {
     })
 }
 
-fn decompress_modern_blocks(bytes: &[u8], layout: UpxElfLayout) -> Result<Vec<u8>, &'static str> {
+fn decompress_modern_blocks(
+    bytes: &[u8],
+    layout: UpxElfLayout,
+    limit: &UnpackLimit<'_>,
+) -> Result<Vec<u8>, &'static str> {
     let p_info = layout
         .l_info_offset
         .checked_add(L_INFO_SIZE)
@@ -254,6 +262,7 @@ fn decompress_modern_blocks(bytes: &[u8], layout: UpxElfLayout) -> Result<Vec<u8
     if block_size == 0 || block_size > MAX_UPX_ELF_UNPACKED_BYTES {
         return Err("elf_upx_block_size_invalid");
     }
+    limit(original_size as u64)?;
     let mut output = Vec::with_capacity(original_size.min(INITIAL_UPX_ELF_OUTPUT_CAPACITY));
     let mut offset = p_info
         .checked_add(P_INFO_SIZE)
@@ -319,6 +328,7 @@ fn decompress_modern_blocks(bytes: &[u8], layout: UpxElfLayout) -> Result<Vec<u8
             break;
         }
         let block = &bytes[offset..block_end];
+        limit((output.len() + out_len) as u64)?;
         decode_block_into(
             &mut output,
             block,
@@ -342,7 +352,11 @@ fn decompress_modern_blocks(bytes: &[u8], layout: UpxElfLayout) -> Result<Vec<u8
     Ok(output)
 }
 
-fn decompress_v1_blocks(bytes: &[u8], layout: UpxElfLayout) -> Result<Vec<u8>, &'static str> {
+fn decompress_v1_blocks(
+    bytes: &[u8],
+    layout: UpxElfLayout,
+    limit: &UnpackLimit<'_>,
+) -> Result<Vec<u8>, &'static str> {
     if bytes.len() < V1_MIN_FILE_SIZE {
         return Err("elf_upx_v1_too_small");
     }
@@ -421,6 +435,7 @@ fn decompress_v1_blocks(bytes: &[u8], layout: UpxElfLayout) -> Result<Vec<u8>, &
     )
     .ok_or("elf_upx_v1_pack_original_size_missing")? as usize;
 
+    limit(original_size as u64)?;
     let mut output = Vec::with_capacity(original_size.min(INITIAL_UPX_ELF_OUTPUT_CAPACITY));
     let mut offset = program_info
         .checked_add(P_INFO_SIZE)
@@ -666,6 +681,7 @@ mod tests {
                 l_info_offset: 0,
                 version: 1,
             },
+            UNLIMITED_UNPACK,
         )
         .expect("stored UPX 1.x block should decode");
 
@@ -696,6 +712,7 @@ mod tests {
                 l_info_offset: 0,
                 version: 4,
             },
+            UNLIMITED_UNPACK,
         )
         .expect("zeroed-l_info stored UPX block should decode");
 
@@ -727,6 +744,7 @@ mod tests {
                 l_info_offset: 0,
                 version: 3,
             },
+            UNLIMITED_UNPACK,
         )
         .expect("implausible overlap block should stop after valid ELF output");
 

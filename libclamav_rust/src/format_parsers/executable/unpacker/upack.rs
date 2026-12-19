@@ -17,6 +17,9 @@
 //! Decode context size, output buffers, and variant-specific section layouts are
 //! bounded before rebuilt bytes are emitted.
 
+#[cfg(test)]
+use super::super::UNLIMITED_UNPACK;
+use super::super::UnpackLimit;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{
@@ -55,6 +58,7 @@ struct UpackDecodedRange {
 pub(crate) fn unpack_pe(
     bytes: &[u8],
     analysis: &PeAnalysis,
+    limit: &UnpackLimit<'_>,
 ) -> Result<UpackUnpacked, &'static str> {
     if analysis.is_64bit {
         return Err("upack_pe64_not_supported_by_clamav");
@@ -80,7 +84,8 @@ pub(crate) fn unpack_pe(
         .unwrap_or_default();
     let kind = classify_upack_kind(ep, analysis, image_base, min_rva)?;
 
-    let (mut dest, vma, va, source_size) = prepare_memory_image(bytes, analysis, kind, image_base)?;
+    let (mut dest, vma, va, source_size) =
+        prepare_memory_image(bytes, analysis, kind, image_base, limit)?;
     let source_offset = 0;
     let decoded = decode_upack(kind, &mut dest, ep, vma, entrypoint_file, image_base, va)?;
     let bytes = rebuild::rebuild_pe_from_sections(
@@ -92,6 +97,7 @@ pub(crate) fn unpack_pe(
             raw_size: decoded.size,
         }],
         RebuildOptions::pe32(image_base, decoded.entrypoint_rva),
+        limit,
     )?;
     Ok(UnpackedArtifact {
         bytes,
@@ -145,6 +151,7 @@ fn prepare_memory_image(
     analysis: &PeAnalysis,
     kind: UpackKind,
     image_base: u32,
+    limit: &UnpackLimit<'_>,
 ) -> Result<(Vec<u8>, u32, u32, u64), &'static str> {
     let s0 = &analysis.sections[0];
     let s1 = &analysis.sections[1];
@@ -211,6 +218,7 @@ fn prepare_memory_image(
     if ssize_usize > bytes.len() {
         return Err("upack_source_range_invalid");
     }
+    limit(dsize_usize as u64)?;
     let mut dest = vec![0u8; dsize_usize];
     dest[..ssize_usize].copy_from_slice(&bytes[..ssize_usize]);
     if let Some(section2_start) = section2_start {
@@ -1186,7 +1194,7 @@ mod tests {
     #[test]
     fn rejects_empty_upack_image() {
         assert_eq!(
-            unpack_pe(&[], &PeAnalysis::default()).unwrap_err(),
+            unpack_pe(&[], &PeAnalysis::default(), UNLIMITED_UNPACK).unwrap_err(),
             "upack_section_count_too_low"
         );
     }

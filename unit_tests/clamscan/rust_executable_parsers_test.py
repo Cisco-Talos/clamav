@@ -6,10 +6,32 @@ Run clamscan tests for the Rust executable parser migration.
 
 import os
 import shutil
+import struct
 import sys
 
 sys.path.append('../unit_tests')
 import testcase
+
+
+def minimal_pe32(section_data):
+    """Construct an inert PE used to exercise entrypoint and import inspection."""
+    data = bytearray(0x200) + section_data
+    data[:2] = b'MZ'
+    struct.pack_into('<I', data, 0x3c, 0x80)
+    data[0x80:0x84] = b'PE\0\0'
+    struct.pack_into('<HH12xHH', data, 0x84, 0x14c, 1, 0xe0, 0x102)
+    optional = 0x98
+    struct.pack_into('<H', data, optional, 0x10b)
+    struct.pack_into('<I', data, optional + 16, 0x1000)
+    struct.pack_into('<III', data, optional + 28, 0x400000, 0x1000, 0x200)
+    struct.pack_into('<II', data, optional + 56, 0x2000, 0x200)
+    struct.pack_into('<H', data, optional + 68, 3)
+    struct.pack_into('<I', data, optional + 92, 16)
+    section = optional + 0xe0
+    data[section:section + 8] = b'.text\0\0\0'
+    struct.pack_into('<IIII12xI', data, section + 8, len(section_data), 0x1000,
+                     len(section_data), 0x200, 0x60000020)
+    return data
 
 
 def minimal_elf64_with_ep_marker():
@@ -248,6 +270,51 @@ class TC(testcase.TestCase):
                 '"FileSize":20480',
             ],
         )
+
+    def test_rust_pe_heuristic_respects_scan_and_dconf_switches(self):
+        self.step_name('Rust PE parser preserves the Parite heuristic and its controls')
+        section = bytearray(4096)
+        section[0] = 0xc3  # Return immediately if interpreted as an entrypoint.
+        marker = b'GetProcAddress\0'
+        section[16:16 + len(marker)] = marker
+        struct.pack_into('<IIIIII', section, 16 + len(marker),
+                         0x505a4f, 0, 0xffffb, 0, 0xb8, 0)
+        sample = self.path_tmp / 'parite-heuristic.exe'
+        sample.write_bytes(minimal_pe32(section))
+        config = self.path_tmp / 'pe.cfg'
+        config.write_text('PE:0x20\n', encoding='ascii')  # UPX is still enabled.
+        command = (
+            f'{TC.valgrind} {TC.valgrind_args} {TC.clamscan} '
+            f'--cvdcertsdir="{TC.path_source / "certs"}" '
+            f'-d "{TC.path_build / "unit_tests" / "input" / "clamav.hdb"}"'
+        )
+        enabled = self.execute_command(f'{command} "{sample}"')
+        assert enabled.ec == 1
+        self.verify_output(enabled.out, expected=['Heuristics.W32.Parite.B FOUND'])
+        no_heuristics = self.execute_command(f'{command} --heuristic-alerts=no "{sample}"')
+        assert no_heuristics.ec == 0
+        no_parite = self.execute_command(f'{command} -d "{config}" "{sample}"')
+        assert no_parite.ec == 0
+
+    def test_rust_pe_unpacker_respects_dconf_and_scan_size(self):
+        self.step_name('Rust UPX honors its feature bit and preflight scan limits')
+        inputs = TC.path_build / 'unit_tests' / 'input'
+        fixture = inputs / 'clamav_hdb_scanfiles' / 'clam-upx.exe'
+        command = (
+            f'{TC.valgrind} {TC.valgrind_args} {TC.clamscan} --debug '
+            f'--cvdcertsdir="{TC.path_source / "certs"}" -d "{inputs / "clamav.hdb"}"'
+        )
+        config = self.path_tmp / 'pe.cfg'
+        config.write_text('PE:0x40\n', encoding='ascii')  # FSG enabled, UPX disabled.
+        disabled = self.execute_command(f'{command} -d "{config}" "{fixture}"')
+        assert disabled.ec == 0
+        scan_budget = fixture.stat().st_size + 1024
+        limited = self.execute_command(
+            f'{command} --max-scansize={scan_budget} --alert-exceeds-max=yes "{fixture}"'
+        )
+        assert limited.ec == 1
+        self.verify_output(limited.out, expected=['Heuristics.Limits.Exceeded.MaxScanSize FOUND'])
+        self.verify_output(limited.err, expected=['executable unpacker: scansize exceeded'])
 
     def test_rust_pe_parser_preserves_pe_allmatch_fixture_parity(self):
         self.step_name('Rust PE parser preserves PE allmatch fixture parity')

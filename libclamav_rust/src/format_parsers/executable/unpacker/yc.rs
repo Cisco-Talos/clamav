@@ -17,6 +17,9 @@
 //! Emulator jumps, emulator bytes, image size, and PE32 dispatch are bounded so
 //! malformed yC candidates cannot force unbounded emulation.
 
+#[cfg(test)]
+use super::super::UNLIMITED_UNPACK;
+use super::super::UnpackLimit;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{PeAnalysis, PeSection},
@@ -28,7 +31,11 @@ const MAX_YC_EMU_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) type YcUnpacked = UnpackedArtifact;
 
-pub(crate) fn unpack_pe(bytes: &[u8], analysis: &PeAnalysis) -> Result<YcUnpacked, &'static str> {
+pub(crate) fn unpack_pe(
+    bytes: &[u8],
+    analysis: &PeAnalysis,
+    limit: &UnpackLimit<'_>,
+) -> Result<YcUnpacked, &'static str> {
     if analysis.is_64bit {
         return Err("yc_pe64_not_supported_by_clamav");
     }
@@ -73,6 +80,7 @@ pub(crate) fn unpack_pe(bytes: &[u8], analysis: &PeAnalysis) -> Result<YcUnpacke
     if working_len > bytes.len() {
         return Err("yc_decryptor_range_invalid");
     }
+    limit(working_len as u64)?;
     let mut fbuf = bytes[..working_len].to_vec();
     yc_decrypt(
         &mut fbuf,
@@ -439,7 +447,7 @@ mod tests {
     fn rejects_empty_yc_image() {
         let analysis = PeAnalysis::default();
         assert_eq!(
-            unpack_pe(&[], &analysis).unwrap_err(),
+            unpack_pe(&[], &analysis, UNLIMITED_UNPACK).unwrap_err(),
             "yc_section_count_too_low"
         );
     }

@@ -92,6 +92,7 @@ use super::{
     unpacker,
 };
 
+mod import_ordinals;
 pub(crate) mod rebuild;
 
 const PE_SIGNATURE: &[u8; 4] = b"PE\0\0";
@@ -384,7 +385,15 @@ struct ResourceChildDecision {
 /// Parse PE metadata from one object.
 #[cfg(test)]
 pub(crate) fn analyze(bytes: &[u8]) -> PeAnalysis {
-    analyze_with_options(bytes, PeAnalysisOptions::default())
+    let mut analysis = analyze_with_options(bytes, PeAnalysisOptions::default());
+    unpack(
+        bytes,
+        &mut analysis,
+        super::UNLIMITED_UNPACK,
+        |_| true,
+        |_| true,
+    );
+    analysis
 }
 
 /// Parse PE metadata from one object with caller-controlled probe policy.
@@ -413,9 +422,18 @@ pub(crate) fn analyze_with_options(bytes: &[u8], options: PeAnalysisOptions) -> 
     let section_hints = PackerSectionHints::from_sections(&analysis.sections);
     analysis.upx_layout_candidate = section_hints.upx_layout;
     analysis.packers = detect_packers(bytes, section_hints, analysis.entrypoint_offset);
-    analysis.unpacked_children = unpacker::unpack_pe(bytes, &analysis);
-    promote_successful_structural_upx(&mut analysis);
     analysis
+}
+
+pub(crate) fn unpack(
+    bytes: &[u8],
+    analysis: &mut PeAnalysis,
+    limit: &super::UnpackLimit<'_>,
+    enabled: impl Fn(&str) -> bool,
+    on_child: impl FnMut(&mut PeUnpackedChild) -> bool,
+) {
+    analysis.unpacked_children = unpacker::unpack_pe(bytes, analysis, limit, enabled, on_child);
+    promote_successful_structural_upx(analysis);
 }
 
 fn parse_headers(bytes: &[u8], analysis: &mut PeAnalysis) -> Option<PeHeaders> {
@@ -2101,7 +2119,7 @@ pub(crate) fn for_each_normalized_import(analysis: &PeAnalysis, mut visit: impl 
             continue;
         };
         for import in &library.imports {
-            let Some(function) = normalized_import_function_name(dll.as_ref(), import) else {
+            let Some(function) = normalized_import_function_name(&library.dll, import) else {
                 continue;
             };
             visit(dll.as_ref(), function.as_ref());
@@ -2134,12 +2152,8 @@ fn normalized_import_function_name<'a>(dll: &str, import: &'a PeImport) -> Optio
             (!name.is_empty() && !name.starts_with("unmapped_") && !name.starts_with("unreadable_"))
                 .then_some(name)
         }
-        PeImport::Ordinal(ordinal) => Some(Cow::Owned(ordinal_import_name(dll, *ordinal))),
+        PeImport::Ordinal(ordinal) => Some(import_ordinals::resolve(dll, *ordinal)),
     }
-}
-
-fn ordinal_import_name(_dll: &str, ordinal: u64) -> String {
-    format!("ord{ordinal}")
 }
 
 fn align_down(value: u32, alignment: u32) -> u32 {
@@ -2395,6 +2409,23 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_dll_specific_ordinals_like_named_imports() {
+        for (dll, ordinal, name) in [
+            ("WS2_32.DLL", 1, "accept"),
+            ("wsock32.dll", 1, "accept"),
+            ("oleaut32.dll", 2, "sysallocstring"),
+            ("other.dll", 1, "ord1"),
+            ("ws2_32.sys", 1, "ord1"),
+            ("ws2_32.dll", u64::from(u16::MAX), "ord65535"),
+        ] {
+            assert_eq!(
+                normalized_import_function_name(dll, &PeImport::Ordinal(ordinal)).as_deref(),
+                Some(name)
+            );
+        }
+    }
+
+    #[test]
     fn parses_minimal_pe32_headers_and_sections() {
         let analysis = analyze(&minimal_pe());
 
@@ -2443,6 +2474,30 @@ mod tests {
         assert_eq!(analysis.sections[0].sha1, None);
         assert_eq!(analysis.sections[0].sha256, None);
         assert_eq!(analysis.sections[0].hash_size, None);
+    }
+
+    #[test]
+    fn import_hashes_match_for_named_and_ordinal_winsock_imports() {
+        let mut analysis = PeAnalysis {
+            imports: vec![PeImportLibrary {
+                dll: "WS2_32.dll".to_owned(),
+                imports: vec![PeImport::Ordinal(1)],
+                ..PeImportLibrary::default()
+            }],
+            ..PeAnalysis::default()
+        };
+        let algorithms = PeHashAlgorithmSet {
+            md5: true,
+            sha1: true,
+            sha256: true,
+        };
+        let ordinal = calculate_pe_import_hashes(&analysis, algorithms, true).unwrap();
+        analysis.imports[0].imports[0] = PeImport::Name {
+            name: "accept".to_owned(),
+            hint: 0,
+        };
+        let named = calculate_pe_import_hashes(&analysis, algorithms, true).unwrap();
+        assert_eq!(ordinal, named);
     }
 
     #[test]

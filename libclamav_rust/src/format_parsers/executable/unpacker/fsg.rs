@@ -18,6 +18,7 @@
 //! The decoder uses ClamAV-compatible PE32 version checks and caps unpacked
 //! bytes before emitting an artifact for the shared rebuild path.
 
+use super::super::UnpackLimit;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{
@@ -30,7 +31,11 @@ const MAX_FSG_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
 
 pub(crate) type FsgUnpacked = UnpackedArtifact;
 
-pub(crate) fn unpack_pe(bytes: &[u8], analysis: &PeAnalysis) -> Result<FsgUnpacked, &'static str> {
+pub(crate) fn unpack_pe(
+    bytes: &[u8],
+    analysis: &PeAnalysis,
+    limit: &UnpackLimit<'_>,
+) -> Result<FsgUnpacked, &'static str> {
     if analysis.is_64bit {
         return Err("fsg_pe64_not_supported_by_clamav");
     }
@@ -43,7 +48,7 @@ pub(crate) fn unpack_pe(bytes: &[u8], analysis: &PeAnalysis) -> Result<FsgUnpack
     let ep = super::pe_entrypoint_sample(bytes, analysis);
 
     if ep.get(0..2) == Some(&[0x87, 0x25]) {
-        return unpack_200(bytes, image_base, empty, packed, ep);
+        return unpack_200(bytes, image_base, empty, packed, ep, limit);
     }
 
     let min_rva = analysis
@@ -66,6 +71,7 @@ pub(crate) fn unpack_pe(bytes: &[u8], analysis: &PeAnalysis) -> Result<FsgUnpack
             packed,
             ep_rva,
             ep,
+            limit,
         );
     }
 
@@ -89,6 +95,7 @@ pub(crate) fn unpack_pe(bytes: &[u8], analysis: &PeAnalysis) -> Result<FsgUnpack
             packed,
             ep_rva,
             ep,
+            limit,
         );
     }
 
@@ -105,6 +112,7 @@ fn unpack_200(
     empty: &PeSection,
     packed: &PeSection,
     ep: &[u8],
+    limit: &UnpackLimit<'_>,
 ) -> Result<FsgUnpacked, &'static str> {
     let source = section_bytes(bytes, packed).ok_or("fsg_source_range_invalid")?;
     let source_offset = packed.start;
@@ -170,6 +178,7 @@ fn unpack_200(
 
     let compressed_offset = usize::try_from(newesi - packed.virtual_address)
         .map_err(|_| "fsg_source_offset_overflow")?;
+    limit(dsize as u64)?;
     let decompressed = unfsg_to_vec(&source[compressed_offset..], dsize)?;
     let bytes = rebuild::rebuild_pe_from_sections(
         &decompressed,
@@ -181,6 +190,7 @@ fn unpack_200(
                 .map_err(|_| "fsg_unpacked_size_overflow")?,
         }],
         RebuildOptions::pe32(image_base, old_ep),
+        limit,
     )?;
     Ok(UnpackedArtifact {
         bytes,
@@ -197,6 +207,10 @@ fn unpack_200(
     clippy::similar_names,
     reason = "local names mirror unpacker x86 register names"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decoder inputs and scanner allocation policy"
+)]
 fn unpack_133(
     bytes: &[u8],
     image_base: u32,
@@ -205,6 +219,7 @@ fn unpack_133(
     packed: &PeSection,
     ep_rva: u32,
     ep: &[u8],
+    limit: &UnpackLimit<'_>,
 ) -> Result<FsgUnpacked, &'static str> {
     let support_rva = read_u32_le(ep, 1)
         .and_then(|value| va_to_rva(value, image_base))
@@ -286,12 +301,17 @@ fn unpack_133(
         newesi,
         &section_rvas,
         old_ep,
+        limit,
     )
 }
 
 #[expect(
     clippy::similar_names,
     reason = "local names mirror unpacker x86 register names"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decoder inputs and scanner allocation policy"
 )]
 fn unpack_131(
     bytes: &[u8],
@@ -301,6 +321,7 @@ fn unpack_131(
     packed: &PeSection,
     ep_rva: u32,
     ep: &[u8],
+    limit: &UnpackLimit<'_>,
 ) -> Result<FsgUnpacked, &'static str> {
     let support_rva = read_u32_le(ep, 1)
         .and_then(|value| va_to_rva(value, image_base))
@@ -370,9 +391,14 @@ fn unpack_131(
         newesi,
         &section_rvas,
         old_ep,
+        limit,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decoder inputs and scanner allocation policy"
+)]
 fn unpack_segments(
     bytes: &[u8],
     image_base: u32,
@@ -381,12 +407,14 @@ fn unpack_segments(
     source_rva: u32,
     section_rvas: &[u32],
     old_ep: u32,
+    limit: &UnpackLimit<'_>,
 ) -> Result<FsgUnpacked, &'static str> {
     let source = section_bytes(bytes, packed).ok_or("fsg_source_range_invalid")?;
     let dsize = checked_dsize(dsize)?;
     let first_source_offset = usize::try_from(source_rva - packed.virtual_address)
         .map_err(|_| "fsg_source_offset_overflow")?;
     let mut source_cursor = first_source_offset;
+    limit(dsize as u64)?;
     let mut dest = vec![0u8; dsize];
     let mut dest_cursor = 0usize;
     let mut rebuild_sections = Vec::with_capacity(section_rvas.len());
@@ -430,6 +458,7 @@ fn unpack_segments(
         &dest,
         &rebuild_sections,
         RebuildOptions::pe32(image_base, old_ep),
+        limit,
     )?;
     Ok(UnpackedArtifact {
         bytes,

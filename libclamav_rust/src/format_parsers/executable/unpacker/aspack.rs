@@ -17,6 +17,9 @@
 //! The decoder caps rebuilt image bytes and rejects PE64 inputs to preserve
 //! `ClamAV`'s legacy dispatch boundary.
 
+#[cfg(test)]
+use super::super::UNLIMITED_UNPACK;
+use super::super::UnpackLimit;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{
@@ -100,6 +103,7 @@ struct AspackOffsets {
 pub(crate) fn unpack_pe(
     bytes: &[u8],
     analysis: &PeAnalysis,
+    limit: &UnpackLimit<'_>,
 ) -> Result<AspackUnpacked, &'static str> {
     if analysis.is_64bit {
         return Err("aspack_pe64_not_supported_by_clamav");
@@ -125,7 +129,7 @@ pub(crate) fn unpack_pe(
         return Err("aspack_version_not_recognized");
     };
     let ep = ep_rva.checked_sub(1).ok_or("aspack_entrypoint_underflow")?;
-    let mut image = map_sections_by_rva(bytes, &analysis.sections)?;
+    let mut image = map_sections_by_rva(bytes, &analysis.sections, limit)?;
     let source_size = bytes.len() as u64;
     let (section_count, oep) = unpack_mapped_image(&mut image, &analysis.sections, ep, version)?;
     let mut rebuild_sections = Vec::with_capacity(section_count);
@@ -141,6 +145,7 @@ pub(crate) fn unpack_pe(
         &image,
         &rebuild_sections,
         RebuildOptions::pe32(image_base, oep),
+        limit,
     )?;
     Ok(UnpackedArtifact {
         bytes,
@@ -707,7 +712,11 @@ impl AspackStream {
     }
 }
 
-fn map_sections_by_rva(bytes: &[u8], sections: &[PeSection]) -> Result<Vec<u8>, &'static str> {
+fn map_sections_by_rva(
+    bytes: &[u8],
+    sections: &[PeSection],
+    limit: &UnpackLimit<'_>,
+) -> Result<Vec<u8>, &'static str> {
     let mut size = 0u32;
     let mut header_size = None::<u32>;
     for section in sections {
@@ -723,6 +732,7 @@ fn map_sections_by_rva(bytes: &[u8], sections: &[PeSection]) -> Result<Vec<u8>, 
     if size == 0 || u64::from(size) > MAX_ASPACK_IMAGE_BYTES {
         return Err("aspack_image_size_limit_exceeded");
     }
+    limit(u64::from(size))?;
     let mut image = vec![0u8; usize::try_from(size).map_err(|_| "aspack_image_size_overflow")?];
     let header_size = usize::try_from(header_size.ok_or("aspack_missing_sections")?)
         .map_err(|_| "aspack_header_size_overflow")?;
@@ -817,7 +827,7 @@ mod tests {
     fn rejects_empty_aspack_image() {
         let analysis = PeAnalysis::default();
         assert_eq!(
-            unpack_pe(&[], &analysis).unwrap_err(),
+            unpack_pe(&[], &analysis, UNLIMITED_UNPACK).unwrap_err(),
             "aspack_entrypoint_missing"
         );
     }

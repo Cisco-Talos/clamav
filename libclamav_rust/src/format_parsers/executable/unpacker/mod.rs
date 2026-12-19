@@ -33,7 +33,7 @@
 //! reasons instead of panicking.
 
 use super::{
-    UnpackedArtifact,
+    UnpackLimit, UnpackedArtifact,
     elf::{ElfAnalysis, ElfSegment, ElfUnpackedChild},
     pe::{PeAnalysis, PeSection, PeUnpackedChild},
 };
@@ -50,7 +50,8 @@ mod upx_elf;
 mod wwpack;
 mod yc;
 
-type PeUnpackFn = fn(&[u8], &PeAnalysis) -> Result<UnpackedArtifact, &'static str>;
+type PeUnpackFn =
+    fn(&[u8], &PeAnalysis, &UnpackLimit<'_>) -> Result<UnpackedArtifact, &'static str>;
 
 const MAX_PE_ENTRYPOINT_SAMPLE: usize = 4096;
 
@@ -97,53 +98,54 @@ pub(super) fn pe_entrypoint_sample<'a>(bytes: &'a [u8], analysis: &PeAnalysis) -
         .unwrap_or_default()
 }
 
-pub(super) fn unpack_pe(bytes: &[u8], analysis: &PeAnalysis) -> Vec<PeUnpackedChild> {
+pub(super) fn unpack_pe(
+    bytes: &[u8],
+    analysis: &PeAnalysis,
+    limit: &UnpackLimit<'_>,
+    enabled: impl Fn(&str) -> bool,
+    mut on_child: impl FnMut(&mut PeUnpackedChild) -> bool,
+) -> Vec<PeUnpackedChild> {
     let (source_offset, source_size) = pe_source_span(&analysis.sections);
-    let mut children: Vec<_> = analysis
-        .packers
-        .iter()
-        .enumerate()
-        .map(|(index, packer)| {
-            let index = index + 1;
-            if let Some(unpack) = pe_unpacker(packer.name) {
-                return unpack(bytes, analysis).map_or_else(
-                    |reason| {
-                        skipped_pe_unpacked_child(
-                            index,
-                            packer.name,
-                            source_offset,
-                            source_size,
-                            reason,
-                        )
-                    },
-                    |unpacked| unpacked_child_from_artifact(index, packer.name, unpacked),
-                );
-            }
-            skipped_pe_unpacked_child(
-                index,
-                packer.name,
-                source_offset,
-                source_size,
-                "unsupported_packer_family",
-            )
-        })
-        .collect();
+    let mut children = Vec::new();
+    for packer in &analysis.packers {
+        let index = children.len() + 1;
+        let result = match pe_unpacker(packer.name) {
+            Some(unpack) if enabled(packer.name) => unpack(bytes, analysis, limit),
+            Some(_) => Err("unpacker_disabled"),
+            None => Err("unsupported_packer_family"),
+        };
+        let mut child = result.map_or_else(
+            |reason| {
+                skipped_pe_unpacked_child(index, packer.name, source_offset, source_size, reason)
+            },
+            |artifact| unpacked_child_from_artifact(index, packer.name, artifact),
+        );
+        let keep_going = on_child(&mut child);
+        children.push(child);
+        if !keep_going {
+            return children;
+        }
+    }
     if analysis.upx_layout_candidate
+        && enabled("upx")
         && !analysis.packers.iter().any(|packer| packer.name == "upx")
-        && let Ok(unpacked) = upx::unpack_pe(bytes, analysis)
+        && let Ok(artifact) = upx::unpack_pe(bytes, analysis, limit)
     {
-        children.push(unpacked_child_from_artifact(
-            children.len() + 1,
-            "upx",
-            unpacked,
-        ));
+        let mut child = unpacked_child_from_artifact(children.len() + 1, "upx", artifact);
+        on_child(&mut child);
+        children.push(child);
     }
     children
 }
 
-type ElfUnpackFn = fn(&[u8], &ElfAnalysis) -> Result<UnpackedArtifact, &'static str>;
+type ElfUnpackFn =
+    fn(&[u8], &ElfAnalysis, &UnpackLimit<'_>) -> Result<UnpackedArtifact, &'static str>;
 
-pub(super) fn unpack_elf(bytes: &[u8], analysis: &ElfAnalysis) -> Vec<ElfUnpackedChild> {
+pub(super) fn unpack_elf(
+    bytes: &[u8],
+    analysis: &ElfAnalysis,
+    limit: &UnpackLimit<'_>,
+) -> Vec<ElfUnpackedChild> {
     if analysis.packers.is_empty() {
         return Vec::new();
     }
@@ -155,7 +157,7 @@ pub(super) fn unpack_elf(bytes: &[u8], analysis: &ElfAnalysis) -> Vec<ElfUnpacke
         .map(|(index, packer)| {
             let index = index + 1;
             if let Some(unpack) = elf_unpacker(packer.name) {
-                return unpack(bytes, analysis).map_or_else(
+                return unpack(bytes, analysis, limit).map_or_else(
                     |reason| {
                         skipped_elf_unpacked_child(
                             index,

@@ -17,6 +17,9 @@
 //! unsupported because `ClamAV`'s legacy path is PE32-only.
 
 #[cfg(test)]
+use super::super::UNLIMITED_UNPACK;
+use super::super::UnpackLimit;
+#[cfg(test)]
 use crate::format_parsers::executable::pe::PeSection;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
@@ -35,6 +38,7 @@ pub(crate) type NsPackUnpacked = UnpackedArtifact;
 pub(crate) fn unpack_pe(
     bytes: &[u8],
     analysis: &PeAnalysis,
+    limit: &UnpackLimit<'_>,
 ) -> Result<NsPackUnpacked, &'static str> {
     if analysis.is_64bit {
         return Err("nspack_pe64_not_supported_by_clamav");
@@ -148,7 +152,7 @@ pub(crate) fn unpack_pe(
         .and_then(|value| u32::try_from(value).ok())
         .ok_or("nspack_oep_invalid")?;
 
-    let decoded = unspack_section(source)?;
+    let decoded = unspack_section(source, limit)?;
     let bytes = rebuild::rebuild_pe_from_sections(
         &decoded,
         &[RebuildSection {
@@ -158,6 +162,7 @@ pub(crate) fn unpack_pe(
             raw_size: u32::try_from(decoded.len()).map_err(|_| "nspack_output_size_overflow")?,
         }],
         RebuildOptions::pe32(image_base, oep),
+        limit,
     )?;
     Ok(UnpackedArtifact {
         bytes,
@@ -166,7 +171,7 @@ pub(crate) fn unpack_pe(
     })
 }
 
-fn unspack_section(source: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn unspack_section(source: &[u8], limit: &UnpackLimit<'_>) -> Result<Vec<u8>, &'static str> {
     let c0 = *source.first().ok_or("nspack_header_empty")?;
     if c0 >= 0xe1 {
         return Err("nspack_header_invalid");
@@ -217,6 +222,7 @@ fn unspack_section(source: &[u8]) -> Result<Vec<u8>, &'static str> {
     if source.len() < ssize_usize {
         return Err("nspack_input_range_invalid");
     }
+    limit(u64::from(dsize.max(ssize)))?;
     let mut table = vec![0x400u16; table_entries];
     let mut dst = vec![0u8; dsize_usize];
     very_real_unpack(
@@ -677,7 +683,7 @@ mod tests {
     fn rejects_empty_nspack_image() {
         let analysis = PeAnalysis::default();
         assert_eq!(
-            unpack_pe(&[], &analysis).unwrap_err(),
+            unpack_pe(&[], &analysis, UNLIMITED_UNPACK).unwrap_err(),
             "nspack_section_count_too_low"
         );
     }
@@ -691,7 +697,7 @@ mod tests {
             // Select a new match or either long repeat from decoder state zero.
             source[14] = range_code;
             assert_eq!(
-                unspack_section(&source).unwrap_err(),
+                unspack_section(&source, UNLIMITED_UNPACK).unwrap_err(),
                 "nspack_backref_before_start"
             );
         }

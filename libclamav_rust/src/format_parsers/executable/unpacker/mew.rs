@@ -16,6 +16,9 @@
 //! Segment counts, temporary buffers, decoded bytes, and PE64 dispatch are
 //! bounded to match the legacy scanner behavior without unbounded allocation.
 
+#[cfg(test)]
+use super::super::UNLIMITED_UNPACK;
+use super::super::UnpackLimit;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{
@@ -29,7 +32,11 @@ const MAX_MEW_SEGMENTS: usize = 64;
 
 pub(crate) type MewUnpacked = UnpackedArtifact;
 
-pub(crate) fn unpack_pe(bytes: &[u8], analysis: &PeAnalysis) -> Result<MewUnpacked, &'static str> {
+pub(crate) fn unpack_pe(
+    bytes: &[u8],
+    analysis: &PeAnalysis,
+    limit: &UnpackLimit<'_>,
+) -> Result<MewUnpacked, &'static str> {
     if analysis.is_64bit {
         return Err("mew_pe64_not_supported_by_clamav");
     }
@@ -92,6 +99,7 @@ pub(crate) fn unpack_pe(bytes: &[u8], analysis: &PeAnalysis) -> Result<MewUnpack
     let packed_bytes = section_bytes(bytes, packed).ok_or("mew_source_range_invalid")?;
     let total = usize::try_from(total).map_err(|_| "mew_buffer_size_overflow")?;
     let dsize_usize = usize::try_from(dsize).map_err(|_| "mew_destination_size_overflow")?;
+    limit(total as u64)?;
     let mut src = vec![0u8; total];
     let copy_len = packed_bytes.len().min(
         total
@@ -143,6 +151,7 @@ pub(crate) fn unpack_pe(bytes: &[u8], analysis: &PeAnalysis) -> Result<MewUnpack
             section_alignment_override: Some(0x1000),
             ..RebuildOptions::pe32(image_base, old_ep)
         },
+        limit,
     )?;
     Ok(UnpackedArtifact {
         bytes,
@@ -674,7 +683,7 @@ mod tests {
     fn rejects_empty_mew_image() {
         let analysis = PeAnalysis::default();
         assert_eq!(
-            unpack_pe(&[], &analysis).unwrap_err(),
+            unpack_pe(&[], &analysis, UNLIMITED_UNPACK).unwrap_err(),
             "mew_section_pair_not_found"
         );
     }

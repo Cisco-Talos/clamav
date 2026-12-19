@@ -14,6 +14,8 @@ use std::{
     ptr,
 };
 
+use std::cell::Cell;
+
 use log::{debug, error, warn};
 use md5::Md5;
 use sha1::Sha1;
@@ -30,15 +32,22 @@ use crate::{
     scanner::json::JsonObject,
     sys::{
         cl_error_t, cl_error_t_CL_BREAK, cl_error_t_CL_CLEAN, cl_error_t_CL_EARG,
-        cl_error_t_CL_EFORMAT, cl_error_t_CL_EMEM, cl_error_t_CL_ERROR, cl_error_t_CL_EVERIFY,
-        cl_error_t_CL_SUCCESS, cl_error_t_CL_VERIFIED, cl_error_t_CL_VIRUS, cl_fmap_t, cli_ctx,
-        cli_file_CL_TYPE_ANY, cli_file_CL_TYPE_MACHO, cli_file_t, cli_matcher,
+        cl_error_t_CL_EFORMAT, cl_error_t_CL_EMEM, cl_error_t_CL_ERROR, cl_error_t_CL_ETIMEOUT,
+        cl_error_t_CL_EVERIFY, cl_error_t_CL_SUCCESS, cl_error_t_CL_VERIFIED, cl_error_t_CL_VIRUS,
+        cl_fmap_t, cli_ctx, cli_file_CL_TYPE_ANY, cli_file_CL_TYPE_MACHO, cli_file_t, cli_matcher,
     },
 };
 
 #[allow(unused_doc_comments)]
 /// cbindgen:ignore
 unsafe extern "C" {
+    fn cli_checklimits(
+        who: *const c_char,
+        ctx: *mut cli_ctx,
+        need1: u64,
+        need2: u64,
+        need3: u64,
+    ) -> cl_error_t;
     fn cli_max_calloc(nmemb: usize, size: usize) -> *mut c_void;
 
     fn cli_scanpe_clamav_services_from_rust(
@@ -47,6 +56,7 @@ unsafe extern "C" {
         sections: *const CliExeSection,
         nsections: u16,
         is_pe32plus: u32,
+        has_entrypoint: bool,
         import_md5_hex: *const c_char,
         import_sha1_hex: *const c_char,
         import_sha256_hex: *const c_char,
@@ -160,11 +170,10 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         },
     );
     debug!(
-        "Rust PE parser found {} sections, {} resource children, {} overlay children, {} unpacked children",
+        "Rust PE parser found {} sections, {} resource children, {} overlay children",
         analysis.sections.len(),
         analysis.resource_children.len(),
-        analysis.overlay_children.len(),
-        analysis.unpacked_children.len()
+        analysis.overlay_children.len()
     );
     add_pe_metadata(ctx, &analysis);
 
@@ -199,6 +208,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
                 sections.as_ptr(),
                 u16::try_from(sections.len()).unwrap_or(u16::MAX),
                 u32::from(analysis.is_64bit),
+                analysis.entrypoint_offset.is_some(),
                 import_md5
                     .as_ref()
                     .map_or(ptr::null(), |value| value.as_ptr()),
@@ -244,20 +254,41 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         }
     }
 
-    for child in &mut analysis.unpacked_children {
-        if let Some(bytes) = child.bytes.take() {
-            let ret = scan_generated_bytes(
-                ctx,
-                &bytes,
-                Some(&format!("{}-unpacked-{}.exe", child.packer, child.index)),
-            );
-            if ret != cl_error_t_CL_SUCCESS {
-                return ret;
+    let dconf_pe = unsafe { (*ctx).dconf.as_ref() }.map_or(0, |dconf| dconf.pe);
+    let timed_out = Cell::new(false);
+    let mut scan_result = cl_error_t_CL_SUCCESS;
+    pe::unpack(
+        bytes,
+        &mut analysis,
+        &|size| check_unpack_limit(ctx, size, &timed_out),
+        |packer| pe_unpacker_enabled(dconf_pe, packer),
+        |child| {
+            if timed_out.get() {
+                scan_result = cl_error_t_CL_ETIMEOUT;
+                return false;
             }
-        }
+            if let Some(bytes) = child.bytes.take() {
+                scan_result = unsafe {
+                    scan_generated_bytes(
+                        ctx,
+                        &bytes,
+                        Some(&format!("{}-unpacked-{}.exe", child.packer, child.index)),
+                    )
+                };
+            }
+            scan_result == cl_error_t_CL_SUCCESS
+        },
+    );
+    if let Some(root) = unsafe { current_metadata_json(ctx) }
+        && let Some(packer) = successful_pe_packer_name(&analysis)
+        && let Some(pe_json) = root.object("PE")
+    {
+        pe_json.string("Packer", packer);
     }
-
-    cl_error_t_CL_SUCCESS
+    if timed_out.get() {
+        return cl_error_t_CL_ETIMEOUT;
+    }
+    scan_result
 }
 
 /// Validate that a parent fmap range beginning at `offset` contains a PE
@@ -385,10 +416,9 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
         },
     );
     debug!(
-        "Rust ELF parser found {} sections, {} extracted children, {} unpacked children",
+        "Rust ELF parser found {} sections, {} extracted children",
         analysis.sections.len(),
-        analysis.extracted_children.len(),
-        analysis.unpacked_children.len()
+        analysis.extracted_children.len()
     );
     add_elf_metadata(ctx, &analysis);
 
@@ -406,6 +436,13 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
         }
     }
 
+    let timed_out = Cell::new(false);
+    elf::unpack(bytes, &mut analysis, &|size| {
+        check_unpack_limit(ctx, size, &timed_out)
+    });
+    if timed_out.get() {
+        return cl_error_t_CL_ETIMEOUT;
+    }
     for child in &mut analysis.unpacked_children {
         if let Some(bytes) = child.bytes.take() {
             let ret = scan_generated_bytes(
@@ -420,6 +457,43 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
     }
 
     cl_error_t_CL_SUCCESS
+}
+
+fn check_unpack_limit(
+    ctx: *mut cli_ctx,
+    size: u64,
+    timed_out: &Cell<bool>,
+) -> Result<(), &'static str> {
+    if timed_out.get() {
+        return Err("unpacker_timed_out");
+    }
+    let result = unsafe { cli_checklimits(c"executable unpacker".as_ptr(), ctx, size, 0, 0) };
+    if result == cl_error_t_CL_ETIMEOUT {
+        timed_out.set(true);
+    }
+    if result == cl_error_t_CL_SUCCESS {
+        Ok(())
+    } else {
+        Err("unpacker_scan_limit_exceeded")
+    }
+}
+
+/// Individual packer bits from libclamav/dconf.h.
+fn pe_unpacker_enabled(dconf: u32, name: &str) -> bool {
+    let flag = match name {
+        "upx" => 0x20,
+        "fsg" => 0x40,
+        "petite" => 0x100,
+        "pespin" => 0x200,
+        "yc" => 0x400,
+        "wwpack" => 0x800,
+        "nspack" => 0x1000,
+        "mew" => 0x2000,
+        "upack" => 0x4000,
+        "aspack" => 0x8000,
+        _ => return false,
+    };
+    dconf & flag != 0
 }
 
 /// Scan a Mach-O or universal Mach-O file through the Rust executable parser
@@ -645,10 +719,6 @@ fn add_pe_metadata(ctx: *mut cli_ctx, analysis: &pe::PeAnalysis) {
         pe_json.string("Subsystem", pe_subsystem_name(subsystem));
     }
     pe_json.u64_opt("EntryPointOffset", analysis.entrypoint_offset);
-
-    if let Some(packer) = successful_pe_packer_name(analysis) {
-        pe_json.string("Packer", packer);
-    }
 
     add_pe_sections_metadata(pe_json, &analysis.sections);
     add_parse_errors_metadata(pe_json, &analysis.parse_errors);

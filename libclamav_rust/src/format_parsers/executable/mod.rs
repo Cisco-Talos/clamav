@@ -54,6 +54,12 @@ pub(crate) mod macho;
 pub(crate) mod pe;
 pub(crate) mod unpacker;
 
+/// Scanner-provided preflight for large decoder allocations and final output.
+pub(crate) type UnpackLimit<'a> = dyn Fn(u64) -> Result<(), &'static str> + 'a;
+
+#[cfg(test)]
+pub(crate) const UNLIMITED_UNPACK: &UnpackLimit<'static> = &|_| Ok(());
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UnpackedArtifact {
     pub(crate) bytes: Vec<u8>,

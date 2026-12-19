@@ -16,6 +16,9 @@
 //! The parser caps temporary buffers and section descriptors. Petite level-zero
 //! compression is reported unsupported to match `ClamAV`.
 
+#[cfg(test)]
+use super::super::UNLIMITED_UNPACK;
+use super::super::UnpackLimit;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{
@@ -45,6 +48,7 @@ struct PetiteDecoded {
 pub(crate) fn unpack_pe(
     bytes: &[u8],
     analysis: &PeAnalysis,
+    limit: &UnpackLimit<'_>,
 ) -> Result<PetiteUnpacked, &'static str> {
     if analysis.is_64bit {
         return Err("petite_pe64_not_supported_by_clamav");
@@ -99,6 +103,7 @@ pub(crate) fn unpack_pe(
     if dsize == 0 || u64::from(dsize) > MAX_PETITE_BUFFER_BYTES {
         return Err("petite_buffer_size_limit_exceeded");
     }
+    limit(u64::from(dsize))?;
     let mut mapped = vec![0u8; usize::try_from(dsize).map_err(|_| "petite_buffer_size_overflow")?];
     for section in &analysis.sections {
         if section.raw_offset == 0 || section.raw_size == 0 {
@@ -132,6 +137,7 @@ pub(crate) fn unpack_pe(
         image_base,
         ep_rva,
         found,
+        limit,
     )?;
     let source_size = bytes.len() as u64;
     let mut options = RebuildOptions::pe32(image_base, decoded.entrypoint_rva);
@@ -143,7 +149,8 @@ pub(crate) fn unpack_pe(
         options.resource_rva = resource.rva;
         options.resource_size = resource.size;
     }
-    let bytes = rebuild::rebuild_pe_from_sections(&decoded.bytes, &decoded.sections, options)?;
+    let bytes =
+        rebuild::rebuild_pe_from_sections(&decoded.bytes, &decoded.sections, options, limit)?;
     Ok(UnpackedArtifact {
         bytes,
         source_offset: 0,
@@ -162,6 +169,7 @@ fn inflate_petite(
     image_base: u32,
     pep: u32,
     version: u32,
+    limit: &UnpackLimit<'_>,
 ) -> Result<PetiteDecoded, &'static str> {
     let mut packed = if version == 2 {
         rva_index(
@@ -217,6 +225,7 @@ fn inflate_petite(
                 .try_fold(0usize, usize::checked_add)
                 .unwrap_or(buf.len())
                 .min(buf.len());
+            limit(output_capacity as u64)?;
             let mut output = Vec::with_capacity(output_capacity);
             let mut rebuild_sections = Vec::with_capacity(usects.len());
             for section in &usects {
@@ -579,7 +588,7 @@ mod tests {
     fn rejects_empty_petite_image() {
         let analysis = PeAnalysis::default();
         assert_eq!(
-            unpack_pe(&[], &analysis).unwrap_err(),
+            unpack_pe(&[], &analysis, UNLIMITED_UNPACK).unwrap_err(),
             "petite_section_count_too_low"
         );
     }

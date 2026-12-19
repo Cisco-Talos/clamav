@@ -338,13 +338,18 @@ pub(crate) fn analyze_with_options(bytes: &[u8], options: ElfAnalysisOptions) ->
         analysis.extracted_children = probe_section_children(bytes, &analysis.sections);
     }
     analysis.packers = detect_packers(bytes, &analysis);
-    analysis.unpacked_children = unpacker::unpack_elf(bytes, &analysis);
     analysis
 }
 
 #[cfg(test)]
 pub(crate) fn analyze(bytes: &[u8]) -> ElfAnalysis {
-    analyze_with_options(bytes, ElfAnalysisOptions::default())
+    let mut analysis = analyze_with_options(bytes, ElfAnalysisOptions::default());
+    unpack(bytes, &mut analysis, super::UNLIMITED_UNPACK);
+    analysis
+}
+
+pub(crate) fn unpack(bytes: &[u8], analysis: &mut ElfAnalysis, limit: &super::UnpackLimit<'_>) {
+    analysis.unpacked_children = unpacker::unpack_elf(bytes, analysis, limit);
 }
 
 fn parse_header(bytes: &[u8], analysis: &mut ElfAnalysis) -> Option<ElfHeader> {

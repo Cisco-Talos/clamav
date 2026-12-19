@@ -46,6 +46,10 @@
 //! wrapper used by current packer paths; multi-section PE64 rebuilds return a
 //! stable unsupported reason instead of emitting a malformed image.
 
+#[cfg(test)]
+use super::super::UNLIMITED_UNPACK;
+use super::super::UnpackLimit;
+
 const PE_OFFSET: usize = 0xd0;
 const PE32_OPTIONAL_HEADER_SIZE: usize = 0xe0;
 const PE64_OPTIONAL_HEADER_SIZE: usize = 0xf0;
@@ -112,6 +116,7 @@ pub(crate) fn rebuild_pe_from_sections(
     buffer: &[u8],
     sections: &[RebuildSection],
     options: RebuildOptions,
+    limit: &UnpackLimit<'_>,
 ) -> Result<Vec<u8>, &'static str> {
     if sections.is_empty() {
         return Err("pe_rebuild_no_sections");
@@ -120,12 +125,12 @@ pub(crate) fn rebuild_pe_from_sections(
         return Err("pe_rebuild_section_limit_exceeded");
     }
     match options.arch {
-        PeRebuildArch::Pe32 => rebuild_pe32_from_sections(buffer, sections, options),
+        PeRebuildArch::Pe32 => rebuild_pe32_from_sections(buffer, sections, options, limit),
         PeRebuildArch::Pe64 => {
             if sections.len() != 1 {
                 return Err("pe64_multi_section_rebuild_not_supported");
             }
-            rebuild_pe64_from_sections(buffer, sections, options)
+            rebuild_pe64_from_sections(buffer, sections, options, limit)
         }
     }
 }
@@ -136,6 +141,7 @@ pub(crate) fn wrap_payload_as_single_section_pe(
     image_base: u64,
     entrypoint_rva: u32,
     section_rva: u32,
+    limit: &UnpackLimit<'_>,
 ) -> Result<Vec<u8>, &'static str> {
     let raw_size = u32::try_from(payload.len()).map_err(|_| "pe_rebuild_size_overflow")?;
     let options = match arch {
@@ -154,6 +160,7 @@ pub(crate) fn wrap_payload_as_single_section_pe(
             raw_size,
         }],
         options,
+        limit,
     )
 }
 
@@ -161,6 +168,7 @@ fn rebuild_pe32_from_sections(
     buffer: &[u8],
     sections: &[RebuildSection],
     options: RebuildOptions,
+    limit: &UnpackLimit<'_>,
 ) -> Result<Vec<u8>, &'static str> {
     let rawbase_without_ghost = pe32_rawbase(sections.len())?;
     let header_image_size = align_u32(
@@ -191,6 +199,7 @@ fn rebuild_pe32_from_sections(
 
     validate_section_sources(buffer, sections)?;
 
+    limit(total as u64)?;
     let mut out = vec![0u8; total];
     write_mz_stub(&mut out, PE_OFFSET)?;
     write_pe32_header(&mut out, output_section_count, rawbase, options)?;
@@ -254,6 +263,7 @@ fn rebuild_pe64_from_sections(
     buffer: &[u8],
     sections: &[RebuildSection],
     options: RebuildOptions,
+    limit: &UnpackLimit<'_>,
 ) -> Result<Vec<u8>, &'static str> {
     let section = sections[0];
     validate_section_sources(buffer, sections)?;
@@ -270,6 +280,7 @@ fn rebuild_pe64_from_sections(
     if total as u64 > MAX_REBUILT_PE_BYTES {
         return Err("pe_rebuild_size_limit_exceeded");
     }
+    limit(total as u64)?;
     let mut out = vec![0u8; total];
     write_mz_stub(&mut out, PE_OFFSET)?;
     write_pe64_header(&mut out, 1, rawbase, options)?;
@@ -584,6 +595,7 @@ mod tests {
             0x0040_0000,
             0x1000,
             0x1000,
+            UNLIMITED_UNPACK,
         )
         .expect("rebuilt PE");
 
@@ -622,6 +634,7 @@ mod tests {
                 },
             ],
             RebuildOptions::pe32(0x0040_0000, 0x1000),
+            UNLIMITED_UNPACK,
         )
         .expect("rebuilt PE");
 
@@ -653,6 +666,7 @@ mod tests {
                 },
             ],
             RebuildOptions::pe32(0x0040_0000, 0x1000),
+            UNLIMITED_UNPACK,
         )
         .expect("rebuilt PE");
 
@@ -675,6 +689,7 @@ mod tests {
                 raw_size: 0x321,
             }],
             options,
+            UNLIMITED_UNPACK,
         )
         .expect("rebuilt PE");
 
@@ -695,6 +710,7 @@ mod tests {
                 raw_size: 4,
             }],
             RebuildOptions::pe32(0x0040_0000, 0x3000),
+            UNLIMITED_UNPACK,
         )
         .expect("rebuilt PE");
 
@@ -717,6 +733,7 @@ mod tests {
                 raw_size: 8,
             }],
             RebuildOptions::pe32(0x0040_0000, 0x1000),
+            UNLIMITED_UNPACK,
         )
         .expect_err("range rejected");
 
@@ -732,6 +749,7 @@ mod tests {
             0x0000_0001_4000_0000,
             0x1000,
             0x1000,
+            UNLIMITED_UNPACK,
         )
         .expect("rebuilt PE64");
 

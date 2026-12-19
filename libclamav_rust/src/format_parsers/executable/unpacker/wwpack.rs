@@ -17,6 +17,7 @@
 //! The mapped image size is capped and PE64 inputs are rejected to preserve
 //! `ClamAV`'s PE32-only `WWPack` path.
 
+use super::super::UnpackLimit;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{PeAnalysis, PeSection},
@@ -29,6 +30,7 @@ pub(crate) type WwpackUnpacked = UnpackedArtifact;
 pub(crate) fn unpack_pe(
     bytes: &[u8],
     analysis: &PeAnalysis,
+    limit: &UnpackLimit<'_>,
 ) -> Result<WwpackUnpacked, &'static str> {
     if analysis.is_64bit {
         return Err("wwpack_pe64_not_supported_by_clamav");
@@ -74,6 +76,7 @@ pub(crate) fn unpack_pe(
     if u64::from(image_size) > MAX_WWPACK_IMAGE_BYTES {
         return Err("wwpack_image_size_limit_exceeded");
     }
+    limit(u64::from(image_size))?;
     let mut image =
         vec![0u8; usize::try_from(image_size).map_err(|_| "wwpack_image_size_overflow")?];
     let head = usize::try_from(head).map_err(|_| "wwpack_header_size_overflow")?;
