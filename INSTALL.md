@@ -364,6 +364,21 @@ You can zip those up and attach those instead.
 
 The following is a complete list of CMake options unique to configuring ClamAV:
 
+- `ENABLE_SBOM` enables an SPDX 2.3 JSON software bill of materials. It requires
+  Python 3.8 or newer and uses the locked Cargo build to inventory Rust
+  libraries compiled for the selected target. The file is installed at
+  `share/clamav/sbom.spdx.json` on POSIX and `sbom.spdx.json` at the Windows
+  install root. The POSIX path follows `CMAKE_INSTALL_DATADIR`.
+
+  _Default: OFF_
+
+- `MUSSELS_SBOM_FILE` points to the dependency build's `sbom.spdx.json`. Set
+  `ENABLE_SBOM=ON` and use the corresponding `sbom.native.json` from the same
+  dependency bundle. ClamAV checks the inventory and selected library
+  checksums, then includes those components alongside Cargo and vendored
+  dependencies. Builds that use distro libraries can combine the ClamAV
+  build inventory with their package or image inventory.
+
 - `APP_CONFIG_DIRECTORY`: Program config directory.
   Relative to the `CMAKE_INSTALL_PREFIX` unless an absolute path is given.
 

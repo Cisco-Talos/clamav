@@ -191,7 +191,8 @@ function(cargo_vendor)
     message(STATUS "Running `cargo vendor` to collect dependencies for ${ARGS_TARGET}. This may take a while if the local crates.io index needs to be updated ...")
     make_directory(${CMAKE_SOURCE_DIR}/.cargo)
     execute_process(
-        COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${ARGS_BINARY_DIRECTORY}" ${cargo_EXECUTABLE} vendor "${CMAKE_SOURCE_DIR}/.cargo/vendor"
+        COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${ARGS_BINARY_DIRECTORY}"
+            ${cargo_EXECUTABLE} vendor --locked --versioned-dirs "${CMAKE_SOURCE_DIR}/.cargo/vendor"
         WORKING_DIRECTORY "${ARGS_SOURCE_DIRECTORY}"
         OUTPUT_VARIABLE CARGO_VENDOR_OUTPUT
         ERROR_VARIABLE CARGO_VENDOR_ERROR
@@ -294,44 +295,73 @@ function(add_rust_library)
 
     list(APPEND ARGS_ENVIRONMENT "CARGO_CMD=build" "CARGO_TARGET_DIR=${ARGS_BINARY_DIRECTORY}" "MAINTAINER_MODE=${MAINTAINER_MODE}" "CARGO_INCLUDE_DIRECTORIES=\"${ARGS_INCLUDE_DIRECTORIES}\"" "RUSTFLAGS=${RUSTFLAGS}")
 
+    set(cargo_default "${cargo_EXECUTABLE}")
+    set(cargo_arm64 "${cargo_EXECUTABLE}")
+    set(cargo_x86_64 "${cargo_EXECUTABLE}")
+    set(reports "")
+    set(sbom_dependencies "")
+    if(ENABLE_SBOM)
+        set(report_base "${ARGS_BINARY_DIRECTORY}/${ARGS_TARGET}-${CARGO_BUILD_TYPE}")
+        set(cargo_prefix "${CLAMAV_SBOM_PYTHON}" "${CLAMAV_SBOM_SCRIPT}" cargo)
+        set(cargo_default ${cargo_prefix} "${report_base}-${RUST_COMPILER_TARGET}.json"
+            "${RUST_COMPILER_TARGET}" "${rustc_EXECUTABLE}" "${cargo_EXECUTABLE}")
+        set(cargo_arm64 ${cargo_prefix} "${report_base}-aarch64-apple-darwin.json"
+            aarch64-apple-darwin "${rustc_EXECUTABLE}" "${cargo_EXECUTABLE}")
+        set(cargo_x86_64 ${cargo_prefix} "${report_base}-x86_64-apple-darwin.json"
+            x86_64-apple-darwin "${rustc_EXECUTABLE}" "${cargo_EXECUTABLE}")
+        if("${CMAKE_OSX_ARCHITECTURES}" MATCHES "^(arm64;x86_64|x86_64;arm64)$")
+            set(reports "${report_base}-aarch64-apple-darwin.json"
+                "${report_base}-x86_64-apple-darwin.json")
+        elseif("${CMAKE_OSX_ARCHITECTURES}" STREQUAL "arm64")
+            set(reports "${report_base}-aarch64-apple-darwin.json")
+        elseif("${CMAKE_OSX_ARCHITECTURES}" STREQUAL "x86_64")
+            set(reports "${report_base}-x86_64-apple-darwin.json")
+        else()
+            set(reports "${report_base}-${RUST_COMPILER_TARGET}.json")
+        endif()
+        set(sbom_dependencies "${CMAKE_SOURCE_DIR}/Cargo.lock"
+            "${CMAKE_SOURCE_DIR}/Cargo.toml" "${ARGS_SOURCE_DIRECTORY}/Cargo.toml"
+            "${CLAMAV_SBOM_SCRIPT}")
+    endif()
+
     # Build the library and generate the c-binding
     if("${CMAKE_OSX_ARCHITECTURES}" MATCHES "^(arm64;x86_64|x86_64;arm64)$")
         add_custom_command(
-            OUTPUT "${OUTPUT}"
-            COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_EXECUTABLE} ${MY_CARGO_ARGS} --target=x86_64-apple-darwin
-            COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_EXECUTABLE} ${MY_CARGO_ARGS} --target=aarch64-apple-darwin
+            OUTPUT "${OUTPUT}" ${reports}
+            COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_x86_64} ${MY_CARGO_ARGS} --target=x86_64-apple-darwin
+            COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_arm64} ${MY_CARGO_ARGS} --target=aarch64-apple-darwin
             COMMAND ${CMAKE_COMMAND} -E make_directory "${ARGS_BINARY_DIRECTORY}/${RUST_COMPILER_TARGET}/${CARGO_BUILD_TYPE}"
             COMMAND lipo -create ${ARGS_BINARY_DIRECTORY}/x86_64-apple-darwin/${CARGO_BUILD_TYPE}/lib${ARGS_TARGET}.a ${ARGS_BINARY_DIRECTORY}/aarch64-apple-darwin/${CARGO_BUILD_TYPE}/lib${ARGS_TARGET}.a -output "${OUTPUT}"
             WORKING_DIRECTORY "${ARGS_SOURCE_DIRECTORY}"
-            DEPENDS ${LIB_SOURCES}
+            DEPENDS ${LIB_SOURCES} ${sbom_dependencies}
             COMMENT "Building ${ARGS_TARGET} in ${ARGS_BINARY_DIRECTORY} with:  ${cargo_EXECUTABLE} ${MY_CARGO_ARGS_STRING}\n  Environment:  ${ARGS_ENVIRONMENT}")
     elseif("${CMAKE_OSX_ARCHITECTURES}" MATCHES "^(arm64)$")
         add_custom_command(
-            OUTPUT "${OUTPUT}"
-            COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_EXECUTABLE} ${MY_CARGO_ARGS} --target=aarch64-apple-darwin
+            OUTPUT "${OUTPUT}" ${reports}
+            COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_arm64} ${MY_CARGO_ARGS} --target=aarch64-apple-darwin
             WORKING_DIRECTORY "${ARGS_SOURCE_DIRECTORY}"
-            DEPENDS ${LIB_SOURCES}
+            DEPENDS ${LIB_SOURCES} ${sbom_dependencies}
             COMMENT "Building ${ARGS_TARGET} in ${ARGS_BINARY_DIRECTORY} with:  ${cargo_EXECUTABLE} ${MY_CARGO_ARGS_STRING}\n  Environment:  ${ARGS_ENVIRONMENT}")
-            elseif("${CMAKE_OSX_ARCHITECTURES}" MATCHES "^(x86_64)$")
+    elseif("${CMAKE_OSX_ARCHITECTURES}" MATCHES "^(x86_64)$")
         add_custom_command(
-            OUTPUT "${OUTPUT}"
-            COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_EXECUTABLE} ${MY_CARGO_ARGS} --target=x86_64-apple-darwin
+            OUTPUT "${OUTPUT}" ${reports}
+            COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_x86_64} ${MY_CARGO_ARGS} --target=x86_64-apple-darwin
             COMMAND ${CMAKE_COMMAND} -E make_directory "${ARGS_BINARY_DIRECTORY}/${RUST_COMPILER_TARGET}/${CARGO_BUILD_TYPE}"
             WORKING_DIRECTORY "${ARGS_SOURCE_DIRECTORY}"
-            DEPENDS ${LIB_SOURCES}
+            DEPENDS ${LIB_SOURCES} ${sbom_dependencies}
             COMMENT "Building ${ARGS_TARGET} in ${ARGS_BINARY_DIRECTORY} with:  ${cargo_EXECUTABLE} ${MY_CARGO_ARGS_STRING}\n  Environment:  ${ARGS_ENVIRONMENT}")
     else()
         add_custom_command(
-            OUTPUT "${OUTPUT}"
-            COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_EXECUTABLE} ${MY_CARGO_ARGS}
+            OUTPUT "${OUTPUT}" ${reports}
+            COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_default} ${MY_CARGO_ARGS}
             WORKING_DIRECTORY "${ARGS_SOURCE_DIRECTORY}"
-            DEPENDS ${LIB_SOURCES}
+            DEPENDS ${LIB_SOURCES} ${sbom_dependencies}
             COMMENT "Building ${ARGS_TARGET} in ${ARGS_BINARY_DIRECTORY} with:  ${cargo_EXECUTABLE} ${MY_CARGO_ARGS_STRING}\n  Environment:  ${ARGS_ENVIRONMENT}")
     endif()
 
     # Create a target from the build output
     add_custom_target(${ARGS_TARGET}_target
-        DEPENDS ${OUTPUT})
+        DEPENDS ${OUTPUT} ${reports})
 
     # Create a static imported library target from custom target
     add_library(${ARGS_TARGET} STATIC IMPORTED GLOBAL)
@@ -343,6 +373,7 @@ function(add_rust_library)
         PROPERTIES
         IMPORTED_LOCATION "${OUTPUT}"
         INTERFACE_INCLUDE_DIRECTORIES "${ARGS_SOURCE_DIRECTORY};${ARGS_BINARY_DIRECTORY}"
+            CLAMAV_SBOM_REPORTS "${reports}"
     )
 
     # Vendor the dependencies, if desired
