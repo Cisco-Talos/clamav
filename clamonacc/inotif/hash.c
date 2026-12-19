@@ -628,6 +628,26 @@ inline static int onas_get_dirname_idx(const char *pathname, size_t len)
     return idx;
 }
 
+/* FTS can retain the trailing slash on an explicitly included root,
+ * while the parent path derived from a child omits it. */
+static int onas_ht_get_parent(struct onas_ht *ht, const char *path, size_t len, struct onas_element **elem)
+{
+    int ret = onas_ht_get(ht, path, len, elem);
+
+    if (ret == CL_EARG && path[len - 1] != '/') {
+        char *with_slash = malloc(len + 2);
+        if (!with_slash) return CL_EMEM;
+
+        memcpy(with_slash, path, len);
+        with_slash[len]     = '/';
+        with_slash[len + 1] = '\0';
+        ret = onas_ht_get(ht, with_slash, len + 1, elem);
+        free(with_slash);
+    }
+
+    return ret;
+}
+
 /**
  * @brief Emancipates the specified child from the specified parent directory, typical done after a delete or move event
  *
@@ -649,7 +669,7 @@ int onas_ht_rm_child(struct onas_ht *ht, const char *prntpath, size_t prntlen, c
 
     if (idx <= 0) return CL_SUCCESS;
 
-    if (onas_ht_get(ht, prntpath, prntlen, &elem) != CL_SUCCESS) return CL_EARG;
+    if (onas_ht_get_parent(ht, prntpath, prntlen, &elem) != CL_SUCCESS) return CL_EARG;
 
     hnode = elem->data;
 
@@ -679,7 +699,7 @@ int onas_ht_add_child(struct onas_ht *ht, const char *prntpath, size_t prntlen, 
 
     if (idx <= 0) return CL_SUCCESS;
 
-    if (onas_ht_get(ht, prntpath, prntlen, &elem)) return CL_EARG;
+    if (onas_ht_get_parent(ht, prntpath, prntlen, &elem) != CL_SUCCESS) return CL_EARG;
     hnode = elem->data;
 
     return onas_add_hashnode_child(hnode, &(childpath[idx]));
@@ -694,11 +714,10 @@ int onas_ht_add_hierarchy(struct onas_ht *ht, const char *pathname)
 {
     if (!ht || !pathname) return CL_ENULLARG;
 
-    int ret           = 0;
-    FTS *ftsp         = NULL;
-    int ftspopts      = FTS_PHYSICAL | FTS_XDEV;
-    FTSENT *curr      = NULL;
-    FTSENT *childlist = NULL;
+    int ret      = 0;
+    FTS *ftsp    = NULL;
+    int ftspopts = FTS_PHYSICAL | FTS_XDEV;
+    FTSENT *curr = NULL;
 
     size_t len = strlen(pathname);
     char *prnt = onas_get_parent(pathname, len);
@@ -738,17 +757,15 @@ int onas_ht_add_hierarchy(struct onas_ht *ht, const char *pathname)
                 continue;
         }
 
-        if ((childlist = _priv_fts_children(ftsp, 0))) {
-            do {
-                if (childlist->fts_info == FTS_D) {
-                    if (CL_EMEM == onas_add_hashnode_child(hnode, childlist->fts_name)) {
-
-                        ret = CL_EMEM;
-                        onas_free_hashnode(hnode);
-                        goto out;
-                    }
-                }
-            } while ((childlist = childlist->fts_link));
+        /* Link directories when fts_read identifies them, rather than relying
+         * on fts_children to return FTS_D. Some implementations return
+         * FTS_NSOK for children until they are visited by fts_read. */
+        if (curr->fts_level > 0) {
+            ret = onas_add_hashnode_child(curr->fts_parent->fts_pointer, curr->fts_name);
+            if (ret != CL_SUCCESS) {
+                onas_free_hashnode(hnode);
+                goto out;
+            }
         }
 
         struct onas_element *elem = onas_element_init(hnode, hnode->pathname, hnode->pathlen);
@@ -765,6 +782,8 @@ int onas_ht_add_hierarchy(struct onas_ht *ht, const char *pathname)
             onas_free_element(elem);
             goto out;
         }
+
+        curr->fts_pointer = hnode;
     }
 
 out:
@@ -820,7 +839,7 @@ int onas_ht_rm_hierarchy(struct onas_ht *ht, const char *pathname, size_t len, i
             snprintf(child_path, size, "%s%s", hnode->pathname, curr->dirname);
         else
             snprintf(child_path, size, "%s/%s", hnode->pathname, curr->dirname);
-        onas_ht_rm_hierarchy(ht, child_path, size, level + 1);
+        onas_ht_rm_hierarchy(ht, child_path, strlen(child_path), level + 1);
         free(child_path);
     }
 
