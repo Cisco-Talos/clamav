@@ -369,6 +369,8 @@ const struct clam_option __clam_options[] = {
 
     {"DisableCache", "disable-cache", 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "This option allows you to disable clamd's caching feature.", "no"},
 
+    {"HashStoreMmap", "hash-store-mmap", 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "Keep the tables of hash signatures (.hdb, .hsb, .mdb, .msb, .imp, .fp, .sfp and their PUA variants) in a temporary file that is memory mapped read-only, instead of on the heap. Only a small in-memory filter and the pages touched by lookups then need to stay resident. The file is created in the temporary directory and removed right away.", "no"},
+
     {"VirusEvent", NULL, 0, CLOPT_TYPE_STRING, NULL, -1, NULL, 0, OPT_CLAMD, "Execute a command when virus is found.\nUse the following environment variables to identify the file and virus names:\n- $CLAM_VIRUSEVENT_FILENAME\n- $CLAM_VIRUSEVENT_VIRUSNAME\nNote: The '%v' virus name and '%f' filename format characters have been\ndisabled and will no longer be replaced with the virus or file name, due to\ncommand injection security concerns. Use the environment variables listed\nabove instead.\nFor the same reason, you should NOT use the environment variables directly\nin the command, but should use them carefully from your executed script.", "/opt/send_virus_alert_sms.sh"},
 
     {"ExitOnOOM", NULL, 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMD, "Stop the daemon when libclamav reports an out of memory condition.", "yes"},

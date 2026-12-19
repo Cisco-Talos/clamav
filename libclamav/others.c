@@ -821,6 +821,17 @@ cl_error_t cl_engine_set_num(struct cl_engine *engine, enum cl_engine_field fiel
                 engine->engine_options &= ~(ENGINE_OPTIONS_FIPS_LIMITS);
             }
             break;
+        case CL_ENGINE_HASH_STORE_MMAP:
+            if (engine->hm_hdb || engine->hm_mdb || engine->hm_imp || engine->hm_fp) {
+                cli_errmsg("cl_engine_set_num: CL_ENGINE_HASH_STORE_MMAP must be set before loading signatures\n");
+                return CL_EARG;
+            }
+            if (num) {
+                engine->engine_options |= ENGINE_OPTIONS_HASH_STORE_MMAP;
+            } else {
+                engine->engine_options &= ~(ENGINE_OPTIONS_HASH_STORE_MMAP);
+            }
+            break;
         default:
             cli_errmsg("cl_engine_set_num: Incorrect field number\n");
             return CL_EARG;
@@ -890,6 +901,8 @@ long long cl_engine_get_num(const struct cl_engine *engine, enum cl_engine_field
             return engine->bytecode_mode;
         case CL_ENGINE_DISABLE_CACHE:
             return engine->engine_options & ENGINE_OPTIONS_DISABLE_CACHE;
+        case CL_ENGINE_HASH_STORE_MMAP:
+            return (engine->engine_options & ENGINE_OPTIONS_HASH_STORE_MMAP) ? 1 : 0;
         case CL_ENGINE_CACHE_SIZE:
             return engine->cache_size;
         case CL_ENGINE_MAX_PARTITIONS:

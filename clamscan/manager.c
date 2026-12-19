@@ -1421,6 +1421,8 @@ int scanmanager(const struct optstruct *opts)
         cl_engine_set_num(engine, CL_ENGINE_CACHE_SIZE, opt->numarg);
     if (optget(opts, "disable-cache")->enabled)
         cl_engine_set_num(engine, CL_ENGINE_DISABLE_CACHE, 1);
+    if (optget(opts, "hash-store-mmap")->enabled)
+        cl_engine_set_num(engine, CL_ENGINE_HASH_STORE_MMAP, 1);
 
     if (optget(opts, "detect-pua")->enabled) {
         dboptions |= CL_DB_PUA;

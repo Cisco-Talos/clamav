@@ -37,23 +37,17 @@ typedef enum {
     HASH_PURPOSE_PE_IMPORT_DETECT       /** PE import hash malware detection (aka .imp) */
 } hash_purpose_t;
 
-struct cli_sz_hash {
-    uint8_t *hash_array;
-    const char **virusnames;
-    uint32_t items;
-};
+struct cli_hm_store;
 
 struct cli_hash_patt {
-    struct cli_htu32 sizehashes[CLI_HASH_AVAIL_TYPES];
-};
-
-struct cli_hash_wild {
-    struct cli_sz_hash hashes[CLI_HASH_AVAIL_TYPES];
+    struct cli_hm_store *store; /* NULL until the first hash is added */
 };
 
 cl_error_t hm_addhash_str(struct cl_engine *engine, hash_purpose_t purpose, const char *strhash, uint32_t size, const char *virusname);
+/* On success hm_addhash_bin() copies virusname into the store and releases
+ * it with MPOOL_FREE(); on failure the caller still owns it. */
 cl_error_t hm_addhash_bin(struct cl_engine *engine, hash_purpose_t purpose, const void *binhash, cli_hash_type_t type, uint32_t size, const char *virusname);
-void hm_flush(struct cli_matcher *root);
+cl_error_t hm_flush(struct cli_matcher *root);
 cl_error_t cli_hm_scan(const uint8_t *digest, uint32_t size, const char **virname, const struct cli_matcher *root, cli_hash_type_t type);
 cl_error_t cli_hm_scan_wild(const uint8_t *digest, const char **virname, const struct cli_matcher *root, cli_hash_type_t type);
 bool cli_hm_have_size(const struct cli_matcher *root, cli_hash_type_t type, uint32_t size);

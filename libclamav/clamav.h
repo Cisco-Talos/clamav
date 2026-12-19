@@ -242,6 +242,7 @@ struct cl_scan_options {
 #define ENGINE_OPTIONS_PE_DUMPCERTS     0x10
 #define ENGINE_OPTIONS_TMPDIR_RECURSION 0x20
 #define ENGINE_OPTIONS_FIPS_LIMITS      0x40
+#define ENGINE_OPTIONS_HASH_STORE_MMAP  0x80
 // clang-format on
 
 struct cl_engine;
@@ -343,6 +344,7 @@ enum cl_engine_field {
     CL_ENGINE_CVDCERTSDIR,         /** (char *) */
     CL_ENGINE_TMPDIR_RECURSION,    /** uint32_t */
     CL_ENGINE_FIPS_LIMITS,         /** uint32_t */
+    CL_ENGINE_HASH_STORE_MMAP,     /** uint32_t */
 };
 
 enum bytecode_security {

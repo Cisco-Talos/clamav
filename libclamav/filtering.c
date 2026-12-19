@@ -425,7 +425,7 @@ static inline int32_t spec_iter(const struct char_spec *spec)
     return count;
 }
 
-int filter_add_acpatt(struct filter *m, const struct cli_ac_patt *pat)
+int filter_add_acpatt(struct filter *m, const struct cli_ac_patt *pat, const char *virname)
 {
     unsigned i, j = 0, stop = 0, l = 0;
     uint16_t k0, k1;
@@ -446,7 +446,7 @@ int filter_add_acpatt(struct filter *m, const struct cli_ac_patt *pat)
 
     j = MIN(prefix_len + pat->length[0], MAXPATLEN);
     for (i = 0; i < j; i++) {
-        const uint16_t p = i < prefix_len ? pat->prefix[i] : pat->pattern[i - prefix_len];
+        const uint16_t p = i < prefix_len ? cli_ac_patt_sym(pat, 1, i) : cli_ac_patt_sym(pat, 0, i - prefix_len);
         if ((p & CLI_MATCH_METADATA) != CLI_MATCH_CHAR)
             break;
         patc[i] = (uint8_t)p;
@@ -454,14 +454,14 @@ int filter_add_acpatt(struct filter *m, const struct cli_ac_patt *pat)
     if (i == j) {
         /* all static, use add_static it has better heuristics for this
          * case */
-        return filter_add_static(m, patc, j, pat->virname);
+        return filter_add_static(m, patc, j, virname);
     }
     cli_perf_log_count(TRIE_ORIG_LEN, j > 8 ? 8 : j);
     i = 0;
     if (!prefix_len) {
-        while ((pat->pattern[i] & CLI_MATCH_METADATA) == CLI_MATCH_SPECIAL) {
+        while ((cli_ac_patt_sym(pat, 0, i) & CLI_MATCH_METADATA) == CLI_MATCH_SPECIAL) {
             /* we support only ALT_CHAR, skip the rest */
-            if (pat->special_table[altcnt]->type == 1)
+            if (cli_ac_ext(pat)->special_table[altcnt]->type == 1)
                 break;
             altcnt++;
             i++;
@@ -470,7 +470,7 @@ int filter_add_acpatt(struct filter *m, const struct cli_ac_patt *pat)
     /* transform AC characters into our representation */
     for (speci = 0; i < j && !stop; speci++, i++) {
         struct char_spec *spec = &chars[speci];
-        const uint16_t p       = i < prefix_len ? pat->prefix[i] : pat->pattern[i - prefix_len];
+        const uint16_t p       = i < prefix_len ? cli_ac_patt_sym(pat, 1, i) : cli_ac_patt_sym(pat, 0, i - prefix_len);
         spec->alt              = NULL;
         spec->negative         = 0;
         switch (p & CLI_MATCH_METADATA) {
@@ -498,16 +498,16 @@ int filter_add_acpatt(struct filter *m, const struct cli_ac_patt *pat)
                 spec->step  = 1;
                 break;
             case CLI_MATCH_SPECIAL:
-                assert(pat->special_table);
+                assert(cli_ac_ext(pat)->special_table);
                 /* assert(altcnt < pat->alt); */
-                assert(pat->special_table[altcnt]);
-                spec->negative = pat->special_table[altcnt]->negative;
-                switch (pat->special_table[altcnt++]->type) {
+                assert(cli_ac_ext(pat)->special_table[altcnt]);
+                spec->negative = cli_ac_ext(pat)->special_table[altcnt]->negative;
+                switch (cli_ac_ext(pat)->special_table[altcnt++]->type) {
                     case 1: /* ALT_CHAR */
                         spec->start = 0;
-                        spec->end   = pat->special_table[altcnt - 1]->num - 1;
+                        spec->end   = cli_ac_ext(pat)->special_table[altcnt - 1]->num - 1;
                         spec->step  = 1;
-                        spec->alt   = pat->special_table[altcnt - 1];
+                        spec->alt   = cli_ac_ext(pat)->special_table[altcnt - 1];
                         break;
                     default:
                         stop = 1;
@@ -549,9 +549,9 @@ int filter_add_acpatt(struct filter *m, const struct cli_ac_patt *pat)
     j = speci;
     if (j < 2) {
         if (stop)
-            cli_warnmsg("Don't know how to create filter for: %s\n", pat->virname);
+            cli_warnmsg("Don't know how to create filter for: %s\n", virname);
         else
-            cli_warnmsg("Subpattern too short: %s\n", pat->virname);
+            cli_warnmsg("Subpattern too short: %s\n", virname);
         return -1;
     }
 
@@ -680,15 +680,15 @@ int filter_add_acpatt(struct filter *m, const struct cli_ac_patt *pat)
     }
 
     if (best_score <= -0x7fffffff) {
-        cli_warnmsg("filter rejecting %s due to very bad score: %ld\n", pat->virname, (long)best_score);
+        cli_warnmsg("filter rejecting %s due to very bad score: %ld\n", virname, (long)best_score);
         return -1;
     }
     if (choices_cnt == 0) {
-        cli_warnmsg("filter rejecting %s because there are no viable choices", pat->virname);
+        cli_warnmsg("filter rejecting %s because there are no viable choices", virname);
         return -1;
     }
     assert(best_score_len >= 2);
-    detailed_dbg("filter %s score: %ld, %u (+ %u)\n", pat->virname, (long)best_score, best_score_i, best_score_len);
+    detailed_dbg("filter %s score: %ld, %u (+ %u)\n", virname, (long)best_score, best_score_i, best_score_len);
     /* Shift-Or like preprocessing */
     assert(1 < best_score_len);
     for (i = 0; i < best_score_len - 1; i++) {
@@ -702,7 +702,7 @@ int filter_add_acpatt(struct filter *m, const struct cli_ac_patt *pat)
                 SPEC_FOREACH(spec0, k0, spec1, k1)
                 {
                     if (!cc0 && !cc1 && !i) {
-                        detailed_dbg("filter (warning): subsignature begins with zero: %s\n", pat->virname);
+                        detailed_dbg("filter (warning): subsignature begins with zero: %s\n", virname);
                     }
                     filter_set_atpos(m, i, a);
                 }
@@ -718,7 +718,7 @@ int filter_add_acpatt(struct filter *m, const struct cli_ac_patt *pat)
                 SPEC_FOREACH(spec0, k0, spec1, k1)
                 {
                     if (!cc0 && !cc1) {
-                        detailed_dbg("filter (warning): subsignature ends with zero: %s\n", pat->virname);
+                        detailed_dbg("filter (warning): subsignature ends with zero: %s\n", virname);
                     }
                     filter_set_end(m, j, a);
                 }
