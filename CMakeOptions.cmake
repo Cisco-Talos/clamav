@@ -37,6 +37,9 @@ set(BYTECODE_RUNTIME
     "Bytecode Runtime, may be: 'llvm', 'interpreter', 'none'.")
 set_property(CACHE BYTECODE_RUNTIME PROPERTY STRINGS llvm interpreter none)
 
+option(ENABLE_SBOM "Generate an SPDX 2.3 software bill of materials for this build" OFF)
+set(MUSSELS_SBOM_FILE "" CACHE FILEPATH "Path to the Mussels SBOM in the dependency bundle")
+
 option(OPTIMIZE
     "Allow compiler optimizations.  Set to OFF to disable (i.e. to set -O0)."
     ON)

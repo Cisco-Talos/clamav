@@ -110,6 +110,11 @@ set(ENABLE_SYSTEMD_DEFAULT          ON)
 
 # See CMakeOptions.cmake for additional options.
 include(CMakeOptions.cmake)
+if(ENABLE_SBOM)
+    include(SBOM)
+elseif(MUSSELS_SBOM_FILE)
+    message(FATAL_ERROR "MUSSELS_SBOM_FILE requires ENABLE_SBOM")
+endif()
 
 # Set build type to RelWithDebInfo if not specified.
 # This must be done before pulling in the Rust module
@@ -1152,6 +1157,10 @@ add_subdirectory( docs )
 
 if(ENABLE_FUZZ)
     add_subdirectory( fuzz )
+endif()
+
+if(ENABLE_SBOM)
+    clamav_install_sbom()
 endif()
 
 if(WIN32)

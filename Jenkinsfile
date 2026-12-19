@@ -12,6 +12,8 @@ properties(
                 string(name: 'VERSION',
                        defaultValue: '1.6.0',
                        description: 'ClamAV version string'),
+                booleanParam(name: 'GENERATE_SBOM', defaultValue: false,
+                             description: 'Generate and verify SPDX SBOMs for release artifacts.'),
                 string(name: 'FRAMEWORK_BRANCH',
                        defaultValue: '1.6',
                        description: 'test-framework branch'),
@@ -116,6 +118,17 @@ pipeline {
 
                                 cpack --config CPackSourceConfig.cmake
                             """
+                            if (params.GENERATE_SBOM) {
+                                withEnv(["CLAMAV_RELEASE=${params.VERSION}"]) {
+                                    sh '''
+                                        (cd .. && cargo metadata --locked --offline --format-version=1) > cargo-metadata.json
+                                        for archive in clamav-"$CLAMAV_RELEASE"*.tar.gz; do
+                                            python3 ../cmake/sbom.py source "$archive" cargo-metadata.json "$CLAMAV_RELEASE"
+                                        done
+                                    '''
+                                }
+                                archiveArtifacts(artifacts: 'clamav-*.tar.gz.spdx.json,clamav-*.tar.gz.sbom-digests.json', onlyIfSuccessful: true)
+                            }
                             archiveArtifacts(artifacts: "clamav-${params.VERSION}*.tar.gz", onlyIfSuccessful: true)
 
                             sh """
@@ -140,7 +153,8 @@ pipeline {
                                     [$class: 'StringParameterValue', name: 'CLAMAV_JOB_NUMBER', value: "${BUILD_NUMBER}"],
                                     [$class: 'StringParameterValue', name: 'FRAMEWORK_BRANCH', value: "${params.FRAMEWORK_BRANCH}"],
                                     [$class: 'StringParameterValue', name: 'VERSION', value: "${params.VERSION}"],
-                                    [$class: 'StringParameterValue', name: 'SHARED_LIB_BRANCH', value: "${params.SHARED_LIB_BRANCH}"]
+                                    [$class: 'StringParameterValue', name: 'SHARED_LIB_BRANCH', value: "${params.SHARED_LIB_BRANCH}"],
+                                    booleanParam(name: 'GENERATE_SBOM', value: params.GENERATE_SBOM)
                                 ]
                             )
                             echo "${params.BUILD_PIPELINES_PATH}/${params.BUILD_PIPELINE} #${buildResult.number} succeeded."
