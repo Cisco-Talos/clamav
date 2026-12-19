@@ -448,7 +448,7 @@ int lzxd_decompress(struct lzxd_stream *lzx, off_t out_bytes) {
       /* read 1 bit. if bit=0, intel filesize = 0.
        * if bit=1, read intel filesize (32 bits) */
       j = 0; READ_BITS(i, 1); if (i) { READ_BITS(i, 16); READ_BITS(j, 16); }
-      lzx->intel_filesize = (i << 16) | j;
+      lzx->intel_filesize = (int) (((unsigned int) i << 16) | (unsigned int) j);
       lzx->header_read = 1;
     } 
 
