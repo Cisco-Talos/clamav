@@ -72,6 +72,10 @@ option(ENABLE_FUZZ
 option(ENABLE_EXTERNAL_MSPACK
     "Use external mspack instead of internal libclammspack.")
 
+option(ENABLE_VECTORSCAN
+    "Use Vectorscan (or Intel Hyperscan) as a pre-filter for body-based signature matching. Requires libhs."
+    OFF)
+
 option(ENABLE_JSON_SHARED
     "Prefer linking with libjson-c shared library instead of static."
     ON)

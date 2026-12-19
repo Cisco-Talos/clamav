@@ -45,6 +45,8 @@
 
 #define ACPATT_OPTION_ONCE 0x80
 
+struct cli_ac_lsig;
+
 struct cli_subsig_matches {
     uint32_t last;
     uint32_t next;
@@ -68,7 +70,26 @@ typedef struct cli_ac_data {
     /** Hashset for versioninfo matching */
     const struct cli_hashset *vinfo;
     uint32_t min_partno;
+    /** Bitmap of the lsigs that had a subsig match in this scan */
+    uint64_t *lsig_touched;
+#ifdef HAVE_VECTORSCAN
+    /** Number of buffers for which to skip the Vectorscan pre-filter, see matcher-hs.c */
+    uint32_t hs_backoff;
+#endif
 } cli_ac_data;
+
+/**
+ * @brief Record that a subsig of a logical signature matched in this scan.
+ *
+ * Must be called whenever lsigcnt[lsig_id][] or lsigsuboff_*[lsig_id][] are updated,
+ * because cli_exp_eval() skips lsigs that are not marked, unless they need to be
+ * evaluated anyway (see cli_ac_lsigs_build()).
+ */
+static inline void cli_ac_lsig_touch(struct cli_ac_data *mdata, uint32_t lsig_id)
+{
+    if (mdata->lsig_touched)
+        mdata->lsig_touched[lsig_id / 64] |= (uint64_t)1 << (lsig_id % 64);
+}
 
 struct cli_alt_node {
     uint16_t *str;
@@ -150,6 +171,17 @@ void lsig_increment_subsig_match(struct cli_ac_data *mdata, uint32_t lsig_id, ui
 cl_error_t cli_ac_initdata(struct cli_ac_data *data, uint32_t partsigs, uint32_t lsigs, uint32_t reloffsigs, uint8_t tracklen);
 
 /**
+ * @brief Initialize the per-scan matcher data for a matcher root.
+ *
+ * Same as cli_ac_initdata(), but sizes the lsig data after the lsig layout of
+ * the root (see cli_ac_lsigs_build()), which is much smaller.
+ *
+ * @param data  The matcher data to initialize.
+ * @param root  The matcher root. May be NULL.
+ */
+cl_error_t cli_ac_initdata_root(struct cli_ac_data *data, const struct cli_matcher *root);
+
+/**
  * @brief Increment the count for a subsignature of a logical signature.
  *
  * Increment a logical signature subsignature match count.
@@ -166,6 +198,38 @@ cl_error_t lsig_sub_matched(const struct cli_matcher *root, struct cli_ac_data *
 
 cl_error_t cli_ac_chkmacro(struct cli_matcher *root, struct cli_ac_data *data, unsigned lsigid1);
 int cli_ac_chklsig(const char *expr, const char *end, uint32_t *lsigcnt, unsigned int *cnt, uint64_t *ids, unsigned int parse_only);
+
+/**
+ * @brief Compile a logical expression for cli_ac_lsig_match().
+ *
+ * @param logic         The logical expression.
+ * @param[out] prog     The compiled expression; free() it.
+ * @param[out] prog_len Size of the compiled expression.
+ * @param[out] max_id   Highest subsig id used by the expression.
+ * @return cl_error_t   CL_SUCCESS; CL_EMALFDB if the expression is invalid;
+ *                      CL_BREAK if it can't be compiled (it then has to be evaluated with cli_ac_chklsig());
+ *                      CL_EMEM.
+ */
+cl_error_t cli_ac_lsig_compile(const char *logic, uint8_t **prog, size_t *prog_len, unsigned int *max_id);
+
+/**
+ * @brief Evaluate the logical expression of an lsig.
+ *
+ * Uses the compiled expression if there is one, else cli_ac_chklsig().
+ *
+ * @return int 1 if the expression matches, else 0.
+ */
+int cli_ac_lsig_match(const struct cli_ac_lsig *ac_lsig, const uint32_t *lsigcnt);
+
+/**
+ * @brief Prepare the lsigs of a matcher root for scanning.
+ *
+ * Compiles the logical expressions, lays out the per-scan subsig counters
+ * (cli_ac_initdata_root()) and decides which lsigs have to be evaluated even
+ * if none of their subsigs matched (cli_exp_eval()).
+ * Must be called once all signatures are loaded.
+ */
+cl_error_t cli_ac_lsigs_build(struct cli_matcher *root);
 void cli_ac_freedata(struct cli_ac_data *data);
 cl_error_t cli_ac_scanbuff(const unsigned char *buffer, uint32_t length, const char **virname, void **customdata, struct cli_ac_result **res, const struct cli_matcher *root, struct cli_ac_data *mdata, uint32_t offset, cli_file_t ftype, struct cli_matched_type **ftoffset, unsigned int mode, cli_ctx *ctx);
 cl_error_t cli_ac_buildtrie(struct cli_matcher *root);
@@ -180,5 +244,62 @@ void cli_ac_free(struct cli_matcher *root);
  * And `{n}` wildcards should have already been replaced with `??` characters and are included in the patterns.
  */
 cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const char *hexsig, uint8_t sigopts, uint32_t sigid, uint16_t parts, uint16_t partno, uint16_t rtype, uint16_t type, uint32_t mindist, uint32_t maxdist, const char *offset, const uint32_t *lsigid, unsigned int options);
+
+#ifdef HAVE_VECTORSCAN
+/**
+ * @brief A range of buffer positions for cli_ac_scanbuff_ranges().
+ *
+ * The automaton is (re)started from the root at `walk`, and matches are only
+ * looked up for trie positions in [start, end).  walk <= start <= end.
+ */
+struct cli_ac_range {
+    uint32_t walk;
+    uint32_t start;
+    uint32_t end;
+};
+
+/**
+ * @brief Same as cli_ac_scanbuff(), but only looks up matches whose trie part
+ * ends at a position inside one of the given ranges.
+ *
+ * Matches are still verified against the whole buffer. The ranges must be
+ * sorted, must not overlap, and each range's `walk` must be at least
+ * root->ac_maxdepth - 1 bytes before its `start` (or 0), and not before the
+ * previous range's end. For trie depths up to 3 the automaton state at a
+ * position only depends on the previous ac_maxdepth bytes, so the result is
+ * identical to cli_ac_scanbuff() whenever no match can be found outside the
+ * ranges (see matcher-hs.c).
+ */
+cl_error_t cli_ac_scanbuff_ranges(const unsigned char *buffer, uint32_t length, const char **virname, void **customdata, struct cli_ac_result **res, const struct cli_matcher *root, struct cli_ac_data *mdata, uint32_t offset, cli_file_t ftype, struct cli_matched_type **ftoffset, unsigned int mode, cli_ctx *ctx, const struct cli_ac_range *ranges, uint32_t nranges);
+
+/**
+ * @brief Find a byte string that every match of an AC sub-pattern must contain.
+ *
+ * Used to build the Vectorscan/Hyperscan pre-filter (see matcher-hs.c).
+ * The returned literal is chosen only from units that cli_ac_scanbuff() is
+ * guaranteed to have compared against bytes inside the scanned buffer before
+ * it reports a match: if the literal does not occur at the right place in a
+ * buffer, the pattern cannot match there. The trie part of the pattern is
+ * always such a literal, so the result is at least pattern->depth bytes long.
+ *
+ * Must be called after cli_ac_addpatt() (pattern->depth must be set).
+ *
+ * @param pattern        The AC sub-pattern.
+ * @param nocase_ok      256-entry table. Non-zero for a CLI_MATCH_NOCASE unit
+ *                       value whose case-insensitive comparison (in the current
+ *                       locale) can only match that value or its ASCII
+ *                       case-swapped twin.
+ * @param[out] literal   Receives the literal. Must have room for at least
+ *                       prefix_length[0] + length[0] bytes.
+ * @param[out] caseless  Set to true if the literal must be matched
+ *                       ASCII-case-insensitively.
+ * @param[out] start_min Smallest offset of the literal relative to the start
+ *                       of the trie part of a match (negative if the literal
+ *                       is in the prefix).
+ * @param[out] start_max Largest such offset.
+ * @return size_t        The length of the literal, 0 on error.
+ */
+size_t cli_ac_patt_required_literal(const struct cli_ac_patt *pattern, const uint8_t nocase_ok[256], uint8_t *literal, bool *caseless, int32_t *start_min, int32_t *start_max);
+#endif
 
 #endif

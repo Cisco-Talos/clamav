@@ -168,6 +168,10 @@ class TestCase(unittest.TestCase):
                                 '--log-file={} '.format(cls.path_tmp / "valgrind.log")                        + \
                                 '--error-exitcode=123'
 
+            # Valgrind reports the vectorized reads of the PCRE2 JIT code past the end
+            # of the subject as uses of uninitialised values. Use the PCRE2 interpreter.
+            os.environ['CLAMAV_PCRE_NO_JIT'] = '1'
+
         # cls.log.info(f"{cls.__name__} Environment:")
         # cls.log.info(f"  version:           {cls.version}")
         # cls.log.info(f"  path_source:       {cls.path_source}")

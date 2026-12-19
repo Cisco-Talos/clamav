@@ -123,6 +123,7 @@ libclamav requires these library dependencies:
 - `libiconv` (built-in to `libc` 99% of the time, not requires on Windows)
 - `pthreads` (provided by Linux/Unix; requires `pthreads-win32` on Windows)
 - `llvm` (optional, see: [Bytecode Runtime](#bytecode-runtime), below)
+- `libhs` from Vectorscan or Hyperscan (optional, enable with `ENABLE_VECTORSCAN=ON`)
 - `libcheck` (default, disable with `ENABLE_TESTS=OFF`)
 
 #### libfreshclam dependencies
@@ -512,6 +513,25 @@ The following is a complete list of CMake options unique to configuring ClamAV:
 
   _Default: `ON`_
 
+- `ENABLE_VECTORSCAN`: Use [Vectorscan](https://github.com/VectorCamp/vectorscan)
+  (or the API-compatible [Intel Hyperscan](https://github.com/intel/hyperscan))
+  as a pre-filter for body-based (`.ndb`, `.ldb`, `.db`) signature matching.
+  Before the Aho-Corasick and Boyer-Moore matchers run over a buffer, a
+  Hyperscan literal database tells them where a signature can possibly match,
+  so that they can skip the rest. Detection results are unchanged.
+
+  This mostly speeds up the scanning of large files that are not containers
+  (for example machine-learning model weights). Other files (executables,
+  text, archives) are scanned at about the same speed as without it. The cost
+  is a longer database load (about 3 seconds more for the full official
+  database) and about 20 MB more memory.
+
+  Requires the `libhs` library and headers (for example the `libvectorscan-dev`
+  or `libhyperscan-dev` package). The pre-filter can be turned off at run time
+  with the `CL_ENGINE_DISABLE_VECTORSCAN` engine setting.
+
+  _Default: `OFF`_
+
 - `MAINTAINER_MODE`: Generate Yara lexer and grammar C source with Flex & Bison.
   Generate Rust bindings (`libclamav_rust/src/sys.rs`).
   *To-do*: Also generate JS parse source with Gperf.
@@ -616,6 +636,15 @@ These options only apply if you use the `-D ENABLE_EXTERNAL_MSPACK=ON` option.
 ```sh
   -D MSPack_INCLUDE_DIR="_path to mspack header directory_"
   -D MSPack_LIBRARY="_filepath of libmspack library_"
+```
+
+### `libhs` (Vectorscan or Hyperscan)
+
+These options only apply if you use the `-D ENABLE_VECTORSCAN=ON` option.
+
+```sh
+  -D Vectorscan_INCLUDE_DIR="_path to hs.h header directory_"
+  -D Vectorscan_LIBRARY="_filepath of libhs library_"
 ```
 
 ### `iconv` (POSIX-only)

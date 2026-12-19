@@ -227,6 +227,7 @@ set(LIBCLAMAV_SOURCES
     matcher-byte-comp.c matcher-byte-comp.h
     matcher-hash.c      matcher-hash.h      matcher-hash-types.h
     matcher-pcre.c      matcher-pcre.h
+    matcher-pcre-lit.c  matcher-pcre-lit.h
     matcher.c           matcher.h
     regex_pcre.c        regex_pcre.h
     # Database
@@ -407,6 +408,13 @@ set(LIBCLAMAV_SOURCES
     udf.c               udf.h
 )
 
+if(HAVE_VECTORSCAN)
+    list(APPEND LIBCLAMAV_SOURCES
+        # Vectorscan/Hyperscan pre-filter for body-based signatures
+        matcher-hs.c        matcher-hs.h
+    )
+endif()
+
 if(ENABLE_SHARED_LIB)
     # The clamav shared library.
     add_library( clamav SHARED )
@@ -464,6 +472,10 @@ if(ENABLE_SHARED_LIB)
         target_link_libraries( clamav
             PUBLIC
                 ${APPLE_CORE_FOUNDATION} )
+    endif()
+
+    if(HAVE_VECTORSCAN)
+        target_link_libraries( clamav PRIVATE Vectorscan::hs )
     endif()
 
     set_target_properties( clamav PROPERTIES
@@ -591,6 +603,10 @@ if(ENABLE_STATIC_LIB)
         target_link_libraries( clamav_static
             PUBLIC
                 ${APPLE_CORE_FOUNDATION} )
+    endif()
+
+    if(HAVE_VECTORSCAN)
+        target_link_libraries( clamav_static PRIVATE Vectorscan::hs )
     endif()
 
     set_target_properties( clamav_static PROPERTIES

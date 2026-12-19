@@ -15,6 +15,46 @@ ClamAV 1.6.0 includes the following improvements and changes:
 
 ### Other improvements
 
+- Faster evaluation of logical signatures. Logical expressions are now compiled
+  once when the signatures are loaded instead of being parsed again for every
+  scanned object, the per-scan logical signature data is sized after the
+  actual number of subsignatures, and only the logical signatures that had a
+  subsignature match (or that can match without one) are evaluated.
+  Detection results are unchanged. With the official signature databases this
+  makes scanning files made of many small objects much faster, for example
+  about 5x for text-heavy PDFs, 2x for emails and PE files.
+
+- Faster PCRE subsignatures. Regular expressions are now JIT-compiled when
+  PCRE2 supports it. A regex is only run again with the PCRE2 interpreter when
+  the JIT finds a match or stops at a limit, so detection results and the
+  `PCREMatchLimit`/`PCRERecMatchLimit` semantics are unchanged. PCRE triggers
+  that can't be satisfied yet are no longer evaluated. With the official
+  signature databases this makes scanning office documents (OOXML, ODF) about
+  2x faster and emails about 25% faster. Setting the `CLAMAV_PCRE_NO_JIT`
+  environment variable disables the JIT.
+
+- PCRE subsignatures are skipped when they can't match: when the signatures are
+  loaded, a literal that every match of a regex must contain is extracted
+  (e.g. `Renv_Bruna.jar` from `/Renv_Bruna\.jar/`), and a regex is not run on
+  a buffer in which none of its literals occurs. All literals are searched for
+  in one pass over the buffer. Detection results are unchanged; regexes for
+  which no such literal can be found reliably run as before. With the official
+  signature databases a literal is found for about 60% of the regexes, and
+  for nearly all of those that run on office documents; this makes scanning
+  OOXML and ODF documents a further 1.7x-2x faster and emails about 1.4x
+  faster. Setting the `CLAMAV_PCRE_NO_PREFILTER` environment variable
+  disables this.
+
+- Added an optional Vectorscan/Hyperscan pre-filter for body-based signature
+  matching, enabled at build time with the CMake option
+  `-D ENABLE_VECTORSCAN=ON` (default `OFF`). It lets the Aho-Corasick and
+  Boyer-Moore matchers skip the parts of a scanned buffer where no signature
+  can match, which speeds up the scanning of large non-container files such as
+  machine-learning model weights. Detection results are unchanged. It makes
+  loading the signature databases slower and uses more memory; see
+  `INSTALL.md` for details. The pre-filter can be turned off at run time with
+  the `CL_ENGINE_DISABLE_VECTORSCAN` engine setting.
+
 ### Bug fixes
 
 ### Acknowledgments

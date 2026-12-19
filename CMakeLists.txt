@@ -537,6 +537,12 @@ else()
 endif()
 find_package(JSONC REQUIRED)
 
+if(ENABLE_VECTORSCAN)
+    find_package(Vectorscan REQUIRED)
+    # Set variable required by libclamav to use the Vectorscan/Hyperscan pre-filter
+    set(HAVE_VECTORSCAN 1)
+endif()
+
 set(LLVM_MAX_VER "13")
 set(LLVM_MIN_VER "8")
 
@@ -1255,7 +1261,14 @@ ${_}            openssl         ${e}${OPENSSL_INCLUDE_DIR}
 ${_}                            ${e}${OPENSSL_LIBRARIES}
 ${b}        JSON support:       ${e}
 ${_}            json-c          ${e}${JSONC_INCLUDE_DIRS}
-${_}                            ${e}${JSONC_LIBRARIES}
+${_}                            ${e}${JSONC_LIBRARIES}")
+if(ENABLE_VECTORSCAN)
+message("\
+${b}        Signature pre-filter:${e}
+${_}            vectorscan      ${e}${Vectorscan_INCLUDE_DIRS} ${Vectorscan_VERSION}
+${_}                            ${e}${Vectorscan_LIBRARIES}")
+endif()
+message("\
 ${b}        Threading support:  ${e}")
 if(WIN32)
 message("\

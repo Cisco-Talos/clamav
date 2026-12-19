@@ -370,6 +370,9 @@
 /* yara sources are compiled in */
 #define HAVE_YARA 1
 
+/* Define to 1 to use Vectorscan/Hyperscan as a body-signature pre-filter. */
+#cmakedefine HAVE_VECTORSCAN 1
+
 /* Define as const if the declaration of iconv() needs const. */
 #cmakedefine ICONV_CONST @ICONV_CONST@
 

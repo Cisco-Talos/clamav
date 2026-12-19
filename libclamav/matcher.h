@@ -112,6 +112,9 @@ struct cli_lsig_tdb {
 
 #define CLI_LSIG_FLAG_PRIVATE 0x01
 
+/* cli_ac_lsig.logic_flags */
+#define CLI_LSIG_LOGIC_COMPILED 0x01 /* u.logic_prog holds the compiled logical expression */
+
 typedef enum lsig_type {
     CLI_LSIG_NORMAL,
     CLI_YARA_NORMAL,
@@ -119,13 +122,20 @@ typedef enum lsig_type {
 } lsig_type_t;
 
 struct cli_bc;
+struct cli_pcre_lits;
+#ifdef HAVE_VECTORSCAN
+struct cli_hs_matcher;
+#endif
 struct cli_ac_lsig {
     uint32_t id;
     unsigned bc_idx;
     lsig_type_t type;
     uint8_t flag;
+    uint8_t logic_flags;
+    uint8_t logic_max_id; /* highest subsig id used by the compiled expression */
     union {
         char *logic;
+        uint8_t *logic_prog; /* if (logic_flags & CLI_LSIG_LOGIC_COMPILED) */
         uint8_t *code_start;
     } u;
     char *virname;
@@ -150,6 +160,9 @@ struct cli_matcher {
     /* Extended Aho-Corasick */
     uint32_t ac_partsigs, ac_nodes, ac_lists, ac_patterns, ac_lsigs;
     struct cli_ac_lsig **ac_lsigtable;
+    uint32_t *ac_lsig_slot;     /* index of each lsig's first subsig counter in the per-scan arrays */
+    uint32_t ac_lsig_slots;     /* number of subsig counters needed for all lsigs */
+    uint64_t *ac_lsig_evalmask; /* bitmap: lsigs to evaluate even when none of their subsigs matched */
     struct cli_ac_node *ac_root, **ac_nodetable;
     struct cli_ac_list **ac_listtable;
     struct cli_ac_patt **ac_pattable;
@@ -165,6 +178,7 @@ struct cli_matcher {
     uint32_t pcre_metas;
     struct cli_pcre_meta **pcre_metatable;
     uint32_t pcre_reloff_num, pcre_absoff_num;
+    struct cli_pcre_lits *pcre_lits; /* required literals of the regexes, see matcher-pcre-lit.h */
 
     /* Byte Compare */
     uint32_t bcomp_metas;
@@ -180,6 +194,11 @@ struct cli_matcher {
     struct cli_ac_node ***trans_array;
     size_t trans_cnt;
     size_t trans_capacity;
+
+#ifdef HAVE_VECTORSCAN
+    /* Vectorscan/Hyperscan pre-filter for AC and BM (see matcher-hs.c) */
+    struct cli_hs_matcher *hs;
+#endif
 
 #ifdef USE_MPOOL
     mpool_t *mempool;

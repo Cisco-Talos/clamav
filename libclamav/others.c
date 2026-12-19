@@ -821,6 +821,16 @@ cl_error_t cl_engine_set_num(struct cl_engine *engine, enum cl_engine_field fiel
                 engine->engine_options &= ~(ENGINE_OPTIONS_FIPS_LIMITS);
             }
             break;
+#ifdef HAVE_VECTORSCAN
+        case CL_ENGINE_DISABLE_VECTORSCAN:
+            /* Must be set before cl_engine_compile(). */
+            if (num) {
+                engine->engine_options |= ENGINE_OPTIONS_DISABLE_VECTORSCAN;
+            } else {
+                engine->engine_options &= ~(ENGINE_OPTIONS_DISABLE_VECTORSCAN);
+            }
+            break;
+#endif
         default:
             cli_errmsg("cl_engine_set_num: Incorrect field number\n");
             return CL_EARG;
@@ -890,6 +900,10 @@ long long cl_engine_get_num(const struct cl_engine *engine, enum cl_engine_field
             return engine->bytecode_mode;
         case CL_ENGINE_DISABLE_CACHE:
             return engine->engine_options & ENGINE_OPTIONS_DISABLE_CACHE;
+#ifdef HAVE_VECTORSCAN
+        case CL_ENGINE_DISABLE_VECTORSCAN:
+            return engine->engine_options & ENGINE_OPTIONS_DISABLE_VECTORSCAN;
+#endif
         case CL_ENGINE_CACHE_SIZE:
             return engine->cache_size;
         case CL_ENGINE_MAX_PARTITIONS:
