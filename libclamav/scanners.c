@@ -5896,7 +5896,9 @@ cl_error_t cli_magic_scan_buff(const void *buffer, size_t length, cli_ctx *ctx, 
  *                            The caller is responsible for freeing this string.
  * @return cl_error_t         CL_SUCCESS if no error occured.
  *                            Otherwise a CL_E* error code.
- *                            Does NOT return CL_VIRUS for a signature match. Check the `verdict_out` parameter instead.
+ *                            A signature match can also return CL_VIRUS: a strong indicator does, except in
+ *                            all-match mode. All-match scans and potentially unwanted matches return CL_SUCCESS,
+ *                            so check `verdict_out` as well as the return value.
  */
 static cl_error_t scan_common(
     cl_fmap_t *map,
