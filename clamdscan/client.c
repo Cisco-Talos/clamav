@@ -177,6 +177,7 @@ int16_t ping_clamd(const struct optstruct *opts)
     uint64_t i                  = 0;
     const struct optstruct *opt = NULL;
     int64_t sockd               = -1;
+    bool connected              = false;
     struct RCVLN rcv;
     char *buff   = NULL;
     uint16_t ret = 0;
@@ -224,6 +225,7 @@ int16_t ping_clamd(const struct optstruct *opts)
     do {
         uint64_t waited = 0;
 
+        connected = false;
         if ((sockd = dconnect(clamdopts)) >= 0) {
             const char zPING[] = "zPING";
             time_t ping_start;
@@ -231,20 +233,22 @@ int16_t ping_clamd(const struct optstruct *opts)
             /* Bound the wait for the reply, so a peer that never answers cannot block forever. */
             uint64_t recv_seconds = interval > 0 ? interval : 1;
 #ifdef _WIN32
-            DWORD recv_timeout = (DWORD)(recv_seconds * 1000);
+            DWORD recv_timeout = recv_seconds > MAXDWORD / 1000 ? MAXDWORD : (DWORD)(recv_seconds * 1000);
 #else
             struct timeval recv_timeout;
             recv_timeout.tv_sec  = (time_t)recv_seconds;
             recv_timeout.tv_usec = 0;
 #endif
-            if (setsockopt((int)sockd, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout, sizeof(recv_timeout)) == -1) {
-                logg(LOGG_DEBUG, "setsockopt(SO_RCVTIMEO) error: %s\n", strerror(errno));
-            }
 
+            connected = true;
             recvlninit(&rcv, sockd);
             ping_start = time(NULL);
 
-            if (sendln(sockd, zPING, sizeof(zPING))) {
+            if (setsockopt((int)sockd, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout, sizeof(recv_timeout)) == -1) {
+                logg(LOGG_ERROR, "setsockopt(SO_RCVTIMEO) error: %s\n", strerror(errno));
+                closesocket(sockd);
+                sockd = -1;
+            } else if (sendln(sockd, zPING, sizeof(zPING))) {
                 logg(LOGG_DEBUG, "PING failed...\n");
                 closesocket(sockd);
                 sockd = -1;
@@ -267,7 +271,12 @@ int16_t ping_clamd(const struct optstruct *opts)
         }
 
         if (i + 1 < attempts) {
-            if (optget(opts, "wait")->enabled) {
+            if (connected) {
+                if (optget(opts, "wait")->enabled)
+                    logg(LOGG_DEBUG, "PING failed, will try again\n");
+                else
+                    logg(LOGG_INFO, "PING failed, will PING again\n");
+            } else if (optget(opts, "wait")->enabled) {
                 if (interval == 1)
                     logg(LOGG_DEBUG, "Could not connect, will try again in %lu second\n", interval);
                 else
@@ -288,7 +297,10 @@ int16_t ping_clamd(const struct optstruct *opts)
     /* timed out */
     ret = 1;
     if (optget(opts, "wait")->enabled) {
-        logg(LOGG_INFO, "Wait timeout exceeded; Could not connect to clamd\n");
+        if (connected)
+            logg(LOGG_INFO, "Wait timeout exceeded; No response from clamd\n");
+        else
+            logg(LOGG_INFO, "Wait timeout exceeded; Could not connect to clamd\n");
     } else {
         logg(LOGG_INFO, "PING timeout exceeded; No response from clamd\n");
     }

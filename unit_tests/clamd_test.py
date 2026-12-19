@@ -413,7 +413,7 @@ class TC(testcase.TestCase):
         elapsed = time.monotonic() - start
 
         assert output.ec == 21  # CL_ETIMEOUT
-        self.verify_output(output.out, expected=['PING timeout exceeded'], unexpected=['PONG'])
+        self.verify_output(output.out, expected=['PING timeout exceeded'], unexpected=['PONG', 'Could not connect'])
         return elapsed
 
     def test_clamd_01a_ping_peer_closes(self):
@@ -447,6 +447,7 @@ class TC(testcase.TestCase):
 
         with FakeClamd(reply=b'PONG-not-clamd\0') as peer:
             self._ping_fake_clamd(peer)
+            assert peer.pings_received >= 1
 
     def test_clamd_02_clamdscan_version(self):
         '''
