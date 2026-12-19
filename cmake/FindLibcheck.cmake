@@ -81,23 +81,27 @@ else()
     )
     set(_libcheck_is_shared FALSE)
     if(WIN32 AND LIBCHECK_LIBRARY)
+        set(LIBCHECK_RUNTIME_LIBRARY "${LIBCHECK_RUNTIME_LIBRARY}" CACHE FILEPATH "Override the Check runtime DLL")
         get_filename_component(_libcheck_library_name "${LIBCHECK_LIBRARY}" NAME_WE)
         string(TOLOWER "${_libcheck_library_name}" _libcheck_library_name_lower)
         if(_libcheck_library_name_lower MATCHES "(dynamic|shared)" OR LIBCHECK_RUNTIME_LIBRARY)
             set(_libcheck_is_shared TRUE)
-            get_filename_component(_libcheck_library_dir "${LIBCHECK_LIBRARY}" DIRECTORY)
-            find_file(LIBCHECK_RUNTIME_LIBRARY
-                NAMES
-                checkDynamic.dll
-                check.dll
-                HINTS
-                "${_libcheck_library_dir}/../bin"
-                "${_libcheck_library_dir}"
-                PATHS
-                ${LIBCHECK_ROOT_DIR}
-                PATH_SUFFIXES
-                bin
-            )
+            if(LIBCHECK_RUNTIME_LIBRARY)
+                set(_libcheck_runtime_library "${LIBCHECK_RUNTIME_LIBRARY}")
+            else()
+                # Resolve the DLL again when the selected import library changes.
+                get_filename_component(_libcheck_library_dir "${LIBCHECK_LIBRARY}" DIRECTORY)
+                find_file(_libcheck_detected_dll
+                    NAMES checkDynamic.dll check.dll
+                    PATHS "${_libcheck_library_dir}/../bin" "${_libcheck_library_dir}"
+                    NO_DEFAULT_PATH
+                )
+                set(_libcheck_runtime_library "${_libcheck_detected_dll}")
+                unset(_libcheck_detected_dll CACHE)
+            endif()
+            if(NOT EXISTS "${_libcheck_runtime_library}" OR IS_DIRECTORY "${_libcheck_runtime_library}")
+                set(_libcheck_runtime_library "")
+            endif()
         endif()
     endif()
 
@@ -121,7 +125,7 @@ else()
         list(APPEND _libcheck_extra_required LIBCHECK_SUBUNIT_LIBRARY)
     endif()
     if(_libcheck_is_shared)
-        list(APPEND _libcheck_extra_required LIBCHECK_RUNTIME_LIBRARY)
+        list(APPEND _libcheck_extra_required _libcheck_runtime_library)
     endif()
 
     include(FindPackageHandleStandardArgs)
@@ -138,7 +142,7 @@ else()
                 add_library(libcheck::check SHARED IMPORTED)
                 set_target_properties(libcheck::check PROPERTIES
                     IMPORTED_IMPLIB "${LIBCHECK_LIBRARY}"
-                    IMPORTED_LOCATION "${LIBCHECK_RUNTIME_LIBRARY}"
+                    IMPORTED_LOCATION "${_libcheck_runtime_library}"
                     INTERFACE_COMPILE_DEFINITIONS "CK_DLL_EXP=_declspec(dllimport)")
             else()
                 add_library(libcheck::check UNKNOWN IMPORTED)
