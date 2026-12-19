@@ -2531,12 +2531,8 @@ rfc2231(const char *in)
         field = LANGUAGE;
     }
 
-    if (ptr == NULL) { /* quick return */
-        out = ret = cli_safer_strdup(in);
-        while (*out)
-            *out++ &= 0x7F;
-        return ret;
-    }
+    if (ptr == NULL) /* quick return */
+        return cli_safer_strdup(in);
 
     cli_dbgmsg("rfc2231 '%s'\n", in);
 
