@@ -39,6 +39,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <string.h>
 
 #include <json.h>
 
@@ -594,25 +595,34 @@ struct unaligned_ptr {
 static inline int64_t cli_readint64(const void *buff)
 {
     int64_t ret;
-    ret = (int64_t)((const char *)buff)[0] & 0xff;
-    ret |= (int64_t)(((const char *)buff)[1] & 0xff) << 8;
-    ret |= (int64_t)(((const char *)buff)[2] & 0xff) << 16;
-    ret |= (int64_t)(((const char *)buff)[3] & 0xff) << 24;
+    uint64_t value;
+    const uint8_t *bytes = (const uint8_t *)buff;
 
-    ret |= (int64_t)(((const char *)buff)[4] & 0xff) << 32;
-    ret |= (int64_t)(((const char *)buff)[5] & 0xff) << 40;
-    ret |= (int64_t)(((const char *)buff)[6] & 0xff) << 48;
-    ret |= (int64_t)(((const char *)buff)[7] & 0xff) << 56;
+    value = (uint64_t)bytes[0];
+    value |= (uint64_t)bytes[1] << 8;
+    value |= (uint64_t)bytes[2] << 16;
+    value |= (uint64_t)bytes[3] << 24;
+    value |= (uint64_t)bytes[4] << 32;
+    value |= (uint64_t)bytes[5] << 40;
+    value |= (uint64_t)bytes[6] << 48;
+    value |= (uint64_t)bytes[7] << 56;
+    /* Preserve the sign bit without an implementation-defined conversion. */
+    memcpy(&ret, &value, sizeof(ret));
     return ret;
 }
 
 static inline int32_t cli_readint32(const void *buff)
 {
     int32_t ret;
-    ret = (int32_t)((const char *)buff)[0] & 0xff;
-    ret |= (int32_t)(((const char *)buff)[1] & 0xff) << 8;
-    ret |= (int32_t)(((const char *)buff)[2] & 0xff) << 16;
-    ret |= (int32_t)(((const char *)buff)[3] & 0xff) << 24;
+    uint32_t value;
+    const uint8_t *bytes = (const uint8_t *)buff;
+
+    value = (uint32_t)bytes[0];
+    value |= (uint32_t)bytes[1] << 8;
+    value |= (uint32_t)bytes[2] << 16;
+    value |= (uint32_t)bytes[3] << 24;
+    /* Preserve the sign bit without an implementation-defined conversion. */
+    memcpy(&ret, &value, sizeof(ret));
     return ret;
 }
 
