@@ -30,6 +30,9 @@
 #
 # ``LIBCHECK_ROOT_DIR``
 #  The root to search for libcheck.
+#
+# ``LIBCHECK_RUNTIME_LIBRARY``
+#  The Check DLL used with a shared import library on Windows.
 
 set(LIBCHECK_ROOT_DIR "${LIBCHECK_ROOT_DIR}" CACHE PATH "Root to search for libcheck")
 
@@ -65,6 +68,32 @@ find_library(LIBCHECK_LIBRARY
     PATH_SUFFIXES
     lib
 )
+set(_libcheck_is_shared FALSE)
+if(WIN32 AND LIBCHECK_LIBRARY)
+    set(LIBCHECK_RUNTIME_LIBRARY "${LIBCHECK_RUNTIME_LIBRARY}" CACHE FILEPATH "Override the Check runtime DLL")
+    get_filename_component(_libcheck_library_name "${LIBCHECK_LIBRARY}" NAME_WE)
+    string(TOLOWER "${_libcheck_library_name}" _libcheck_library_name_lower)
+    if(_libcheck_library_name_lower MATCHES "(dynamic|shared)" OR LIBCHECK_RUNTIME_LIBRARY)
+        set(_libcheck_is_shared TRUE)
+        if(LIBCHECK_RUNTIME_LIBRARY)
+            set(_libcheck_runtime_library "${LIBCHECK_RUNTIME_LIBRARY}")
+        else()
+            # Resolve the DLL again when the selected import library changes.
+            get_filename_component(_libcheck_library_dir "${LIBCHECK_LIBRARY}" DIRECTORY)
+            find_file(_libcheck_detected_dll
+                NAMES checkDynamic.dll check.dll
+                PATHS "${_libcheck_library_dir}/../bin" "${_libcheck_library_dir}"
+                NO_DEFAULT_PATH
+            )
+            set(_libcheck_runtime_library "${_libcheck_detected_dll}")
+            unset(_libcheck_detected_dll CACHE)
+        endif()
+        if(NOT EXISTS "${_libcheck_runtime_library}" OR IS_DIRECTORY "${_libcheck_runtime_library}")
+            set(_libcheck_runtime_library "")
+        endif()
+    endif()
+endif()
+
 find_library(LIBCHECK_SUBUNIT_LIBRARY
     NAMES
     subunit
@@ -84,6 +113,9 @@ set(_libcheck_extra_required)
 if(PC_LIBCHECK_FOUND AND "${PC_LIBCHECK_LIBRARIES}" MATCHES "subunit")
     list(APPEND _libcheck_extra_required LIBCHECK_SUBUNIT_LIBRARY)
 endif()
+if(_libcheck_is_shared)
+    list(APPEND _libcheck_extra_required _libcheck_runtime_library)
+endif()
 
 include(FindPackageHandleStandardArgs)
 find_package_handle_standard_args(Libcheck
@@ -91,18 +123,27 @@ find_package_handle_standard_args(Libcheck
     LIBCHECK_INCLUDE_DIR
     LIBCHECK_LIBRARY
     THREADS_FOUND
+    ${_libcheck_extra_required}
 )
 if(LIBCHECK_FOUND)
     if(NOT TARGET libcheck::check)
-        add_library(libcheck::check UNKNOWN IMPORTED)
+        if(_libcheck_is_shared)
+            add_library(libcheck::check SHARED IMPORTED)
+            set_target_properties(libcheck::check PROPERTIES
+                IMPORTED_IMPLIB "${LIBCHECK_LIBRARY}"
+                IMPORTED_LOCATION "${_libcheck_runtime_library}"
+                INTERFACE_COMPILE_DEFINITIONS "CK_DLL_EXP=_declspec(dllimport)")
+        else()
+            add_library(libcheck::check UNKNOWN IMPORTED)
+            set_target_properties(libcheck::check PROPERTIES
+                IMPORTED_LOCATION "${LIBCHECK_LIBRARY}")
+        endif()
 
         set_target_properties(libcheck::check PROPERTIES
-            INTERFACE_INCLUDE_DIRECTORIES "${LIBCHECK_INCLUDE_DIR}")
-        set_target_properties(libcheck::check PROPERTIES
             IMPORTED_LINK_INTERFACE_LANGUAGES "C"
-            IMPORTED_LOCATION ${LIBCHECK_LIBRARY})
+            INTERFACE_INCLUDE_DIRECTORIES "${LIBCHECK_INCLUDE_DIR}")
         set_property(TARGET libcheck::check PROPERTY
-                IMPORTED_LINK_INTERFACE_LIBRARIES Threads::Threads)
+            IMPORTED_LINK_INTERFACE_LIBRARIES Threads::Threads)
 
         # if we found librt or libm, link them.
         if(LIBCHECK_LIBRT)
@@ -119,6 +160,6 @@ if(LIBCHECK_FOUND)
         endif()
 
     endif()
-    mark_as_advanced(LIBCHECK_INCLUDE_DIR LIBCHECK_LIBRARY LIBCHECK_SUBUNIT_LIBRARY)
+    mark_as_advanced(LIBCHECK_INCLUDE_DIR LIBCHECK_LIBRARY LIBCHECK_RUNTIME_LIBRARY LIBCHECK_SUBUNIT_LIBRARY)
 endif()
 mark_as_advanced(LIBCHECK_ROOT_DIR LIBCHECK_LIBRT LIBCHECK_LIBM)
