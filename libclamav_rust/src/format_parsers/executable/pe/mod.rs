@@ -109,6 +109,8 @@ const MAX_DATA_DIRECTORIES: usize = 16;
 const MAX_RETAINED_IMPORT_DLLS: usize = 128;
 const MAX_HASHED_IMPORT_DLLS: usize = 1024;
 const MAX_IMPORTS_PER_DLL: usize = 1024;
+// Limit total thunk decoding even when many descriptors alias the same data.
+const MAX_IMPORT_THUNKS: usize = 65_536;
 const MAX_EXPORTS: usize = 512;
 const MAX_RESOURCE_ENTRIES: usize = 512;
 const MAX_RESOURCE_CHILDREN: usize = 64;
@@ -972,6 +974,7 @@ fn parse_imports(
         return;
     };
     let mut descriptor_count = 0usize;
+    let mut remaining_thunks = MAX_IMPORT_THUNKS;
     loop {
         if descriptor_offset
             .checked_add(20)
@@ -1010,18 +1013,37 @@ fn parse_imports(
                 .filter(|offset| *offset != 0)
         };
         let thunk_offset = map_thunk(original_first_thunk).or_else(|| map_thunk(first_thunk));
-        let (imports, imports_omitted) = parse_import_thunks(
+        let retain = options.collect_imports && descriptor_count <= MAX_RETAINED_IMPORT_DLLS;
+        let compute_hash = hasher.is_some();
+        if !compute_hash && !retain {
+            break;
+        }
+        let normalized_dll = if compute_hash {
+            normalized_import_library_name(&dll)
+        } else {
+            None
+        };
+        let mut hash_import = |import: &PeImport| {
+            if let Some((hasher, normalized_dll)) = hasher.as_mut().zip(normalized_dll.as_deref())
+                && let Some(function) = normalized_import_function_name(&dll, import)
+            {
+                hasher.add_import(normalized_dll, function.as_ref());
+            }
+        };
+        let (imports, imports_omitted, work_exhausted) = parse_import_thunks(
             bytes,
             thunk_offset,
             is_64bit,
             &analysis.sections,
             &mut rva_cache,
             &mut analysis.parse_errors,
+            PeImportWalk {
+                retained_limit: if retain { MAX_IMPORTS_PER_DLL } else { 0 },
+                remaining_thunks: &mut remaining_thunks,
+                emit: compute_hash.then_some(&mut hash_import),
+            },
         );
-        if let Some(hasher) = &mut hasher {
-            hasher.add_library(&dll, &imports, imports_omitted);
-        }
-        if options.collect_imports && descriptor_count <= MAX_RETAINED_IMPORT_DLLS {
+        if retain {
             let descriptor_rva = if let Some(rva) = descriptor_count
                 .saturating_sub(1)
                 .checked_mul(20)
@@ -1041,6 +1063,12 @@ fn parse_imports(
                 imports_omitted,
             });
         }
+        if work_exhausted {
+            if let Some(hasher) = &mut hasher {
+                hasher.imports_omitted = true;
+            }
+            break;
+        }
         let Some(next_descriptor_offset) = descriptor_offset.checked_add(20) else {
             push_error(
                 &mut analysis.parse_errors,
@@ -1053,6 +1081,12 @@ fn parse_imports(
     analysis.import_hashes = hasher.and_then(PeImportHasher::finish);
 }
 
+struct PeImportWalk<'a> {
+    retained_limit: usize,
+    remaining_thunks: &'a mut usize,
+    emit: Option<&'a mut dyn FnMut(&PeImport)>,
+}
+
 fn parse_import_thunks(
     bytes: &[u8],
     thunk_offset: Option<usize>,
@@ -1060,10 +1094,11 @@ fn parse_import_thunks(
     sections: &[PeSection],
     rva_cache: &mut Option<PeRvaCache>,
     parse_errors: &mut Vec<String>,
-) -> (Vec<PeImport>, usize) {
+    mut walk: PeImportWalk<'_>,
+) -> (Vec<PeImport>, usize, bool) {
     let Some(mut thunk_offset) = thunk_offset else {
         push_error(parse_errors, "import_thunk_unmapped");
-        return (Vec::new(), 0);
+        return (Vec::new(), 0, false);
     };
     let thunk_size = if is_64bit { 8 } else { 4 };
     let ordinal_mask = if is_64bit {
@@ -1094,46 +1129,61 @@ fn parse_import_thunks(
         if thunk == 0 {
             break;
         }
-        if imports.len() >= MAX_IMPORTS_PER_DLL {
-            omitted = 1;
+        if imports.len() == walk.retained_limit && walk.emit.is_none() {
             push_error(parse_errors, "import_thunks_omitted");
-            break;
+            return (imports, 1, false);
         }
+        if *walk.remaining_thunks == 0 {
+            push_error(parse_errors, "import_thunk_work_limit");
+            return (imports, omitted, true);
+        }
+        *walk.remaining_thunks -= 1;
         let Some(next_thunk_offset) = thunk_offset.checked_add(thunk_size) else {
             push_error(parse_errors, "import_thunk_offset_overflow");
             break;
         };
         thunk_offset = next_thunk_offset;
-        if thunk & ordinal_mask != 0 {
-            imports.push(PeImport::Ordinal(thunk & 0xffff));
+        let import = if thunk & ordinal_mask != 0 {
+            PeImport::Ordinal(thunk & 0xffff)
         } else {
             let name_rva_raw = thunk & rva_mask;
-            let Ok(name_rva) = u32::try_from(name_rva_raw) else {
+            if let Ok(name_rva) = u32::try_from(name_rva_raw) {
+                if let Some(name_offset) =
+                    rva_to_file_offset_usize_cached(name_rva, sections, bytes.len(), rva_cache)
+                {
+                    let hint = read_u16_le(bytes, name_offset).unwrap_or_default();
+                    let name = name_offset
+                        .checked_add(2)
+                        .and_then(|offset| read_c_string(bytes, offset))
+                        .unwrap_or_else(|| format!("unreadable_{name_rva:08X}"));
+                    PeImport::Name { name, hint }
+                } else {
+                    PeImport::Name {
+                        name: format!("unmapped_{name_rva:08X}"),
+                        hint: 0,
+                    }
+                }
+            } else {
                 push_error(parse_errors, "import_name_rva_overflow");
-                imports.push(PeImport::Name {
+                PeImport::Name {
                     name: format!("unmapped_{name_rva_raw:016X}"),
                     hint: 0,
-                });
-                continue;
-            };
-            if let Some(name_offset) =
-                rva_to_file_offset_usize_cached(name_rva, sections, bytes.len(), rva_cache)
-            {
-                let hint = read_u16_le(bytes, name_offset).unwrap_or_default();
-                let name = name_offset
-                    .checked_add(2)
-                    .and_then(|offset| read_c_string(bytes, offset))
-                    .unwrap_or_else(|| format!("unreadable_{name_rva:08X}"));
-                imports.push(PeImport::Name { name, hint });
-            } else {
-                imports.push(PeImport::Name {
-                    name: format!("unmapped_{name_rva:08X}"),
-                    hint: 0,
-                });
+                }
             }
+        };
+        if let Some(emit) = &mut walk.emit {
+            emit(&import);
+        }
+        if imports.len() < walk.retained_limit {
+            imports.push(import);
+        } else {
+            omitted += 1;
         }
     }
-    (imports, omitted)
+    if omitted != 0 && walk.retained_limit != 0 {
+        push_error(parse_errors, "import_thunks_omitted");
+    }
+    (imports, omitted, false)
 }
 
 fn parse_exports(bytes: &[u8], directory: &PeDataDirectory, analysis: &mut PeAnalysis) {
@@ -2333,19 +2383,13 @@ impl PeImportHasher {
         })
     }
 
-    fn add_library(&mut self, dll: &str, imports: &[PeImport], imports_omitted: usize) {
-        self.imports_omitted |= imports_omitted != 0;
-        if self.imports_omitted {
-            return;
+    fn add_import(&mut self, library: &str, function: &str) {
+        if self.size != 0 {
+            self.update(b",");
         }
-        visit_normalized_library(dll, imports, |library, function| {
-            if self.size != 0 {
-                self.update(b",");
-            }
-            self.update(library.as_bytes());
-            self.update(b".");
-            self.update(function.as_bytes());
-        });
+        self.update(library.as_bytes());
+        self.update(b".");
+        self.update(function.as_bytes());
     }
 
     fn update(&mut self, chunk: &[u8]) {
@@ -2789,7 +2833,14 @@ mod tests {
     ) -> Option<PeImportHashAnalysis> {
         let mut hasher = PeImportHasher::new(algorithms, calculate_imphash)?;
         for library in &analysis.imports {
-            hasher.add_library(&library.dll, &library.imports, library.imports_omitted);
+            hasher.imports_omitted |= library.imports_omitted != 0;
+            if let Some(name) = normalized_import_library_name(&library.dll) {
+                for import in &library.imports {
+                    if let Some(function) = normalized_import_function_name(&library.dll, import) {
+                        hasher.add_import(&name, &function);
+                    }
+                }
+            }
         }
         hasher.finish()
     }
@@ -2927,21 +2978,73 @@ mod tests {
     }
 
     #[test]
+    fn import_digest_includes_thunks_beyond_the_retained_metadata_limit() {
+        let thunk_count = MAX_IMPORTS_PER_DLL + 1;
+        let table = 0x100usize;
+        let mut bytes = vec![0; table + (thunk_count + 1) * 4];
+        bytes[0x2c..0x30].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x30..0x34].copy_from_slice(&0x100u32.to_le_bytes());
+        bytes[0x80..0x89].copy_from_slice(b"demo.dll\0");
+        for index in 0..thunk_count {
+            let offset = table + index * 4;
+            let ordinal = if index == thunk_count - 1 { 2 } else { 1 };
+            bytes[offset..offset + 4].copy_from_slice(&(0x8000_0000u32 | ordinal).to_le_bytes());
+        }
+        let directory = PeDataDirectory {
+            index: 1,
+            name: "Import",
+            rva: 0x20,
+            size: 40,
+            file_offset: None,
+        };
+        let mut analysis = PeAnalysis {
+            size_of_headers: Some(u32::try_from(bytes.len()).unwrap()),
+            ..PeAnalysis::default()
+        };
+        let options = PeAnalysisOptions {
+            calculate_imphash: true,
+            ..PeAnalysisOptions::default()
+        };
+        parse_imports(&bytes, &directory, false, &mut analysis, options);
+        assert_eq!(analysis.imports[0].imports.len(), MAX_IMPORTS_PER_DLL);
+        assert_eq!(analysis.imports[0].imports_omitted, 1);
+        let mut normalized = vec!["demo.ord1"; MAX_IMPORTS_PER_DLL];
+        normalized.push("demo.ord2");
+        let expected = hex_lower(&Md5::digest(normalized.join(",").as_bytes()));
+        let hashes = analysis.import_hashes.expect("complete import hash");
+        assert_eq!(hashes.imphash.as_deref(), Some(expected.as_str()));
+    }
+
+    fn parse_test_thunks(
+        bytes: &[u8],
+        is_64bit: bool,
+        parse_errors: &mut Vec<String>,
+    ) -> (Vec<PeImport>, usize) {
+        let mut remaining_thunks = MAX_IMPORT_THUNKS;
+        let (imports, omitted, _) = parse_import_thunks(
+            bytes,
+            Some(0),
+            is_64bit,
+            &[],
+            &mut None,
+            parse_errors,
+            PeImportWalk {
+                retained_limit: MAX_IMPORTS_PER_DLL,
+                remaining_thunks: &mut remaining_thunks,
+                emit: None,
+            },
+        );
+        (imports, omitted)
+    }
+
+    #[test]
     fn overwide_pe64_import_name_rva_does_not_repeat_thunk() {
         let mut bytes = vec![0; 24];
         bytes[0..8].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
         bytes[8..16].copy_from_slice(&0x8000_0000_0000_0001u64.to_le_bytes());
         let mut parse_errors = Vec::new();
-        let mut rva_cache = None;
 
-        let (imports, omitted) = parse_import_thunks(
-            &bytes,
-            Some(0),
-            true,
-            &[],
-            &mut rva_cache,
-            &mut parse_errors,
-        );
+        let (imports, omitted) = parse_test_thunks(&bytes, true, &mut parse_errors);
 
         assert_eq!(imports.len(), 2);
         assert_eq!(imports[1], PeImport::Ordinal(1));
@@ -2958,16 +3061,8 @@ mod tests {
             bytes[offset..offset + 4].copy_from_slice(&0x8000_0001u32.to_le_bytes());
         }
         let mut parse_errors = Vec::new();
-        let mut rva_cache = None;
 
-        let (imports, omitted) = parse_import_thunks(
-            &bytes,
-            Some(0),
-            false,
-            &[],
-            &mut rva_cache,
-            &mut parse_errors,
-        );
+        let (imports, omitted) = parse_test_thunks(&bytes, false, &mut parse_errors);
 
         assert_eq!(imports.len(), MAX_IMPORTS_PER_DLL);
         assert_eq!(omitted, 1);
