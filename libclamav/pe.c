@@ -91,7 +91,7 @@ static cl_error_t run_pe_bytecode_hook(cli_ctx *ctx, const struct cli_pe_hook_da
             return CL_VIRUS;
         case CL_BREAK:
             cli_bytecode_context_destroy(bc_ctx);
-            return CL_CLEAN;
+            return CL_BREAK;
         case CL_SUCCESS:
             break;
         default:
@@ -530,13 +530,13 @@ cl_error_t cli_scanpe_clamav_services_from_rust(
     }
 
     ret = run_pe_bytecode_hook(ctx, pedata, sections, BC_PE_ALL, false);
-    if (ret != CL_SUCCESS && ret != CL_CLEAN)
+    if (ret != CL_SUCCESS)
         return ret;
 
     if (DCONF & PE_CONF_IMPTBL) {
         ret = scan_pe_import_hashes_rust(ctx, import_md5_hex, import_sha1_hex, import_sha256_hex, import_hash_size);
         if (ret != CL_SUCCESS)
-            return ret == CL_BREAK ? CL_CLEAN : ret;
+            return ret;
     }
 
     if (!is_pe32plus && has_entrypoint) {
@@ -545,8 +545,16 @@ cl_error_t cli_scanpe_clamav_services_from_rust(
             return ret;
     }
 
-    ret = run_pe_bytecode_hook(ctx, pedata, sections, BC_PE_UNPACKER, true);
-    return ret == CL_CLEAN ? CL_SUCCESS : ret;
+    return CL_SUCCESS;
+}
+
+cl_error_t cli_scanpe_bytecode_unpacker_from_rust(
+    cli_ctx *ctx,
+    const struct cli_pe_hook_data *pedata,
+    const struct cli_exe_section *sections)
+{
+    cl_error_t ret = run_pe_bytecode_hook(ctx, pedata, sections, BC_PE_UNPACKER, true);
+    return ret == CL_BREAK ? CL_SUCCESS : ret;
 }
 
 cl_error_t cli_pe_targetinfo_from_rust(

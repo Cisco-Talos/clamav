@@ -1926,18 +1926,12 @@ fn sections_rva_to_file_offset(
     sections: &[PeSection],
     file_len: usize,
 ) -> SectionRvaFileOffset {
-    for section in sections {
-        match section_rva_to_file_offset(rva, section, file_len) {
-            SectionRvaFileOffset::Outside => {}
-            mapping => return mapping,
-        }
-    }
-    SectionRvaFileOffset::Outside
+    map_section_rva(rva, sections, file_len, &mut None)
 }
 
 struct PeRvaCache {
     index: usize,
-    preferred_rvas: Range<u32>,
+    preferred_rvas: Range<u64>,
 }
 
 fn rva_to_file_offset_usize_cached(
@@ -1946,42 +1940,14 @@ fn rva_to_file_offset_usize_cached(
     file_len: usize,
     cache: &mut Option<PeRvaCache>,
 ) -> Option<usize> {
-    if let Some(cached) = cache
-        && cached.preferred_rvas.contains(&rva)
-        && let Some(section) = sections.get(cached.index)
-    {
-        match section_rva_to_file_offset(rva, section, file_len) {
-            SectionRvaFileOffset::Offset(offset) => return Some(offset),
-            SectionRvaFileOffset::Unmapped => return None,
-            SectionRvaFileOffset::Outside => {}
+    match map_section_rva(rva, sections, file_len, cache) {
+        SectionRvaFileOffset::Offset(offset) => Some(offset),
+        SectionRvaFileOffset::Unmapped => None,
+        SectionRvaFileOffset::Outside => {
+            let offset = usize::try_from(rva).ok()?;
+            (offset < file_len).then_some(offset)
         }
     }
-    for (index, section) in sections.iter().enumerate() {
-        match section_rva_to_file_offset(rva, section, file_len) {
-            SectionRvaFileOffset::Offset(offset) => {
-                // Earlier sections take precedence, including virtual tails
-                // with no file bytes. Keep the fast path only in the interval
-                // where warming this cache cannot change that choice.
-                let mut preferred_rvas = 0..u32::MAX;
-                for earlier in sections[..index].iter().filter_map(section_rva_range) {
-                    if earlier.end <= rva {
-                        preferred_rvas.start = preferred_rvas.start.max(earlier.end);
-                    } else {
-                        preferred_rvas.end = preferred_rvas.end.min(earlier.start);
-                    }
-                }
-                *cache = Some(PeRvaCache {
-                    index,
-                    preferred_rvas,
-                });
-                return Some(offset);
-            }
-            SectionRvaFileOffset::Unmapped => return None,
-            SectionRvaFileOffset::Outside => {}
-        }
-    }
-    let offset = usize::try_from(rva).ok()?;
-    (offset < file_len).then_some(offset)
 }
 
 enum SectionRvaFileOffset {
@@ -1990,35 +1956,69 @@ enum SectionRvaFileOffset {
     Offset(usize),
 }
 
-fn section_rva_range(section: &PeSection) -> Option<Range<u32>> {
-    let span = section.virtual_size.max(section.raw_size);
-    let start = section.virtual_address;
-    let end = start.checked_add(span)?;
-    (span != 0).then_some(start..end)
+/// Use the last raw-backed matching section, as the legacy PE mapper does.
+/// Virtual-only ranges block flat file-offset fallback when no section backs
+/// the address, but do not hide file bytes belonging to another section.
+fn map_section_rva(
+    rva: u32,
+    sections: &[PeSection],
+    file_len: usize,
+    cache: &mut Option<PeRvaCache>,
+) -> SectionRvaFileOffset {
+    let rva = u64::from(rva);
+    if let Some(cached) = cache
+        && cached.preferred_rvas.contains(&rva)
+        && let Some(section) = sections.get(cached.index)
+    {
+        return section_raw_file_offset(rva, section, file_len);
+    }
+
+    let mut in_virtual_section = false;
+    for (index, section) in sections.iter().enumerate().rev() {
+        let raw = section_raw_rva_range(section);
+        if raw.contains(&rva) {
+            let mut preferred_rvas = raw;
+            for later in sections[index + 1..]
+                .iter()
+                .filter(|section| section.raw_size != 0)
+            {
+                let range = section_raw_rva_range(later);
+                if range.end <= rva {
+                    preferred_rvas.start = preferred_rvas.start.max(range.end);
+                } else {
+                    preferred_rvas.end = preferred_rvas.end.min(range.start);
+                }
+            }
+            *cache = Some(PeRvaCache {
+                index,
+                preferred_rvas,
+            });
+            return section_raw_file_offset(rva, section, file_len);
+        }
+        let start = u64::from(section.virtual_address);
+        in_virtual_section |= (start..start + u64::from(section.virtual_size)).contains(&rva);
+    }
+    if in_virtual_section {
+        SectionRvaFileOffset::Unmapped
+    } else {
+        SectionRvaFileOffset::Outside
+    }
 }
 
-fn section_rva_to_file_offset(
-    rva: u32,
-    section: &PeSection,
-    file_len: usize,
-) -> SectionRvaFileOffset {
-    let Some(range) = section_rva_range(section).filter(|range| range.contains(&rva)) else {
-        return SectionRvaFileOffset::Outside;
-    };
-    let delta = rva - range.start;
-    if delta >= section.raw_size {
-        return SectionRvaFileOffset::Unmapped;
-    }
-    let Some(offset) = section.raw_offset.checked_add(delta) else {
-        return SectionRvaFileOffset::Unmapped;
-    };
-    let Ok(offset) = usize::try_from(offset) else {
-        return SectionRvaFileOffset::Unmapped;
-    };
-    if offset < file_len {
-        SectionRvaFileOffset::Offset(offset)
-    } else {
-        SectionRvaFileOffset::Unmapped
+fn section_raw_rva_range(section: &PeSection) -> Range<u64> {
+    let start = u64::from(section.virtual_address);
+    start..start + u64::from(section.raw_size)
+}
+
+fn section_raw_file_offset(rva: u64, section: &PeSection, file_len: usize) -> SectionRvaFileOffset {
+    let offset = u32::try_from(rva)
+        .ok()
+        .and_then(|rva| rva.checked_sub(section.virtual_address))
+        .and_then(|delta| section.raw_offset.checked_add(delta))
+        .and_then(|offset| usize::try_from(offset).ok());
+    match offset {
+        Some(offset) if offset < file_len => SectionRvaFileOffset::Offset(offset),
+        _ => SectionRvaFileOffset::Unmapped,
     }
 }
 
@@ -2812,33 +2812,41 @@ mod tests {
 
     #[test]
     fn cached_rva_mapping_preserves_section_precedence_for_overlapping_sections() {
-        for (raw_size, expected) in [(0x100, Some(0x280)), (0x80, None)] {
+        for (last_raw_size, expected) in [(0x100, Some(0x400)), (0, Some(0x280))] {
             let sections = [
                 PeSection {
                     virtual_address: 0x2000,
-                    virtual_size: 0x100,
+                    virtual_size: 0x110,
                     raw_offset: 0x200,
-                    raw_size,
+                    raw_size: 0x110,
                     ..PeSection::default()
                 },
                 PeSection {
                     virtual_address: 0x2080,
                     virtual_size: 0x100,
                     raw_offset: 0x400,
-                    raw_size: 0x100,
+                    raw_size: last_raw_size,
                     ..PeSection::default()
                 },
             ];
             let mut cache = None;
             assert_eq!(
-                rva_to_file_offset_usize_cached(0x2100, &sections, 0x600, &mut cache),
-                Some(0x480)
+                rva_to_file_offset_usize_cached(0x2040, &sections, 0x600, &mut cache),
+                Some(0x240)
             );
             assert_eq!(
                 rva_to_file_offset_usize_cached(0x2080, &sections, 0x600, &mut cache),
                 expected
             );
             assert_eq!(rva_to_file_offset_usize(0x2080, &sections, 0x600), expected);
+            assert_eq!(
+                file_offset_for_rva(0x2080, &sections, 0x200, 0x600),
+                expected
+            );
+            assert_eq!(
+                rva_to_file_offset_usize_cached(0x2040, &sections, 0x600, &mut cache),
+                Some(0x240)
+            );
         }
     }
 

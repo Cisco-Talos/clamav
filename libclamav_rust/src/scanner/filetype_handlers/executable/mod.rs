@@ -63,6 +63,11 @@ unsafe extern "C" {
         import_sha256_hex: *const c_char,
         import_hash_size: u32,
     ) -> cl_error_t;
+    fn cli_scanpe_bytecode_unpacker_from_rust(
+        ctx: *mut cli_ctx,
+        pedata: *const CliPeHookData,
+        sections: *const CliExeSection,
+    ) -> cl_error_t;
     fn cli_pe_targetinfo_from_rust(
         peinfo: *mut c_void,
         sections: *const CliExeSection,
@@ -155,19 +160,18 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         return cl_error_t_CL_EFORMAT;
     }
 
-    let hash_algorithms = pe::PeHashAlgorithmSet {
-        md5: true,
-        sha1: true,
-        sha256: true,
-    };
+    let ctx_ref = unsafe { &*ctx };
+    let dconf_pe = unsafe { ctx_ref.dconf.as_ref() }.map_or(0, |dconf| dconf.pe);
+    let matcher = unsafe { ctx_ref.engine.as_ref() }.map_or(ptr::null(), |engine| engine.hm_imp);
+    let collect_metadata = !ctx_ref.this_layer_metadata_json.is_null();
     let mut analysis = pe::analyze_with_options(
         bytes,
         PeAnalysisOptions {
-            probe_overlay_children: true,
-            calculate_checksum: true,
-            section_hashes: hash_algorithms,
-            import_table_hashes: hash_algorithms,
-            calculate_imphash: true,
+            import_table_hashes: enabled_import_hashes(dconf_pe, matcher),
+            calculate_imphash: collect_metadata,
+            // Section signatures hash only the necessary ranges and algorithms
+            // after checking DCONF and matcher sizes in the C scan stage.
+            ..PeAnalysisOptions::default()
         },
     );
     debug!(
@@ -184,7 +188,8 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         }
     }
 
-    if let Some((pedata, sections)) = pe_clamav_services_input(&analysis) {
+    let clamav_services = pe_clamav_services_input(&analysis);
+    if let Some((pedata, sections)) = &clamav_services {
         let import_md5 = cstring_opt(
             analysis
                 .import_hashes
@@ -211,7 +216,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         let ret = unsafe {
             cli_scanpe_clamav_services_from_rust(
                 ctx,
-                &pedata,
+                pedata,
                 sections.as_ptr(),
                 u16::try_from(sections.len()).unwrap_or(u16::MAX),
                 u32::from(analysis.is_64bit),
@@ -228,7 +233,10 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
                 import_hash_size,
             )
         };
-        if ret != cl_error_t_CL_SUCCESS && ret != cl_error_t_CL_CLEAN {
+        if ret == cl_error_t_CL_BREAK {
+            return cl_error_t_CL_CLEAN;
+        }
+        if ret != cl_error_t_CL_SUCCESS {
             return ret;
         }
     }
@@ -261,7 +269,6 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         }
     }
 
-    let dconf_pe = unsafe { (*ctx).dconf.as_ref() }.map_or(0, |dconf| dconf.pe);
     let timed_out = Cell::new(false);
     let mut scan_result = cl_error_t_CL_SUCCESS;
     pe::unpack(
@@ -298,7 +305,18 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
     if timed_out.get() {
         return cl_error_t_CL_ETIMEOUT;
     }
-    scan_result
+    if scan_result != cl_error_t_CL_SUCCESS {
+        return scan_result;
+    }
+    if analysis
+        .unpacked_children
+        .iter()
+        .all(|child| child.status != "unpacked")
+        && let Some((pedata, sections)) = &clamav_services
+    {
+        return unsafe { cli_scanpe_bytecode_unpacker_from_rust(ctx, pedata, sections.as_ptr()) };
+    }
+    cl_error_t_CL_SUCCESS
 }
 
 /// Validate that a parent fmap range beginning at `offset` contains a PE
@@ -417,12 +435,13 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
         return cl_error_t_CL_EFORMAT;
     }
 
+    let collect_metadata = unsafe { current_metadata_json(ctx) }.is_some();
     let mut analysis = elf::analyze_with_options(
         bytes,
         ElfAnalysisOptions {
             probe_children: true,
-            calculate_import_md5: true,
-            calculate_telfhash: true,
+            calculate_import_md5: collect_metadata,
+            calculate_telfhash: collect_metadata,
         },
     );
     debug!(
@@ -473,6 +492,17 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
     }
 
     cl_error_t_CL_SUCCESS
+}
+
+fn enabled_import_hashes(dconf: u32, matcher: *const cli_matcher) -> pe::PeHashAlgorithmSet {
+    if dconf & PE_CONF_IMPTBL == 0 || matcher.is_null() {
+        return pe::PeHashAlgorithmSet::default();
+    }
+    pe::PeHashAlgorithmSet {
+        md5: unsafe { cli_hm_have_any(matcher, CLI_HASH_MD5) },
+        sha1: unsafe { cli_hm_have_any(matcher, CLI_HASH_SHA1) },
+        sha256: unsafe { cli_hm_have_any(matcher, CLI_HASH_SHA2_256) },
+    }
 }
 
 fn check_unpack_limit(
@@ -530,13 +560,14 @@ pub unsafe fn scan_macho(ctx: *mut cli_ctx, _expected_type: cli_file_t) -> cl_er
         return cl_error_t_CL_EFORMAT;
     }
 
+    let collect_metadata = unsafe { current_metadata_json(ctx) }.is_some();
     let analysis = macho::analyze_with_options(
         bytes,
         MachoAnalysisOptions {
-            calculate_dylib_hash: true,
-            calculate_import_hash: true,
-            calculate_export_hash: true,
-            calculate_symhash: true,
+            calculate_dylib_hash: collect_metadata,
+            calculate_import_hash: collect_metadata,
+            calculate_export_hash: collect_metadata,
+            calculate_symhash: collect_metadata,
         },
     );
     debug!(
@@ -1555,6 +1586,7 @@ const CLI_HASH_SHA2_256: u32 = 2;
 const CLI_HASH_AVAIL_TYPES: u32 = CLI_HASH_SHA2_256 + 1;
 const CLI_MAX_ALLOCATION: u32 = 1024 * 1024 * 1024;
 const PE_CONF_CERTS: u32 = 0x20000;
+const PE_CONF_IMPTBL: u32 = 0x80000;
 const ENGINE_OPTIONS_DISABLE_PE_CERTS: u64 = 0x8;
 const PE_AUTH_CERTIFICATE_DIRECTORY_INDEX: usize = 4;
 const PE_AUTH_FILE_HEADER_SIZE: u32 = 24;
