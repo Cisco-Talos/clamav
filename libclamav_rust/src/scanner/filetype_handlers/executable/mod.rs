@@ -2414,7 +2414,7 @@ fn elf_target_sections(analysis: &elf::ElfAnalysis) -> Option<Vec<CliExeSection>
         .iter()
         .map(|section| {
             Some(CliExeSection {
-                rva: u32::try_from(section.address).ok()?,
+                rva: legacy_executable_rva(section.address),
                 raw: u32::try_from(section.offset).ok()?,
                 rsz: u32::try_from(section.size).ok()?,
                 ..CliExeSection::default()
@@ -2428,15 +2428,13 @@ fn elf_entry_file_offset(analysis: &elf::ElfAnalysis) -> Option<u32> {
     if entrypoint == 0 {
         return Some(0);
     }
-    for segment in &analysis.segments {
-        let end = segment.virtual_address.checked_add(segment.memory_size)?;
-        if segment.virtual_address <= entrypoint && entrypoint < end {
-            let relative = entrypoint.checked_sub(segment.virtual_address)?;
-            let file_offset = segment.offset.checked_add(relative)?;
-            return u32::try_from(file_offset).ok();
+    analysis.segments.iter().find_map(|segment| {
+        let relative = entrypoint.checked_sub(segment.virtual_address)?;
+        if relative >= segment.memory_size {
+            return None;
         }
-    }
-    None
+        u32::try_from(segment.offset.checked_add(relative)?).ok()
+    })
 }
 
 fn macho_target_sections(file: &macho::MachoFile) -> Option<Vec<CliExeSection>> {
@@ -2454,7 +2452,7 @@ fn macho_target_sections(file: &macho::MachoFile) -> Option<Vec<CliExeSection>> 
                 u32::try_from(aligned_size).ok()?
             };
             Some(CliExeSection {
-                rva: macho_legacy_rva(section.address),
+                rva: legacy_executable_rva(section.address),
                 vsz: virtual_size,
                 raw: section.offset,
                 rsz: raw_size,
@@ -2464,10 +2462,10 @@ fn macho_target_sections(file: &macho::MachoFile) -> Option<Vec<CliExeSection>> 
         .collect()
 }
 
-/// Preserve the low-32-bit Mach-O address representation historically stored
-/// in `struct cli_exe_section` by the legacy C parser.
-fn macho_legacy_rva(address: u64) -> u32 {
-    u32::try_from(address & u64::from(u32::MAX)).expect("masked Mach-O address fits in u32")
+/// Preserve the low 32 bits of ELF and Mach-O virtual addresses historically stored
+/// in `struct cli_exe_section` by the legacy C parsers.
+fn legacy_executable_rva(address: u64) -> u32 {
+    u32::try_from(address & u64::from(u32::MAX)).expect("masked executable address fits in u32")
 }
 
 fn macho_section_alignment(align_exponent: u32) -> Option<u64> {
@@ -2591,6 +2589,39 @@ mod tests {
             zero_fill,
             ..macho::MachoSection::default()
         }
+    }
+
+    #[test]
+    fn elf_target_offsets_remain_available_at_high_virtual_addresses() {
+        let address = 0xffff_ffff_8000_0000;
+        let analysis = elf::ElfAnalysis {
+            entrypoint: Some(address + 0x10),
+            sections: vec![elf::ElfSection {
+                address,
+                offset: 0x200,
+                size: 0x100,
+                ..elf::ElfSection::default()
+            }],
+            segments: vec![
+                elf::ElfSegment {
+                    virtual_address: u64::MAX - 8,
+                    memory_size: 16,
+                    ..elf::ElfSegment::default()
+                },
+                elf::ElfSegment {
+                    virtual_address: address,
+                    offset: 0x200,
+                    memory_size: 0x100,
+                    ..elf::ElfSegment::default()
+                },
+            ],
+            ..elf::ElfAnalysis::default()
+        };
+        assert_eq!(elf_entry_file_offset(&analysis), Some(0x210));
+        let sections = elf_target_sections(&analysis).unwrap();
+        assert_eq!(sections[0].rva, 0x8000_0000);
+        assert_eq!(sections[0].raw, 0x200);
+        assert_eq!(sections[0].rsz, 0x100);
     }
 
     #[test]

@@ -721,11 +721,28 @@ pub(crate) fn has_dos_magic(bytes: &[u8]) -> bool {
 
 fn parse_sections(bytes: &[u8], headers: &PeHeaders, analysis: &mut PeAnalysis) {
     let count = cmp::min(headers.section_count, MAX_SECTIONS);
+    let record_offset = |index| table_record_offset(headers.section_table_offset, 40, index);
+    let declared_alignment = analysis.file_alignment.unwrap_or_default();
+    // Some valid packed PEs declare a larger FileAlignment but use legacy
+    // 512-byte raw section starts. Select one alignment for the whole table.
+    let file_alignment = if declared_alignment != 0
+        && declared_alignment != 0x200
+        && (0..count).any(|index| {
+            let Some(record) =
+                record_offset(index).and_then(|offset| bytes.get(offset..offset.checked_add(40)?))
+            else {
+                return false;
+            };
+            let raw_size = read_u32_le(record, 16).unwrap_or_default();
+            let raw_offset = read_u32_le(record, 20).unwrap_or_default();
+            raw_size != 0 && raw_offset % declared_alignment != 0 && raw_offset % 0x200 == 0
+        }) {
+        0x200
+    } else {
+        declared_alignment
+    };
     for section_index in 0..count {
-        let Some(offset) = section_index
-            .checked_mul(40)
-            .and_then(|delta| headers.section_table_offset.checked_add(delta))
-        else {
+        let Some(offset) = record_offset(section_index) else {
             push_error(&mut analysis.parse_errors, "section_offset_overflow");
             break;
         };
@@ -751,14 +768,8 @@ fn parse_sections(bytes: &[u8], headers: &PeHeaders, analysis: &mut PeAnalysis) 
             declared_virtual_size,
             analysis.section_alignment.unwrap_or_default(),
         );
-        let raw_offset = align_down(
-            declared_raw_offset,
-            analysis.file_alignment.unwrap_or_default(),
-        );
-        let mut raw_size = align_up(
-            declared_raw_size,
-            analysis.file_alignment.unwrap_or_default(),
-        );
+        let raw_offset = align_down(declared_raw_offset, file_alignment);
+        let mut raw_size = align_up(declared_raw_size, file_alignment);
         raw_size = clamp_section_raw_size(
             raw_size,
             raw_offset,
@@ -2496,6 +2507,22 @@ mod tests {
                 Some(name)
             );
         }
+    }
+
+    #[test]
+    fn pe_uses_sector_alignment_when_raw_sections_disagree_with_the_header() {
+        let mut bytes = minimal_pe();
+        bytes.resize(0x800, 0);
+        let optional = 0x98;
+        let section = optional + 0xe0;
+        bytes[optional + 36..optional + 40].copy_from_slice(&0x1000_u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&0x600_u32.to_le_bytes());
+
+        let analysis = analyze(&bytes);
+        assert_eq!(analysis.file_alignment, Some(0x1000));
+        assert_eq!(analysis.sections[0].raw_offset, 0x600);
+        assert_eq!(analysis.sections[0].raw_size, 0x200);
+        assert_eq!(analysis.entrypoint_offset, Some(0x600));
     }
 
     #[test]

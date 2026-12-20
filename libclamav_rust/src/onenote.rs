@@ -31,7 +31,7 @@ use std::{
 };
 
 use hex_literal::hex;
-use log::debug;
+use log::{debug, error};
 use onenote_parser;
 use onenote_parser::contents::FileDataStatus;
 use typed_path::TypedPath;
