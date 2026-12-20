@@ -234,8 +234,31 @@ static cl_error_t find_stream_bounds(
     *stream      = NULL;
     *stream_size = 0;
 
-    /* Begin by finding the "stream" string that prefixes stream data. */
-    if ((stream_begin = cli_memstr(start, bytesleft, "stream", strlen("stream")))) {
+    /* A substring inside a slash-prefixed PDF name is not a stream marker.
+     * Preserve the existing stream heuristic for every other context. */
+    idx          = start;
+    stream_begin = NULL;
+    while (idx < start + size) {
+        const char *token;
+        stream_begin = cli_memstr(idx, (size_t)((start + size) - idx), "stream", strlen("stream"));
+        if (NULL == stream_begin)
+            break;
+        token = stream_begin;
+        while (token > start &&
+               strchr("\t\n\f\r ()<>[]{}%/", (unsigned char)token[-1]) == NULL) {
+            token--;
+        }
+        if (token == start || token[-1] != '/') {
+            break;
+        }
+        idx = stream_begin + strlen("stream");
+        while (idx < start + size &&
+               strchr("\t\n\f\r ()<>[]{}%/", (unsigned char)*idx) == NULL) {
+            idx++;
+        }
+        stream_begin = NULL;
+    }
+    if (NULL != stream_begin) {
         idx = stream_begin + strlen("stream");
         if ((size_t)(idx - start) >= bytesleft)
             goto done;
