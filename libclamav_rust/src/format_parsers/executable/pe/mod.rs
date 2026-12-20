@@ -282,6 +282,7 @@ pub(crate) struct PeDataDirectory {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PeImportLibrary {
     pub(crate) dll: String,
+    pub(crate) name_unresolved: bool,
     pub(crate) descriptor_rva: u32,
     pub(crate) descriptor_offset: Option<u64>,
     pub(crate) imports: Vec<PeImport>,
@@ -290,7 +291,11 @@ pub(crate) struct PeImportLibrary {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PeImport {
-    Name { name: String, hint: u16 },
+    Name {
+        name: String,
+        hint: u16,
+        resolved: bool,
+    },
     Ordinal(u64),
 }
 
@@ -1014,8 +1019,7 @@ fn parse_imports(
         if options.collect_imports && descriptor_count == MAX_RETAINED_IMPORT_DLLS + 1 {
             push_error(&mut analysis.parse_errors, "import_dll_metadata_omitted");
         }
-        let dll = read_rva_c_string_cached(bytes, name_rva, &mut rvas)
-            .unwrap_or_else(|| format!("unmapped_{name_rva:08X}"));
+        let dll = read_rva_c_string_cached(bytes, name_rva, &mut rvas);
         let map_thunk = |rva| {
             (rva != 0)
                 .then(|| {
@@ -1036,13 +1040,14 @@ fn parse_imports(
             break;
         }
         let normalized_dll = if compute_hash {
-            normalized_import_library_name(&dll)
+            dll.as_deref().and_then(normalized_import_library_name)
         } else {
             None
         };
         let mut hash_import = |import: &PeImport| {
             if let Some((hasher, normalized_dll)) = hasher.as_mut().zip(normalized_dll.as_deref())
-                && let Some(function) = normalized_import_function_name(&dll, import)
+                && let Some(dll) = dll.as_deref()
+                && let Some(function) = normalized_import_function_name(dll, import)
             {
                 hasher.add_import(normalized_dll, function.as_ref());
             }
@@ -1072,7 +1077,8 @@ fn parse_imports(
                 directory.rva
             };
             analysis.imports.push(PeImportLibrary {
-                dll,
+                name_unresolved: dll.is_none(),
+                dll: dll.unwrap_or_else(|| format!("unmapped_{name_rva:08X}")),
                 descriptor_rva,
                 descriptor_offset: Some(descriptor_offset as u64),
                 imports,
@@ -1167,13 +1173,17 @@ fn parse_import_thunks(
                     let hint = read_u16_le(bytes, name_offset).unwrap_or_default();
                     let name = name_offset
                         .checked_add(2)
-                        .and_then(|offset| read_c_string(bytes, offset))
-                        .unwrap_or_else(|| format!("unreadable_{name_rva:08X}"));
-                    PeImport::Name { name, hint }
+                        .and_then(|offset| read_c_string(bytes, offset));
+                    PeImport::Name {
+                        resolved: name.is_some(),
+                        name: name.unwrap_or_else(|| format!("unreadable_{name_rva:08X}")),
+                        hint,
+                    }
                 } else {
                     PeImport::Name {
                         name: format!("unmapped_{name_rva:08X}"),
                         hint: 0,
+                        resolved: false,
                     }
                 }
             } else {
@@ -1181,6 +1191,7 @@ fn parse_import_thunks(
                 PeImport::Name {
                     name: format!("unmapped_{name_rva_raw:016X}"),
                     hint: 0,
+                    resolved: false,
                 }
             }
         };
@@ -2417,6 +2428,9 @@ fn split_import_md5(
 
 pub(crate) fn for_each_normalized_import(analysis: &PeAnalysis, mut visit: impl FnMut(&str, &str)) {
     for library in &analysis.imports {
+        if library.name_unresolved {
+            continue;
+        }
         visit_normalized_library(&library.dll, &library.imports, &mut visit);
     }
 }
@@ -2434,7 +2448,7 @@ fn visit_normalized_library(dll: &str, imports: &[PeImport], mut visit: impl FnM
 
 fn normalized_import_library_name(dll: &str) -> Option<Cow<'_, str>> {
     let mut name = ascii_lowercase_cow(dll.trim());
-    if name.is_empty() || name.starts_with("unmapped_") {
+    if name.is_empty() {
         return None;
     }
     // Legacy import digests inspect the first dot, even for names with multiple dots.
@@ -2453,11 +2467,17 @@ fn normalized_import_library_name(dll: &str) -> Option<Cow<'_, str>> {
 
 fn normalized_import_function_name<'a>(dll: &str, import: &'a PeImport) -> Option<Cow<'a, str>> {
     match import {
-        PeImport::Name { name, .. } => {
+        PeImport::Name {
+            name,
+            resolved: true,
+            ..
+        } => {
             let name = ascii_lowercase_cow(name.trim());
-            (!name.is_empty() && !name.starts_with("unmapped_") && !name.starts_with("unreadable_"))
-                .then_some(name)
+            (!name.is_empty()).then_some(name)
         }
+        PeImport::Name {
+            resolved: false, ..
+        } => None,
         PeImport::Ordinal(ordinal) => Some(import_ordinals::resolve(dll, *ordinal)),
     }
 }
@@ -2804,16 +2824,11 @@ mod tests {
         calculate_imphash: bool,
     ) -> Option<PeImportHashAnalysis> {
         let mut hasher = PeImportHasher::new(algorithms, calculate_imphash)?;
-        for library in &analysis.imports {
-            hasher.imports_omitted |= library.imports_omitted != 0;
-            if let Some(name) = normalized_import_library_name(&library.dll) {
-                for import in &library.imports {
-                    if let Some(function) = normalized_import_function_name(&library.dll, import) {
-                        hasher.add_import(&name, &function);
-                    }
-                }
-            }
-        }
+        hasher.imports_omitted = analysis
+            .imports
+            .iter()
+            .any(|library| library.imports_omitted != 0);
+        for_each_normalized_import(analysis, |dll, function| hasher.add_import(dll, function));
         hasher.finish()
     }
 
@@ -2836,9 +2851,67 @@ mod tests {
         analysis.imports[0].imports[0] = PeImport::Name {
             name: "accept".to_owned(),
             hint: 0,
+            resolved: true,
         };
         let named = calculate_pe_import_hashes(&analysis, algorithms, true).unwrap();
         assert_eq!(ordinal, named);
+    }
+
+    #[test]
+    fn import_hashes_keep_real_names_that_resemble_parse_diagnostics() {
+        let mut bytes = minimal_pe();
+        let import = 0x98 + 104;
+        bytes[import..import + 4].copy_from_slice(&0x1100u32.to_le_bytes());
+        bytes[import + 4..import + 8].copy_from_slice(&40u32.to_le_bytes());
+        bytes[0x300..0x304].copy_from_slice(&0x11c0u32.to_le_bytes());
+        bytes[0x30c..0x310].copy_from_slice(&0x1140u32.to_le_bytes());
+        bytes[0x340..0x354].copy_from_slice(b"unmapped_plugin.dll\0");
+        bytes[0x382..0x392].copy_from_slice(b"unmapped_buffer\0");
+        bytes[0x3a2..0x3b2].copy_from_slice(b"unreadable_data\0");
+        for (index, rva) in [0x1180u32, 0x1300, 0x11a0].into_iter().enumerate() {
+            let offset = 0x3c0 + 4 * index;
+            bytes[offset..offset + 4].copy_from_slice(&rva.to_le_bytes());
+        }
+
+        let expected = hex_lower(&Md5::digest(
+            b"unmapped_plugin.unmapped_buffer,unmapped_plugin.unreadable_data",
+        ));
+        for collect_imports in [true, false] {
+            let options = PeAnalysisOptions {
+                collect_imports,
+                calculate_imphash: true,
+                ..PeAnalysisOptions::default()
+            };
+            let analysis = analyze_with_options(&bytes, options);
+            let hashes = analysis.import_hashes.as_ref().expect("real import names");
+            assert_eq!(hashes.imphash.as_deref(), Some(expected.as_str()));
+            if collect_imports {
+                let mut imports = Vec::new();
+                for_each_normalized_import(&analysis, |dll, function| {
+                    imports.push(format!("{dll}.{function}"));
+                });
+                assert_eq!(
+                    imports,
+                    [
+                        "unmapped_plugin.unmapped_buffer",
+                        "unmapped_plugin.unreadable_data"
+                    ]
+                );
+            } else {
+                assert!(analysis.imports.is_empty());
+            }
+        }
+
+        bytes[0x30c..0x310].copy_from_slice(&0x1300u32.to_le_bytes());
+        let analysis = analyze_with_options(
+            &bytes,
+            PeAnalysisOptions {
+                calculate_imphash: true,
+                ..PeAnalysisOptions::default()
+            },
+        );
+        assert!(analysis.imports[0].name_unresolved);
+        assert!(analysis.import_hashes.is_none());
     }
 
     #[test]
@@ -2849,6 +2922,7 @@ mod tests {
             imports: vec![PeImport::Name {
                 name: "CreateFileA".to_owned(),
                 hint: 0,
+                resolved: true,
             }],
             ..PeImportLibrary::default()
         });
@@ -3273,7 +3347,8 @@ mod tests {
             library.imports,
             [PeImport::Name {
                 name: "Func".to_owned(),
-                hint: 0
+                hint: 0,
+                resolved: true,
             }]
         );
         let expected = hex_lower(&Md5::digest(b"demo.func"));
@@ -3328,7 +3403,8 @@ mod tests {
                 library.imports,
                 [PeImport::Name {
                     name: "Func".to_owned(),
-                    hint: 0
+                    hint: 0,
+                    resolved: true,
                 }]
             );
             assert_eq!(
