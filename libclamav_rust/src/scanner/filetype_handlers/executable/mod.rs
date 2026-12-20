@@ -577,6 +577,7 @@ pub unsafe fn scan_macho(ctx: *mut cli_ctx, _expected_type: cli_file_t) -> cl_er
             calculate_import_hash: collect_metadata,
             calculate_export_hash: collect_metadata,
             calculate_symhash: collect_metadata,
+            collect_symbols: collect_metadata,
         },
     );
     debug!(
@@ -682,7 +683,13 @@ pub unsafe fn populate_macho_target_info(ctx: *mut cli_ctx, exe_info: *mut c_voi
         return cl_error_t_CL_EFORMAT;
     }
 
-    let analysis = macho::analyze_with_options(bytes, MachoAnalysisOptions::default());
+    let analysis = macho::analyze_with_options(
+        bytes,
+        MachoAnalysisOptions {
+            collect_symbols: false,
+            ..MachoAnalysisOptions::default()
+        },
+    );
     if !analysis.is_macho || analysis.is_universal {
         return cl_error_t_CL_EFORMAT;
     }
@@ -2520,22 +2527,25 @@ fn macho_section_alignment(align_exponent: u32) -> Option<u64> {
 
 fn macho_entry_file_offset(file: &macho::MachoFile) -> Option<u32> {
     let entrypoint = file.entrypoint?;
-    for section in &file.sections {
-        if section.zero_fill {
-            continue;
-        }
-        let end = section.address.checked_add(section.size)?;
-        if section.address <= entrypoint && entrypoint < end {
-            let relative = entrypoint.checked_sub(section.address)?;
-            let file_offset = u64::from(section.offset).checked_add(relative)?;
-            return u32::try_from(file_offset).ok();
-        }
+    // LC_MAIN reports a file offset. LC_THREAD and LC_UNIXTHREAD report a
+    // virtual address and must map into a file-backed section.
+    if !file.thread_entrypoint {
+        return (entrypoint < file.size)
+            .then(|| u32::try_from(entrypoint).ok())
+            .flatten();
     }
-
-    // LC_MAIN stores an entry offset rather than a virtual address. The legacy
-    // C parser did not understand LC_MAIN, but preserving it here makes modern
-    // Mach-O target-info useful without disturbing LC_THREAD conversion above.
-    u32::try_from(entrypoint).ok()
+    file.sections
+        .iter()
+        .filter(|section| !section.zero_fill)
+        .find_map(|section| {
+            let delta = entrypoint
+                .checked_sub(section.address)
+                .filter(|delta| *delta < section.size)?;
+            let offset = u64::from(section.offset)
+                .checked_add(delta)
+                .filter(|offset| *offset < file.size)?;
+            u32::try_from(offset).ok()
+        })
 }
 
 unsafe fn current_metadata_json(ctx: *mut cli_ctx) -> Option<JsonObject> {
@@ -2710,9 +2720,25 @@ mod tests {
     }
 
     #[test]
+    fn macho_entry_file_offset_distinguishes_thread_and_main_commands() {
+        let mut file = macho::MachoFile {
+            size: 0x500,
+            entrypoint: Some(0x110),
+            sections: vec![macho_section(0x100, 0x100, 0x200, 4, false)],
+            ..macho::MachoFile::default()
+        };
+        assert_eq!(macho_entry_file_offset(&file), Some(0x110));
+        file.thread_entrypoint = true;
+        assert_eq!(macho_entry_file_offset(&file), Some(0x210));
+        file.entrypoint = Some(0x90);
+        assert_eq!(macho_entry_file_offset(&file), None);
+    }
+
+    #[test]
     fn macho_entry_file_offset_ignores_zero_fill_sections() {
         let file = macho::MachoFile {
             entrypoint: Some(0x1_0000_1010),
+            thread_entrypoint: true,
             sections: vec![macho_section(0x1_0000_1000, 0x100, 0x200, 4, true)],
             ..macho::MachoFile::default()
         };

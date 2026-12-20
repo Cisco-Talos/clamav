@@ -149,12 +149,30 @@ const MAX_DYLD_BIND_BYTES: usize = 1024 * 1024;
 const MAX_EXPORT_TRIE_DEPTH: usize = 64;
 const MAX_EXPORT_TRIE_NODES: usize = MAX_SYMBOLS * 2;
 
+// A universal object owns one budget across its thin slices. Count entries
+// before deduplication so overlapping data references still consume work.
+struct MachoSymbolBudget {
+    table: usize,
+    dyld_imports: usize,
+    dyld_exports: usize,
+}
+
+impl Default for MachoSymbolBudget {
+    fn default() -> Self {
+        Self {
+            table: MAX_SYMBOLS,
+            dyld_imports: MAX_SYMBOLS,
+            dyld_exports: MAX_SYMBOLS,
+        }
+    }
+}
+
 fn bounded_u64_count_to_usize(count: u64, limit: usize) -> usize {
     let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
     usize::try_from(count.min(limit_u64)).unwrap_or(limit)
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent expensive metadata toggles are clearer as named flags"
@@ -164,6 +182,19 @@ pub(crate) struct MachoAnalysisOptions {
     pub(crate) calculate_import_hash: bool,
     pub(crate) calculate_export_hash: bool,
     pub(crate) calculate_symhash: bool,
+    pub(crate) collect_symbols: bool,
+}
+
+impl Default for MachoAnalysisOptions {
+    fn default() -> Self {
+        Self {
+            calculate_dylib_hash: false,
+            calculate_import_hash: false,
+            calculate_export_hash: false,
+            calculate_symhash: false,
+            collect_symbols: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -221,6 +252,7 @@ pub(crate) struct MachoFile {
     pub(crate) flags: u32,
     pub(crate) reserved: Option<u32>,
     pub(crate) entrypoint: Option<u64>,
+    pub(crate) thread_entrypoint: bool,
     pub(crate) stack_size: Option<u64>,
     pub(crate) uuid: Option<String>,
     pub(crate) dylinker: Option<String>,
@@ -347,15 +379,16 @@ struct ThinHeader {
 
 pub(crate) fn analyze_with_options(bytes: &[u8], options: MachoAnalysisOptions) -> MachoAnalysis {
     let mut analysis = MachoAnalysis::default();
+    let mut budget = options.collect_symbols.then(MachoSymbolBudget::default);
     let Some(raw) = macho_magic_word(bytes) else {
         return analysis;
     };
     match raw {
         FAT_MAGIC | FAT_CIGAM | FAT_MAGIC_64 | FAT_CIGAM_64 => {
-            parse_fat(bytes, raw, &mut analysis);
+            parse_fat(bytes, raw, &mut analysis, &mut budget);
         }
         MH_MAGIC | MH_CIGAM | MH_MAGIC_64 | MH_CIGAM_64 => {
-            if let Some(file) = parse_thin(bytes, 0, bytes.len() as u64, 1) {
+            if let Some(file) = parse_thin(bytes, 0, bytes.len() as u64, 1, &mut budget) {
                 analysis.is_macho = true;
                 analysis.files.push(file);
             }
@@ -409,7 +442,12 @@ pub(crate) fn broken_headers(analysis: &MachoAnalysis) -> bool {
         })
 }
 
-fn parse_fat(bytes: &[u8], raw_magic: u32, analysis: &mut MachoAnalysis) {
+fn parse_fat(
+    bytes: &[u8],
+    raw_magic: u32,
+    analysis: &mut MachoAnalysis,
+    budget: &mut Option<MachoSymbolBudget>,
+) {
     let (endian, is_64bit) = match raw_magic {
         FAT_MAGIC => (Endian::Big, false),
         FAT_CIGAM => (Endian::Little, false),
@@ -427,6 +465,8 @@ fn parse_fat(bytes: &[u8], raw_magic: u32, analysis: &mut MachoAnalysis) {
     if nfat_arch as usize > MAX_FAT_ARCHES {
         push_parse_error(analysis, "macho_fat_arches_omitted".to_owned());
     }
+    let table_end = 8 + u64::from(nfat_arch) * arch_size as u64;
+    let mut retained_ranges = Vec::<std::ops::Range<u64>>::new();
     for arch_index in 0..arch_count {
         let Some(offset) = 8usize.checked_add(arch_index.saturating_mul(arch_size)) else {
             push_parse_error(analysis, "macho_fat_arch_offset_overflow".to_owned());
@@ -439,7 +479,7 @@ fn parse_fat(bytes: &[u8], raw_magic: u32, analysis: &mut MachoAnalysis) {
             );
             break;
         };
-        let valid = arch.offset >= (offset + arch_size) as u64
+        let valid = arch.offset >= table_end
             && checked_range(arch.offset, arch.size, bytes.len())
                 .and_then(|range| bytes.get(range.start..range.end))
                 .and_then(|slice| slice.get(..4))
@@ -449,6 +489,19 @@ fn parse_fat(bytes: &[u8], raw_magic: u32, analysis: &mut MachoAnalysis) {
         arch.skip_reason = (!valid).then_some("invalid_slice_range_or_magic");
         let child_index = analysis.slice_children.len() + 1;
         if arch.valid {
+            let range = arch.offset..arch.offset + arch.size;
+            // Exact duplicate records share the same bytes. Other overlaps
+            // keep their recursive scan, but do not reparse overlapping data
+            // to retain a second copy of file metadata on the parent.
+            let duplicate = analysis
+                .slice_children
+                .iter()
+                .any(|child| child.source_offset == arch.offset && child.source_size == arch.size);
+            if duplicate {
+                arch.skip_reason = Some("duplicate_slice");
+                analysis.fat_arches.push(arch);
+                continue;
+            }
             analysis.slice_children.push(MachoSliceChild {
                 index: child_index,
                 arch_index: arch.index,
@@ -459,8 +512,18 @@ fn parse_fat(bytes: &[u8], raw_magic: u32, analysis: &mut MachoAnalysis) {
                 skip_reason: None,
                 filename: format!("macho-slice-{}.macho", arch.index),
             });
-            if let Some(file) = parse_thin(bytes, arch.offset, arch.size, arch.index) {
+            if retained_ranges
+                .iter()
+                .any(|previous| range.start < previous.end && previous.start < range.end)
+            {
+                push_parse_error(
+                    analysis,
+                    format!("macho_fat_arch_{}_metadata_overlap", arch.index),
+                );
+            } else if let Some(file) = parse_thin(bytes, arch.offset, arch.size, arch.index, budget)
+            {
                 analysis.files.push(file);
+                retained_ranges.push(range);
             }
         }
         analysis.fat_arches.push(arch);
@@ -505,7 +568,13 @@ fn parse_fat_arch(
     })
 }
 
-fn parse_thin(bytes: &[u8], base_offset: u64, size: u64, index: usize) -> Option<MachoFile> {
+fn parse_thin(
+    bytes: &[u8],
+    base_offset: u64,
+    size: u64,
+    index: usize,
+    budget: &mut Option<MachoSymbolBudget>,
+) -> Option<MachoFile> {
     let range = checked_range(base_offset, size, bytes.len())?;
     let slice = &bytes[range.start..range.end];
     let header = thin_header(slice)?;
@@ -543,8 +612,10 @@ fn parse_thin(bytes: &[u8], base_offset: u64, size: u64, index: usize) -> Option
         reserved,
         ..MachoFile::default()
     };
-    parse_load_commands(slice, header, &mut file);
-    derive_imports_exports(slice, &mut file);
+    parse_load_commands(slice, header, &mut file, budget);
+    if let Some(budget) = budget {
+        derive_imports_exports(slice, &mut file, budget);
+    }
     Some(file)
 }
 
@@ -579,7 +650,12 @@ fn thin_header(bytes: &[u8]) -> Option<ThinHeader> {
     }
 }
 
-fn parse_load_commands(bytes: &[u8], header: ThinHeader, file: &mut MachoFile) {
+fn parse_load_commands(
+    bytes: &[u8],
+    header: ThinHeader,
+    file: &mut MachoFile,
+    budget: &mut Option<MachoSymbolBudget>,
+) {
     let command_bytes_end = usize::try_from(file.sizeof_commands)
         .ok()
         .and_then(|size| header.header_size.checked_add(size))
@@ -622,28 +698,29 @@ fn parse_load_commands(bytes: &[u8], header: ThinHeader, file: &mut MachoFile) {
             );
             break;
         }
-        if cmd == LC_SYMTAB && std::mem::replace(&mut saw_symtab, true) {
-            push_file_error(file, "macho_duplicate_symtab".to_owned());
+        if cmd == LC_SYMTAB {
+            if std::mem::replace(&mut saw_symtab, true) {
+                push_file_error(file, "macho_duplicate_symtab".to_owned());
+            } else if let Some(budget) = budget {
+                parse_symtab(
+                    bytes,
+                    &bytes[offset..command_end],
+                    header,
+                    file,
+                    &mut budget.table,
+                );
+            }
         } else {
-            parse_load_command(bytes, header, file, offset, command_end, cmd);
+            parse_load_command(&bytes[offset..command_end], header, file, cmd);
         }
         offset = command_end;
     }
 }
 
-fn parse_load_command(
-    bytes: &[u8],
-    header: ThinHeader,
-    file: &mut MachoFile,
-    offset: usize,
-    end: usize,
-    cmd: u32,
-) {
-    let command = &bytes[offset..end];
+fn parse_load_command(command: &[u8], header: ThinHeader, file: &mut MachoFile, cmd: u32) {
     match cmd {
         LC_SEGMENT => parse_segment32(command, header, file),
         LC_SEGMENT_64 => parse_segment64(command, header, file),
-        LC_SYMTAB => parse_symtab(bytes, command, header, file),
         LC_DYSYMTAB => parse_dysymtab(command, header, file),
         LC_LOAD_DYLIB | LC_ID_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB
         | LC_LOAD_UPWARD_DYLIB => {
@@ -665,12 +742,16 @@ fn parse_load_command(
             }
         }
         LC_MAIN => {
-            file.entrypoint = header.endian.read_u64(command, 8);
+            if let Some(entrypoint) = header.endian.read_u64(command, 8) {
+                file.entrypoint = Some(entrypoint);
+                file.thread_entrypoint = false;
+            }
             file.stack_size = header.endian.read_u64(command, 16);
         }
         LC_THREAD | LC_UNIXTHREAD => {
             if file.entrypoint.is_none() {
-                file.entrypoint = parse_thread_entrypoint(command, header);
+                file.entrypoint = parse_thread_entrypoint(command, header, file.cpu_type);
+                file.thread_entrypoint = file.entrypoint.is_some();
             }
         }
         LC_CODE_SIGNATURE => {
@@ -881,7 +962,13 @@ fn section_record_offset(
     Some(offset)
 }
 
-fn parse_symtab(bytes: &[u8], command: &[u8], header: ThinHeader, file: &mut MachoFile) {
+fn parse_symtab(
+    bytes: &[u8],
+    command: &[u8],
+    header: ThinHeader,
+    file: &mut MachoFile,
+    remaining: &mut usize,
+) {
     let Some(symoff) = header.endian.read_u32(command, 8).map(u64::from) else {
         return;
     };
@@ -901,11 +988,12 @@ fn parse_symtab(bytes: &[u8], command: &[u8], header: ThinHeader, file: &mut Mac
     let strtab = &bytes[strtab_range];
     let entry_size = if header.is_64bit { 16u64 } else { 12u64 };
     let declared_count = u64::from(nsyms);
-    let count = bounded_u64_count_to_usize(declared_count, MAX_SYMBOLS);
-    if declared_count > u64::try_from(MAX_SYMBOLS).unwrap_or(u64::MAX) {
+    let count = bounded_u64_count_to_usize(declared_count, *remaining);
+    if declared_count > u64::try_from(*remaining).unwrap_or(u64::MAX) {
         push_file_error(file, "macho_symbols_omitted".to_owned());
     }
     for index in 0..count {
+        *remaining -= 1;
         let Some(symbol_offset) = (index as u64)
             .checked_mul(entry_size)
             .and_then(|delta| symoff.checked_add(delta))
@@ -1054,10 +1142,13 @@ fn macho_symbol(
     }
 }
 
-fn derive_imports_exports(bytes: &[u8], file: &mut MachoFile) {
+fn derive_imports_exports(bytes: &[u8], file: &mut MachoFile, budget: &mut MachoSymbolBudget) {
     let mut dyld_imports = Vec::new();
     let mut dyld_exports = Vec::new();
-    extend_dyld_imports_exports(bytes, file, &mut dyld_imports, &mut dyld_exports);
+    extend_dyld_imports_exports(bytes, file, &mut dyld_imports, &mut dyld_exports, budget);
+
+    budget.dyld_imports -= dyld_imports.len();
+    budget.dyld_exports -= dyld_exports.len();
 
     let (imports, exports) = {
         let mut symbol_imports = Vec::new();
@@ -1200,15 +1291,19 @@ fn extend_dyld_imports_exports(
     file: &mut MachoFile,
     imports: &mut Vec<String>,
     exports: &mut Vec<String>,
+    budget: &MachoSymbolBudget,
 ) {
     if let Some(info) = file.dyld_info {
         for range in [&info.bind, &info.weak_bind, &info.lazy_bind] {
-            append_dyld_bind_symbols(bytes, file, range, imports);
+            let remaining = budget.dyld_imports.saturating_sub(imports.len());
+            append_dyld_bind_symbols(bytes, file, range, imports, remaining);
         }
-        append_export_trie(bytes, file, &info.export, exports);
+        let remaining = budget.dyld_exports.saturating_sub(exports.len());
+        append_export_trie(bytes, file, &info.export, exports, remaining);
     }
     if let Some(range) = file.dyld_exports_trie {
-        append_export_trie(bytes, file, &range, exports);
+        let remaining = budget.dyld_exports.saturating_sub(exports.len());
+        append_export_trie(bytes, file, &range, exports, remaining);
     }
     if file.dyld_chained_fixups.is_some() {
         push_file_error(
@@ -1223,8 +1318,13 @@ fn append_dyld_bind_symbols(
     file: &mut MachoFile,
     range: &MachoDataRange,
     out: &mut Vec<String>,
+    limit: usize,
 ) {
     if range.size == 0 {
+        return;
+    }
+    if limit == 0 {
+        push_file_error(file, "macho_dyld_bind_symbols_omitted".to_owned());
         return;
     }
     let Some(range) = checked_range(range.offset, range.size, bytes.len()) else {
@@ -1238,7 +1338,7 @@ fn append_dyld_bind_symbols(
     }
     let mut offset = 0usize;
     let base_len = out.len();
-    while offset < bytes.len() && out.len().saturating_sub(base_len) < MAX_SYMBOLS {
+    while offset < bytes.len() && out.len().saturating_sub(base_len) < limit {
         let opcode = bytes[offset] & BIND_OPCODE_MASK;
         let immediate = bytes[offset] & !BIND_OPCODE_MASK;
         offset += 1;
@@ -1305,7 +1405,7 @@ fn append_dyld_bind_symbols(
             _ => break,
         }
     }
-    if out.len().saturating_sub(base_len) >= MAX_SYMBOLS {
+    if out.len().saturating_sub(base_len) >= limit {
         push_file_error(file, "macho_dyld_bind_symbols_omitted".to_owned());
     }
 }
@@ -1315,8 +1415,13 @@ fn append_export_trie(
     file: &mut MachoFile,
     range: &MachoDataRange,
     out: &mut Vec<String>,
+    limit: usize,
 ) {
     if range.size == 0 {
+        return;
+    }
+    if limit == 0 {
+        push_file_error(file, "macho_export_symbols_omitted".to_owned());
         return;
     }
     let Some(range) = checked_range(range.offset, range.size, bytes.len()) else {
@@ -1331,7 +1436,7 @@ fn append_export_trie(
     stack.push((0usize, Vec::<u8>::new(), 0usize));
     let mut visited_count = 0usize;
     while let Some((node_offset, prefix, depth)) = stack.pop() {
-        if out.len().saturating_sub(base_len) >= MAX_SYMBOLS {
+        if out.len().saturating_sub(base_len) >= limit {
             break;
         }
         if depth > MAX_EXPORT_TRIE_DEPTH {
@@ -1375,7 +1480,7 @@ fn append_export_trie(
         }
         if terminal_size > 0 && !prefix.is_empty() {
             out.push(String::from_utf8_lossy(&prefix).into_owned());
-            if out.len().saturating_sub(base_len) >= MAX_SYMBOLS {
+            if out.len().saturating_sub(base_len) >= limit {
                 break;
             }
         }
@@ -1451,7 +1556,7 @@ fn append_export_trie(
             stack.push(child);
         }
     }
-    if out.len().saturating_sub(base_len) >= MAX_SYMBOLS {
+    if out.len().saturating_sub(base_len) >= limit {
         push_file_error(file, "macho_export_symbols_omitted".to_owned());
     }
 }
@@ -1512,12 +1617,35 @@ fn parse_dyld_info(command: &[u8], header: ThinHeader) -> Option<MachoDyldInfo> 
     })
 }
 
-fn parse_thread_entrypoint(command: &[u8], header: ThinHeader) -> Option<u64> {
-    if header.is_64bit && command.len() >= 184 {
-        return header.endian.read_u64(command, 16 + 16 * 8);
-    }
-    if !header.is_64bit && command.len() >= 80 {
-        return header.endian.read_u32(command, 16 + 10 * 4).map(u64::from);
+fn parse_thread_entrypoint(command: &[u8], header: ThinHeader, cpu_type: i32) -> Option<u64> {
+    // CPU and flavor values and register layouts follow the Darwin definitions.
+    // https://github.com/llvm/llvm-project/blob/main/llvm/include/llvm/BinaryFormat/MachO.h
+    let (expected_flavor, pc_offset) = match (cpu_type, header.is_64bit) {
+        (7, false) => (1, 10 * 4),          // x86_THREAD_STATE32: eip
+        (0x0100_0007, true) => (4, 16 * 8), // x86_THREAD_STATE64: rip
+        (12, false) => (1, 15 * 4),         // ARM_THREAD_STATE: pc
+        (0x0100_000c, true) => (6, 32 * 8), // ARM_THREAD_STATE64: pc
+        (18, false) => (1, 0),              // PPC_THREAD_STATE: srr0
+        (0x0100_0012, true) => (5, 0),      // PPC_THREAD_STATE64: srr0
+        _ => return None,
+    };
+    let mut offset = 8usize;
+    // Each record starts with its flavor and number of 32-bit words.
+    for _ in 0..64 {
+        let fields_end = offset.checked_add(8)?;
+        let flavor = header.endian.read_u32(command, offset)?;
+        let words = header.endian.read_u32(command, offset.checked_add(4)?)?;
+        let size = usize::try_from(words).ok()?.checked_mul(4)?;
+        let state_end = fields_end.checked_add(size)?;
+        let state = command.get(fields_end..state_end)?;
+        if flavor == expected_flavor {
+            return if header.is_64bit {
+                header.endian.read_u64(state, pc_offset)
+            } else {
+                header.endian.read_u32(state, pc_offset).map(u64::from)
+            };
+        }
+        offset = state_end;
     }
     None
 }
@@ -1682,13 +1810,13 @@ mod tests {
         bytes
     }
 
-    #[test]
-    fn repeated_symbol_table_commands_do_not_repeat_symbols() {
+    fn macho_with_symbol_table(commands: &[usize]) -> Vec<u8> {
         let mut bytes = vec![0; 0x90];
         bytes[..4].copy_from_slice(&MH_CIGAM_64.to_be_bytes());
-        bytes[16..20].copy_from_slice(&2u32.to_le_bytes());
-        bytes[20..24].copy_from_slice(&48u32.to_le_bytes());
-        for command in [32, 56] {
+        bytes[16..20].copy_from_slice(&u32::try_from(commands.len()).unwrap().to_le_bytes());
+        let command_size = u32::try_from(commands.len() * 24).unwrap();
+        bytes[20..24].copy_from_slice(&command_size.to_le_bytes());
+        for &command in commands {
             write_command_header(&mut bytes, command, LC_SYMTAB, 24);
             bytes[command + 8..command + 12].copy_from_slice(&0x50u32.to_le_bytes());
             bytes[command + 12..command + 16].copy_from_slice(&1u32.to_le_bytes());
@@ -1698,6 +1826,13 @@ mod tests {
         bytes[0x50..0x54].copy_from_slice(&1u32.to_le_bytes());
         bytes[0x61..0x68].copy_from_slice(b"symbol\0");
 
+        bytes
+    }
+
+    #[test]
+    fn repeated_symbol_table_commands_do_not_repeat_symbols() {
+        let bytes = macho_with_symbol_table(&[32, 56]);
+
         let analysis = analyze(&bytes);
         assert_eq!(analysis.files[0].symbols.len(), 1);
         assert!(
@@ -1706,6 +1841,103 @@ mod tests {
                 .iter()
                 .any(|error| error == "macho_duplicate_symtab")
         );
+    }
+
+    #[test]
+    fn universal_slice_metadata_is_bounded_across_duplicate_and_distinct_ranges() {
+        let thin = macho_with_symbol_table(&[32]);
+        let mut bytes = vec![0; 0x300];
+        bytes[..4].copy_from_slice(&FAT_MAGIC.to_be_bytes());
+        bytes[4..8].copy_from_slice(&4u32.to_be_bytes());
+        let slice_len = u32::try_from(thin.len()).unwrap();
+        for (index, (offset, size)) in [
+            (0x100u32, slice_len),
+            (0x100, slice_len),
+            (0x100, slice_len + 1),
+            (0x200, slice_len),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = 8 + index * 20;
+            bytes[entry + 8..entry + 12].copy_from_slice(&offset.to_be_bytes());
+            bytes[entry + 12..entry + 16].copy_from_slice(&size.to_be_bytes());
+        }
+        bytes[0x100..0x100 + thin.len()].copy_from_slice(&thin);
+        bytes[0x200..0x200 + thin.len()].copy_from_slice(&thin);
+        let mut analysis = MachoAnalysis::default();
+        let budget = MachoSymbolBudget {
+            table: 1,
+            ..MachoSymbolBudget::default()
+        };
+        let mut budget = Some(budget);
+        parse_fat(&bytes, FAT_MAGIC, &mut analysis, &mut budget);
+
+        assert_eq!(analysis.fat_arches.len(), 4);
+        assert_eq!(analysis.fat_arches[1].skip_reason, Some("duplicate_slice"));
+        assert_eq!(analysis.slice_children.len(), 3);
+        assert_eq!(analysis.files.len(), 2);
+        assert_eq!(analysis.files[0].symbols.len(), 1);
+        assert!(analysis.files[1].symbols.is_empty());
+        assert!(
+            analysis.files[1]
+                .parse_errors
+                .iter()
+                .any(|error| error == "macho_symbols_omitted")
+        );
+        assert!(
+            analysis
+                .parse_errors
+                .iter()
+                .any(|error| error == "macho_fat_arch_3_metadata_overlap")
+        );
+    }
+
+    #[test]
+    fn thread_entrypoint_uses_cpu_layout_and_declared_state_size() {
+        for (cpu, is_64bit, flavor, pc_offset, endian) in [
+            (7, false, 1u32, 40, Endian::Little),
+            (0x0100_0007, true, 4, 128, Endian::Little),
+            (12, false, 1, 60, Endian::Little),
+            (0x0100_000c, true, 6, 256, Endian::Little),
+            (18, false, 1, 0, Endian::Big),
+            (0x0100_0012, true, 5, 0, Endian::Big),
+        ] {
+            let header = ThinHeader {
+                magic: 0,
+                endian,
+                is_64bit,
+                header_size: 0,
+            };
+            let register: u64 = if is_64bit {
+                0x1234_0000_5678
+            } else {
+                0x1234_5678
+            };
+            // One empty unrelated state precedes the general register state.
+            let width = if is_64bit { 8 } else { 4 };
+            let mut command = vec![0; 24 + pc_offset + width];
+            let word = |number: u32| match endian {
+                Endian::Little => number.to_le_bytes(),
+                Endian::Big => number.to_be_bytes(),
+            };
+            command[8..12].copy_from_slice(&word(99));
+            command[16..20].copy_from_slice(&word(flavor));
+            command[20..24].copy_from_slice(&word(u32::try_from((pc_offset + width) / 4).unwrap()));
+            let register_bytes = match (endian, is_64bit) {
+                (Endian::Little, true) => register.to_le_bytes().to_vec(),
+                (Endian::Big, true) => register.to_be_bytes().to_vec(),
+                (_, false) => word(u32::try_from(register).unwrap()).to_vec(),
+            };
+            command[24 + pc_offset..].copy_from_slice(&register_bytes);
+            assert_eq!(
+                parse_thread_entrypoint(&command, header, cpu),
+                Some(register)
+            );
+            assert_eq!(parse_thread_entrypoint(&command, header, 0), None);
+            command.pop();
+            assert_eq!(parse_thread_entrypoint(&command, header, cpu), None);
+        }
     }
 
     fn write_command_header(bytes: &mut [u8], offset: usize, cmd: u32, cmdsize: u32) {
@@ -1904,6 +2136,7 @@ mod tests {
                 calculate_import_hash: true,
                 calculate_export_hash: true,
                 calculate_symhash: true,
+                collect_symbols: true,
             },
         );
         let file = analysis.files.first().expect("Mach-O file");
@@ -1933,6 +2166,7 @@ mod tests {
                 size: bytes.len() as u64,
             },
             &mut exports,
+            MAX_SYMBOLS,
         );
 
         assert!(exports.is_empty());
@@ -1963,6 +2197,7 @@ mod tests {
                 size: bytes.len() as u64,
             },
             &mut exports,
+            MAX_SYMBOLS,
         );
 
         assert!(exports.is_empty());
@@ -1991,6 +2226,7 @@ mod tests {
                 size: bytes.len() as u64,
             },
             &mut exports,
+            MAX_SYMBOLS,
         );
 
         assert!(exports.is_empty());
@@ -2018,6 +2254,7 @@ mod tests {
                 size: bytes.len() as u64,
             },
             &mut imports,
+            MAX_SYMBOLS,
         );
 
         assert!(imports.is_empty());
@@ -2046,6 +2283,7 @@ mod tests {
                 size: bytes.len() as u64,
             },
             &mut imports,
+            MAX_SYMBOLS,
         );
 
         assert!(imports.is_empty());
@@ -2065,6 +2303,7 @@ mod tests {
                 size: bytes.len() as u64,
             },
             &mut imports,
+            MAX_SYMBOLS,
         );
 
         assert!(imports.is_empty());
