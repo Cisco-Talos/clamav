@@ -448,13 +448,9 @@ int lzxd_decompress(struct lzxd_stream *lzx, off_t out_bytes) {
       /* read 1 bit. if bit=0, intel filesize = 0.
        * if bit=1, read intel filesize (32 bits) */
       j = 0; READ_BITS(i, 1); if (i) { READ_BITS(i, 16); READ_BITS(j, 16); }
-      {
-        /* Assemble the size unsigned: (i << 16) overflows int when i >= 0x8000.
-         * A size with the top bit set can't be used by the signed E8 transform
-         * below without overflowing, so treat it as "no translation". */
-        unsigned int filesize = ((unsigned int) i << 16) | (unsigned int) j;
-        lzx->intel_filesize = (filesize & 0x80000000U) ? 0 : (int) filesize;
-      }
+      /* (i << 16) overflows int when i >= 0x8000: assemble it unsigned, then
+       * store the same 32-bit pattern in the signed field as before. */
+      lzx->intel_filesize = (int) (((unsigned int) i << 16) | (unsigned int) j);
       lzx->header_read = 1;
     } 
 
@@ -727,7 +723,10 @@ int lzxd_decompress(struct lzxd_stream *lzx, off_t out_bytes) {
         if (*data++ != 0xE8) { curpos++; continue; }
         abs_off = EndGetI32(data);
         if ((abs_off >= -curpos) && (abs_off < filesize)) {
-          rel_off = (abs_off >= 0) ? abs_off - curpos : abs_off + filesize;
+          /* abs_off + filesize can overflow when filesize is negative (the
+           * header's top bit set): add as unsigned to keep 32-bit wrapping. */
+          rel_off = (abs_off >= 0) ? abs_off - curpos
+                  : (int) ((unsigned int) abs_off + (unsigned int) filesize);
           data[0] = (unsigned char) rel_off;
           data[1] = (unsigned char) (rel_off >> 8);
           data[2] = (unsigned char) (rel_off >> 16);
