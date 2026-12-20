@@ -267,6 +267,9 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
     }
 
     for child in &analysis.overlay_children {
+        if child.status != "extracted" {
+            continue;
+        }
         let ret = scan_parent_range(
             ctx,
             fmap_ptr,
@@ -480,6 +483,9 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
     }
 
     for child in &analysis.extracted_children {
+        if child.status != "extracted" {
+            continue;
+        }
         let ret = scan_parent_range(
             ctx,
             fmap_ptr,

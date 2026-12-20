@@ -613,6 +613,45 @@ class TC(testcase.TestCase):
             ],
         )
 
+    def test_pe_and_elf_scan_only_extracted_children(self):
+        self.step_name('Rejected embedded ranges remain diagnostic records in PE and ELF scans')
+        database = self.path_tmp / 'embedded-child.ndb'
+        marker = b'This inert signature should not match any test fixture'
+        database.write_text(f'Rust.Embedded.NoMatch:0:*:{marker.hex()}\n')
+        for complete in (False, True):
+            payload = b'%PDF-1.7\n' + b'Benign fixture content.\n' * 8
+            if complete:
+                payload += b'%%EOF\n'
+            pe = minimal_pe32(bytes(0x200)) + payload
+            elf = bytearray(minimal_elf64_with_ep_marker())
+            elf.extend(bytes(0x200 - len(elf)))
+            struct.pack_into('<H', elf, 60, 3)
+            struct.pack_into('<IIQQQQIIQQ', elf, 0x180, 0, 1, 0, 0, 0x200, len(payload), 0, 0, 1, 0)
+            elf += payload
+
+            for extension, data, offset in (('exe', pe, 0x400), ('elf', elf, 0x200)):
+                with self.subTest(extension=extension, complete=complete):
+                    sample = self.path_tmp / f'embedded-{complete}.{extension}'
+                    sample.write_bytes(data)
+                    command = (
+                        '{valgrind} {valgrind_args} {clamscan} --debug '
+                        '--cvdcertsdir={certs} -d {database} {sample}'
+                    ).format(
+                        valgrind=TC.valgrind,
+                        valgrind_args=TC.valgrind_args,
+                        clamscan=TC.clamscan,
+                        certs=TC.path_source / 'certs',
+                        database=database,
+                        sample=sample,
+                    )
+                    output = self.execute_command(command)
+                    assert output.ec == 0
+                    trace = rf'cli_magic_scan_nested_fmap_type: \[{offset}, \+{len(payload)}\)'
+                    if complete:
+                        self.verify_output(output.err, expected=[trace])
+                    else:
+                        self.verify_output(output.err, unexpected=[trace])
+
     def test_macho_universal_recognizes_non_macho_child_bytes(self):
         self.step_name('A bounded universal range can contain a recursively scanned gzip member')
         marker = b'Inert payload inside a universal Mach-O gzip slice'
