@@ -448,7 +448,13 @@ int lzxd_decompress(struct lzxd_stream *lzx, off_t out_bytes) {
       /* read 1 bit. if bit=0, intel filesize = 0.
        * if bit=1, read intel filesize (32 bits) */
       j = 0; READ_BITS(i, 1); if (i) { READ_BITS(i, 16); READ_BITS(j, 16); }
-      lzx->intel_filesize = (i << 16) | j;
+      {
+        /* Assemble the size unsigned: (i << 16) overflows int when i >= 0x8000.
+         * A size with the top bit set can't be used by the signed E8 transform
+         * below without overflowing, so treat it as "no translation". */
+        unsigned int filesize = ((unsigned int) i << 16) | (unsigned int) j;
+        lzx->intel_filesize = (filesize & 0x80000000U) ? 0 : (int) filesize;
+      }
       lzx->header_read = 1;
     } 
 
