@@ -361,6 +361,7 @@ pub unsafe fn check_pe_header_at(ctx: *mut cli_ctx, offset: usize) -> cl_error_t
     let analysis = pe::analyze_with_options(
         bytes,
         PeAnalysisOptions {
+            probe_embedded_children: false,
             collect_imports: false,
             remove_missing_sections: false,
             ..PeAnalysisOptions::default()
@@ -398,7 +399,7 @@ pub unsafe fn populate_pe_target_info(ctx: *mut cli_ctx, exe_info: *mut c_void) 
     let analysis = pe::analyze_with_options(
         bytes,
         PeAnalysisOptions {
-            probe_overlay_children: false,
+            probe_embedded_children: false,
             calculate_checksum: false,
             section_hashes: pe::PeHashAlgorithmSet::default(),
             import_table_hashes: pe::PeHashAlgorithmSet::default(),
@@ -1668,7 +1669,7 @@ pub unsafe extern "C" fn cli_check_auth_header(
     let analysis = pe::analyze_with_options(
         bytes,
         PeAnalysisOptions {
-            probe_overlay_children: false,
+            probe_embedded_children: false,
             section_hashes: pe::PeHashAlgorithmSet::default(),
             import_table_hashes: pe::PeHashAlgorithmSet::default(),
             calculate_imphash: false,
@@ -2210,7 +2211,7 @@ pub unsafe fn genhash_pe(ctx: *mut cli_ctx, class: u32, hash_type: u32) -> cl_er
     let analysis = pe::analyze_with_options(
         bytes,
         PeAnalysisOptions {
-            probe_overlay_children: false,
+            probe_embedded_children: false,
             calculate_checksum: false,
             section_hashes: if class == CL_GENHASH_PE_CLASS_SECTION {
                 algorithm

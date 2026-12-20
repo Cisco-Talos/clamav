@@ -84,7 +84,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::format_parsers::embedded::{
-    EmbeddedChildCandidate, EmbeddedChildProbe, probe_embedded_child,
+    EmbeddedChildCandidate, EmbeddedChildProbe, EmbeddedProbeCache, probe_embedded_child,
 };
 
 use super::{
@@ -122,7 +122,7 @@ const MAX_RESOURCE_STRING_CHARS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PeAnalysisOptions {
-    pub(crate) probe_overlay_children: bool,
+    pub(crate) probe_embedded_children: bool,
     pub(crate) calculate_checksum: bool,
     pub(crate) section_hashes: PeHashAlgorithmSet,
     pub(crate) import_table_hashes: PeHashAlgorithmSet,
@@ -134,7 +134,7 @@ pub(crate) struct PeAnalysisOptions {
 impl Default for PeAnalysisOptions {
     fn default() -> Self {
         Self {
-            probe_overlay_children: true,
+            probe_embedded_children: true,
             calculate_checksum: false,
             section_hashes: PeHashAlgorithmSet::default(),
             import_table_hashes: PeHashAlgorithmSet::default(),
@@ -400,7 +400,7 @@ struct ResourceLeafPath<'a> {
     language_id: Option<u32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct ResourceChildDecision {
     mime: Option<&'static str>,
     child: Option<PeResourceChild>,
@@ -444,7 +444,7 @@ pub(crate) fn analyze_with_options(bytes: &[u8], options: PeAnalysisOptions) -> 
             .map(|offset| offset as u64);
     parse_data_directory_payloads(bytes, &headers, &mut analysis, options);
     analysis.overlay = compute_overlay(bytes, analysis.size_of_headers, &analysis.sections);
-    if options.probe_overlay_children {
+    if options.probe_embedded_children {
         analysis.overlay_children = probe_overlay_children(bytes, analysis.overlay.as_ref());
     }
     let section_hints = PackerSectionHints::from_sections(&analysis.sections);
@@ -963,7 +963,9 @@ fn parse_data_directory_payloads(
     if let Some(directory) = &headers.export_directory {
         parse_exports(bytes, directory, analysis);
     }
-    if let Some(directory) = &headers.resource_directory {
+    if options.probe_embedded_children
+        && let Some(directory) = &headers.resource_directory
+    {
         parse_resources(bytes, directory, analysis);
     }
 }
@@ -1464,6 +1466,7 @@ fn parse_resources(bytes: &[u8], directory: &PeDataDirectory, analysis: &mut PeA
     let mut queue = VecDeque::with_capacity(1);
     let mut visited = HashSet::new();
     let mut processed_entries = 0usize;
+    let mut probes = EmbeddedProbeCache::default();
     queue.push_back(ResourceFrame {
         offset: resource_base,
         depth: 0,
@@ -1563,22 +1566,18 @@ fn parse_resources(bytes: &[u8], directory: &PeDataDirectory, analysis: &mut PeA
             let size = read_u32_le(bytes, data_entry_offset + 4).unwrap_or_default();
             let codepage = read_u32_le(bytes, data_entry_offset + 8).unwrap_or_default();
             let file_offset = rvas.offset(rva).map(|offset| offset as u64);
-            let child_probe = file_offset
-                .and_then(|offset| usize::try_from(offset).ok())
-                .and_then(|offset| {
-                    let size = usize::try_from(size).ok()?;
-                    let end = offset.checked_add(size)?;
-                    let sample = bytes.get(offset..end)?;
-                    probe_embedded_child(sample)
-                });
             let resource_index = analysis.resources.len() + 1;
-            let child_decision = resource_child_decision(
-                child_probe,
-                resource_index,
-                file_offset,
-                analysis.resource_children.len(),
-                bytes.len(),
-            );
+            let child_decision = if analysis.resource_children.len() >= MAX_RESOURCE_CHILDREN {
+                ResourceChildDecision {
+                    skip_reason: Some("resource_child_limit_or_range"),
+                    ..ResourceChildDecision::default()
+                }
+            } else {
+                let child_probe = file_offset
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .and_then(|offset| probes.probe(bytes, offset, usize::try_from(size).ok()?));
+                resource_child_decision(child_probe, resource_index, file_offset, bytes.len())
+            };
             let extracted = child_decision.extracted;
             if let Some(child) = child_decision.child {
                 analysis.resource_children.push(child);
@@ -1609,18 +1608,11 @@ fn resource_child_decision(
     probe: Option<EmbeddedChildProbe>,
     resource_index: usize,
     file_offset: Option<u64>,
-    child_count: usize,
     bytes_len: usize,
 ) -> ResourceChildDecision {
     match probe {
         Some(EmbeddedChildProbe::Valid(candidate)) => {
-            let child = resource_child(
-                candidate,
-                resource_index,
-                file_offset,
-                child_count,
-                bytes_len,
-            );
+            let child = resource_child(candidate, resource_index, file_offset, bytes_len);
             let extracted = child.is_some();
             ResourceChildDecision {
                 mime: Some(candidate.mime),
@@ -1648,12 +1640,8 @@ fn resource_child(
     candidate: EmbeddedChildCandidate,
     resource_index: usize,
     file_offset: Option<u64>,
-    child_count: usize,
     bytes_len: usize,
 ) -> Option<PeResourceChild> {
-    if child_count >= MAX_RESOURCE_CHILDREN {
-        return None;
-    }
     let file_offset = file_offset?;
     let end = file_offset.checked_add(candidate.size)?;
     if !usize::try_from(end).is_ok_and(|end| end <= bytes_len) {
@@ -3550,19 +3538,21 @@ mod tests {
     }
 
     #[test]
-    fn overlay_child_probing_can_be_disabled() {
-        let mut bytes = minimal_pe();
+    fn embedded_child_probing_can_be_disabled() {
+        let mut bytes = minimal_pe_with_png_resource();
         bytes.extend_from_slice(&minimal_empty_zip());
 
         let analysis = analyze_with_options(
             &bytes,
             PeAnalysisOptions {
-                probe_overlay_children: false,
+                probe_embedded_children: false,
                 ..PeAnalysisOptions::default()
             },
         );
 
         assert!(analysis.overlay.is_some());
         assert!(analysis.overlay_children.is_empty());
+        assert!(analysis.resource_children.is_empty());
+        assert!(analysis.resources.is_empty());
     }
 }

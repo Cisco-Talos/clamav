@@ -29,8 +29,12 @@
 //! ```
 
 use std::cmp;
+use std::collections::HashMap;
 
 pub(crate) const MAX_EMBEDDED_CHILD_BYTES: u64 = 128 * 1024 * 1024;
+// Allow two maximum-size probes, including their over-limit sentinel byte.
+const EMBEDDED_PROBE_BUDGET: u64 = 2 * (MAX_EMBEDDED_CHILD_BYTES + 1);
+const MAGIC_PREFIX_BYTES: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EmbeddedChildCandidate {
@@ -54,6 +58,56 @@ pub(crate) struct EmbeddedChildRejection {
 pub(crate) enum EmbeddedChildProbe {
     Valid(EmbeddedChildCandidate),
     Rejected(EmbeddedChildRejection),
+}
+
+/// Per-object cache and cumulative work budget for repeated extraction probes.
+pub(crate) struct EmbeddedProbeCache {
+    probes: HashMap<(usize, usize), Option<EmbeddedChildProbe>>,
+    remaining: u64,
+}
+
+impl Default for EmbeddedProbeCache {
+    fn default() -> Self {
+        Self {
+            probes: HashMap::new(),
+            remaining: EMBEDDED_PROBE_BUDGET,
+        }
+    }
+}
+
+impl EmbeddedProbeCache {
+    pub(crate) fn probe(
+        &mut self,
+        bytes: &[u8],
+        offset: usize,
+        size: usize,
+    ) -> Option<EmbeddedChildProbe> {
+        let sample = bytes.get(offset..offset.checked_add(size)?)?;
+        let probe_len = (sample.len() as u64).min(MAX_EMBEDDED_CHILD_BYTES + 1);
+        *self.probes.entry((offset, size)).or_insert_with(|| {
+            let prefix = &sample[..sample.len().min(MAGIC_PREFIX_BYTES)];
+            let recognized = probe_embedded_child(prefix)?;
+            let Some(remaining) = self.remaining.checked_sub(probe_len) else {
+                return Some(probe_budget_exhausted(recognized, sample.len() as u64));
+            };
+            self.remaining = remaining;
+            probe_embedded_child(sample)
+        })
+    }
+}
+
+fn probe_budget_exhausted(probe: EmbeddedChildProbe, size: u64) -> EmbeddedChildProbe {
+    let mime = match probe {
+        EmbeddedChildProbe::Valid(candidate) => candidate.mime,
+        EmbeddedChildProbe::Rejected(rejection) => rejection.mime,
+    };
+    rejected(
+        mime,
+        size,
+        "unknown",
+        "probe_budget",
+        "embedded_probe_budget_exhausted",
+    )
 }
 
 pub(crate) fn probe_embedded_child(bytes: &[u8]) -> Option<EmbeddedChildProbe> {
@@ -315,7 +369,7 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
 }
 
 fn validate_pdf_size(bytes: &[u8]) -> Result<u64, &'static str> {
-    let Some(eof) = find_last(bytes, b"%%EOF") else {
+    let Some(eof) = memchr::memmem::rfind(bytes, b"%%EOF") else {
         return Err("pdf_eof_not_found");
     };
     let mut end = eof.checked_add(5).ok_or("pdf_size_overflow")?;
@@ -574,15 +628,35 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
-fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .rposition(|window| window == needle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_probes_share_a_budget_but_reuse_exact_aliases() {
+        let bytes = b"%PDF-1.7\n%PDF-1.6\nnot-embedded";
+        let first_size = b"%PDF-1.7\n".len();
+        let second_size = b"%PDF-1.6\n".len();
+        let mut probes = EmbeddedProbeCache {
+            remaining: first_size as u64,
+            ..EmbeddedProbeCache::default()
+        };
+        assert!(probes.probe(bytes, 18, 12).is_none());
+        assert_eq!(probes.remaining, first_size as u64);
+        let first = probes.probe(bytes, 0, first_size);
+        let Some(EmbeddedChildProbe::Rejected(rejected)) = first else {
+            panic!("expected recognized PDF with a missing EOF marker");
+        };
+        assert_eq!(rejected.skip_reason, "tail_bounded_range_not_extracted");
+        assert_eq!(probes.remaining, 0);
+        assert_eq!(probes.probe(bytes, 0, first_size), first);
+        let Some(EmbeddedChildProbe::Rejected(rejected)) =
+            probes.probe(bytes, first_size, second_size)
+        else {
+            panic!("expected a budget-exhausted PDF candidate");
+        };
+        assert_eq!(rejected.skip_reason, "embedded_probe_budget_exhausted");
+    }
 
     #[test]
     fn zip_probe_preserves_comments_containing_decoy_footers() {

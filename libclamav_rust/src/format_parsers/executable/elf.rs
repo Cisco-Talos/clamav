@@ -78,7 +78,7 @@ use md5::Md5;
 use sha2::Digest;
 use tlsh::{BucketKind, ChecksumKind, TlshBuilder, Version};
 
-use crate::format_parsers::embedded::{EmbeddedChildProbe, probe_embedded_child};
+use crate::format_parsers::embedded::{EmbeddedChildProbe, EmbeddedProbeCache};
 
 use super::common::{
     Endian, ascii_lowercase_cow, bounded_range, checked_range, fixed_name, hex_lower,
@@ -1811,6 +1811,7 @@ fn telfhash_symbol_excluded(value: &str) -> bool {
 
 fn probe_section_children(bytes: &[u8], sections: &[ElfSection]) -> Vec<ElfExtractedChild> {
     let mut children = Vec::with_capacity(sections.len().min(MAX_EXTRACTED_CHILDREN));
+    let mut probes = EmbeddedProbeCache::default();
     for section in sections {
         if children.len() >= MAX_EXTRACTED_CHILDREN {
             break;
@@ -1821,8 +1822,7 @@ fn probe_section_children(bytes: &[u8], sections: &[ElfSection]) -> Vec<ElfExtra
         let Some(range) = checked_range(section.offset, section.size, bytes.len()) else {
             continue;
         };
-        let section_bytes = &bytes[range.start..range.end];
-        let Some(probe) = probe_embedded_child(section_bytes) else {
+        let Some(probe) = probes.probe(bytes, range.start, range.len()) else {
             continue;
         };
         let index = children.len() + 1;
