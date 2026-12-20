@@ -667,12 +667,16 @@ cl_error_t cli_hashset_init(struct cli_hashset *hs, size_t initial_capacity, uin
     hs->keys         = cli_max_malloc(initial_capacity * sizeof(*hs->keys));
     hs->mempool      = NULL;
     if (!hs->keys) {
+        hs->bitmap   = NULL;
+        hs->capacity = 0;
         cli_errmsg("hashtab.c: Unable to allocate memory for hs->keys\n");
         return CL_EMEM;
     }
     hs->bitmap = cli_max_calloc(initial_capacity >> 5, sizeof(*hs->bitmap));
     if (!hs->bitmap) {
         free(hs->keys);
+        hs->keys     = NULL;
+        hs->capacity = 0;
         cli_errmsg("hashtab.c: Unable to allocate memory for hs->bitmap\n");
         return CL_EMEM;
     }
@@ -693,12 +697,16 @@ cl_error_t cli_hashset_init_pool(struct cli_hashset *hs, size_t initial_capacity
     hs->mempool      = mempool;
     hs->keys         = MPOOL_MALLOC(mempool, initial_capacity * sizeof(*hs->keys));
     if (!hs->keys) {
+        hs->bitmap   = NULL;
+        hs->capacity = 0;
         cli_errmsg("hashtab.c: Unable to allocate memory pool for hs->keys\n");
         return CL_EMEM;
     }
     hs->bitmap = MPOOL_CALLOC(mempool, initial_capacity >> 5, sizeof(*hs->bitmap));
     if (!hs->bitmap) {
         MPOOL_FREE(mempool, hs->keys);
+        hs->keys     = NULL;
+        hs->capacity = 0;
         cli_errmsg("hashtab.c: Unable to allocate/initialize memory for hs->keys\n");
         return CL_EMEM;
     }

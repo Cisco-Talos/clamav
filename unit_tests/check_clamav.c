@@ -30,6 +30,7 @@
 // libclamav
 #include "clamav.h"
 #include "others.h"
+#include "hashtab.h"
 #include "matcher.h"
 #include "version.h"
 #include "dsig.h"
@@ -1706,6 +1707,27 @@ static void data_teardown(void)
 }
 
 /* test reading with different alignments, _i is parameter from tcase_add_loop_test */
+/* A failed cli_hashset_init() must leave the set safe to destroy: the regex
+ * list and PE version-info teardown call cli_hashset_destroy() even when
+ * the init failed. */
+START_TEST(test_cli_hashset_init_failure_is_destroyable)
+{
+    struct cli_hashset hs;
+    uint32_t stale = 0;
+
+    memset(&hs, 0, sizeof(hs));
+    /* A stale pointer from earlier use must not survive the failed init. */
+    hs.bitmap = &stale;
+    /* Larger than CLI_MAX_ALLOCATION, so allocating the keys fails. */
+    ck_assert_int_eq(cli_hashset_init(&hs, (size_t)CLI_MAX_ALLOCATION, 80), CL_EMEM);
+    ck_assert_ptr_null(hs.keys);
+    ck_assert_ptr_null(hs.bitmap);
+    ck_assert_uint_eq(hs.capacity, 0);
+    cli_hashset_destroy(&hs);
+    cli_hashset_destroy(&hs);
+}
+END_TEST
+
 START_TEST(test_cli_readint16)
 {
     size_t j;
@@ -2374,6 +2396,7 @@ static Suite *test_cli_suite(void)
     suite_add_tcase(s, tc_cli_others);
     tcase_add_checked_fixture(tc_cli_others, data_setup, data_teardown);
     tcase_add_loop_test(tc_cli_others, test_cli_readint32, 0, 16);
+    tcase_add_test(tc_cli_others, test_cli_hashset_init_failure_is_destroyable);
     tcase_add_loop_test(tc_cli_others, test_cli_readint16, 0, 16);
     tcase_add_loop_test(tc_cli_others, test_cli_writeint32, 0, 16);
 
