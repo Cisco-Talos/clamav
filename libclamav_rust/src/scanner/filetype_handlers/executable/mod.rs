@@ -1422,7 +1422,7 @@ fn pe_clamav_services_input(
             .as_ref()
             .and_then(|overlay| i32::try_from(overlay.size).ok())
             .unwrap_or_default(),
-        hdr_size: analysis.size_of_headers.unwrap_or_default(),
+        hdr_size: analysis.rva_header_size(),
         ..CliPeHookData::default()
     };
     if analysis.is_64bit {
@@ -1582,7 +1582,7 @@ fn pe_target_info_input(bytes: &[u8], analysis: &pe::PeAnalysis) -> Option<PeTar
         sections,
         ep: u32::try_from(analysis.entrypoint_offset.unwrap_or_default()).ok()?,
         res_addr,
-        hdr_size: analysis.size_of_headers.unwrap_or_default(),
+        hdr_size: analysis.rva_header_size(),
         vep: analysis.entrypoint_rva.unwrap_or_default(),
         ndatadirs: analysis.number_of_rva_and_sizes.unwrap_or_default(),
         is_dll: analysis.is_dll,
@@ -2625,6 +2625,31 @@ fn cstring_or_null(name: Option<&str>) -> Option<CString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_pe_interfaces_use_the_mapped_header_span() {
+        for is_64bit in [false, true] {
+            let analysis = pe::PeAnalysis {
+                is_64bit,
+                machine: Some(if is_64bit { 0x8664 } else { 0x14c }),
+                optional_header_magic: Some(if is_64bit { 0x20b } else { 0x10b }),
+                size_of_headers: Some(0x200),
+                section_alignment: Some(0x1000),
+                ..pe::PeAnalysis::default()
+            };
+
+            let (hook, _) = pe_clamav_services_input(&analysis).expect("PE hook");
+            let target = pe_target_info_input(&[], &analysis).expect("PE target info");
+            assert_eq!(hook.hdr_size, 0x1000);
+            assert_eq!(target.hdr_size, 0x1000);
+            let declared_size = if is_64bit {
+                hook.opt64.size_of_headers
+            } else {
+                hook.opt32.size_of_headers
+            };
+            assert_eq!(declared_size, 0x200);
+        }
+    }
 
     fn macho_section(
         address: u64,

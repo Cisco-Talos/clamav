@@ -68,7 +68,7 @@ pub(crate) fn unpack_pe(
         rep = file_offset_for_rva(
             eprva,
             &analysis.sections,
-            analysis.size_of_headers.unwrap_or_default(),
+            analysis.rva_header_size(),
             bytes.len(),
         )
         .ok_or("nspack_jump_target_out_of_bounds")?;
@@ -137,7 +137,7 @@ pub(crate) fn unpack_pe(
     let oep_ref = file_offset_for_rva(
         eprva,
         &analysis.sections,
-        analysis.size_of_headers.unwrap_or_default(),
+        analysis.rva_header_size(),
         bytes.len(),
     )
     .ok_or("nspack_oep_ref_invalid")?;

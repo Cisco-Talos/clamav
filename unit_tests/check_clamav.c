@@ -1129,19 +1129,20 @@ START_TEST(test_pe_resource_callback_stops_entire_lookup)
     map = cl_fmap_open_memory(bytes, sizeof(bytes));
     ck_assert_ptr_nonnull(map);
 
-    state = (struct resource_visit_state){.stop = 1};
+    memset(&state, 0, sizeof(state));
+    state.stop = 1;
     findres(3, 7, map, &peinfo, visit_pe_resource, &state);
     ck_assert_uint_eq(state.count, 1);
     ck_assert_uint_eq(state.last_rva, 0xa0);
 
-    state = (struct resource_visit_state){0};
+    memset(&state, 0, sizeof(state));
     findres(3, 7, map, &peinfo, visit_pe_resource, &state);
     ck_assert_uint_eq(state.count, 3);
     ck_assert_uint_eq(state.last_rva, 0xc0);
 
     /* A truncated first language directory also aborts the lookup. */
     cli_writeint32(bytes + 0x44, 0x800000e8);
-    state = (struct resource_visit_state){0};
+    memset(&state, 0, sizeof(state));
     findres(3, 7, map, &peinfo, visit_pe_resource, &state);
     ck_assert_uint_eq(state.count, 0);
 

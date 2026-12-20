@@ -52,7 +52,7 @@ pub(crate) fn unpack_pe(
         Some(FsgStub::V133) => unpack_133(
             bytes,
             image_base,
-            analysis.size_of_headers.unwrap_or_default(),
+            analysis.rva_header_size(),
             empty,
             packed,
             ep_rva,
@@ -62,7 +62,7 @@ pub(crate) fn unpack_pe(
         Some(FsgStub::V131) => unpack_131(
             bytes,
             image_base,
-            analysis.size_of_headers.unwrap_or_default(),
+            analysis.rva_header_size(),
             empty,
             packed,
             ep_rva,
@@ -251,7 +251,7 @@ fn unpack_200(
 fn unpack_133(
     bytes: &[u8],
     image_base: u32,
-    size_of_headers: u32,
+    header_span: u32,
     empty: &PeSection,
     packed: &PeSection,
     ep_rva: u32,
@@ -261,7 +261,7 @@ fn unpack_133(
     let support_rva = read_u32_le(ep, 1)
         .and_then(|value| va_to_rva(value, image_base))
         .ok_or("fsg_support_rva_invalid")?;
-    let support_offset = rawaddr_header_only(support_rva, bytes.len(), size_of_headers)
+    let support_offset = rawaddr_header_only(support_rva, bytes.len(), header_span)
         .ok_or("fsg_support_offset_invalid")?;
     let gp = usize::try_from(packed.raw_offset)
         .ok()
@@ -353,7 +353,7 @@ fn unpack_133(
 fn unpack_131(
     bytes: &[u8],
     image_base: u32,
-    size_of_headers: u32,
+    header_span: u32,
     empty: &PeSection,
     packed: &PeSection,
     ep_rva: u32,
@@ -363,7 +363,7 @@ fn unpack_131(
     let support_rva = read_u32_le(ep, 1)
         .and_then(|value| va_to_rva(value, image_base))
         .ok_or("fsg_support_rva_invalid")?;
-    let support_offset = rawaddr_header_only(support_rva, bytes.len(), size_of_headers)
+    let support_offset = rawaddr_header_only(support_rva, bytes.len(), header_span)
         .ok_or("fsg_support_offset_invalid")?;
     let gp = usize::try_from(packed.raw_offset)
         .ok()
@@ -755,8 +755,8 @@ fn checked_dsize(size: u32) -> Result<usize, &'static str> {
     usize::try_from(size).map_err(|_| "fsg_unpacked_size_overflow")
 }
 
-fn rawaddr_header_only(rva: u32, file_len: usize, size_of_headers: u32) -> Option<usize> {
-    if rva < size_of_headers && usize::try_from(rva).ok()? < file_len {
+fn rawaddr_header_only(rva: u32, file_len: usize, header_span: u32) -> Option<usize> {
+    if rva < header_span && usize::try_from(rva).ok()? < file_len {
         usize::try_from(rva).ok()
     } else {
         None
