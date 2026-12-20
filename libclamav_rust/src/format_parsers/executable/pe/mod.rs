@@ -1021,6 +1021,9 @@ fn parse_imports(
         descriptor_count += 1;
         if descriptor_count > descriptor_limit {
             push_error(&mut analysis.parse_errors, "import_dll_limit_exceeded");
+            if let Some(hasher) = &mut hasher {
+                hasher.imports_omitted = true;
+            }
             break;
         }
         if options.collect_imports && descriptor_count == MAX_RETAINED_IMPORT_DLLS + 1 {

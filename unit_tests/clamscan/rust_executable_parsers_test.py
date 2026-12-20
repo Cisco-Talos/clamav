@@ -5,6 +5,7 @@ Run clamscan tests for the Rust executable parser migration.
 """
 
 import gzip
+import hashlib
 import os
 import shutil
 import struct
@@ -612,6 +613,58 @@ class TC(testcase.TestCase):
                 '"Name":".shstrtab"',
             ],
         )
+
+    def test_import_signature_does_not_match_a_prefix_at_the_descriptor_limit(self):
+        self.step_name('An incomplete import table cannot match an import hash signature')
+        descriptor_count = 1025
+        directory_size = (descriptor_count + 1) * 20
+        section = bytearray((directory_size + 0x200 + 0x1ff) & ~0x1ff)
+        library = directory_size
+        thunk = library + 0x10
+        function = thunk + 8
+        section[library:library + 9] = b'demo.dll\0'
+        struct.pack_into('<I', section, thunk, 0x1000 + function)
+        section[function + 2:function + 7] = b'Func\0'
+        for index in range(descriptor_count):
+            struct.pack_into('<IIIII', section, index * 20, 0x1000 + thunk,
+                             0, 0, 0x1000 + library, 0x1000 + thunk)
+        sample = self.path_tmp / 'imports-over-limit.exe'
+        database = self.path_tmp / 'imports-over-limit.imp'
+        normalized = b','.join([b'demo.func'] * 1024)
+        digest = hashlib.md5(normalized).hexdigest()
+        database.write_text(f'{digest}:{len(normalized)}:IncompleteImportTable\n')
+        for entries, expected in ((1024, 1), (1025, 0)):
+            pe = minimal_pe32(section)
+            struct.pack_into('<I', pe, 0x98 + 56, 0x1000 + ((len(section) + 0xfff) & ~0xfff))
+            struct.pack_into('<II', pe, 0x98 + 104, 0x1000, (entries + 1) * 20)
+            sample.write_bytes(pe)
+            command = (
+                '{valgrind} {valgrind_args} {clamscan} --cvdcertsdir={certs} -d {database} {sample}'
+            ).format(
+                valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+                clamscan=TC.clamscan, certs=TC.path_source / 'certs',
+                database=database, sample=sample,
+            )
+            output = self.execute_command(command)
+            assert output.ec == expected, output.out
+
+    def test_elf_entrypoint_in_virtual_tail_does_not_match_ep_signature(self):
+        self.step_name('ELF EP signatures require a file-backed entrypoint')
+        sample = self.path_tmp / 'elf-virtual-tail.elf'
+        database = self.path_tmp / 'elf-virtual-tail.ldb'
+        data = bytearray(minimal_elf64_with_ep_marker())
+        struct.pack_into('<Q', data, 96, 0x80)
+        sample.write_bytes(data)
+        database.write_text('UnmappedElfEP;Engine:52-255,Target:6;0;EP+0:434c414d454c46\n')
+        command = (
+            '{valgrind} {valgrind_args} {clamscan} --cvdcertsdir={certs} -d {database} {sample}'
+        ).format(
+            valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan, certs=TC.path_source / 'certs',
+            database=database, sample=sample,
+        )
+        output = self.execute_command(command)
+        assert output.ec == 0, output.out
 
     def test_relative_signatures_require_mapped_entrypoints(self):
         self.step_name('Unmapped executable entrypoints do not match EP-relative signatures')

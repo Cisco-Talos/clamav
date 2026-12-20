@@ -140,7 +140,7 @@ pub(crate) fn unpack_pe(
     };
     let bytes = rebuild_from_upx(
         source,
-        &raw,
+        raw,
         dest_size,
         ep_rva,
         upx0.virtual_address,
@@ -594,7 +594,7 @@ pub(super) fn inflate_nrv(
 )]
 fn rebuild_from_upx(
     source: &[u8],
-    raw: &RawUpxUnpacked,
+    mut raw: RawUpxUnpacked,
     dsize: usize,
     ep: u32,
     upx0: u32,
@@ -609,11 +609,10 @@ fn rebuild_from_upx(
     if capacity as u64 > MAX_UPX_UNPACKED_BYTES + UPX_REBUILD_HEADROOM as u64 {
         return Err("upx_rebuild_size_limit_exceeded");
     }
-    let mut dst = raw.bytes.clone();
     if is_64bit {
         pe64_from_upx(
             source,
-            &mut dst,
+            &mut raw.bytes,
             output_base,
             ep,
             upx0,
@@ -625,7 +624,7 @@ fn rebuild_from_upx(
     } else {
         pe32_from_upx(
             source,
-            &mut dst,
+            &mut raw.bytes,
             output_base,
             ep,
             upx0,
@@ -1735,17 +1734,9 @@ mod tests {
             dend: payload.len(),
             magic: &[],
         };
-        let rebuilt = rebuild_from_upx(
-            &[],
-            &raw,
-            0x2000,
-            0,
-            0x1000,
-            0x2000,
-            false,
-            UNLIMITED_UNPACK,
-        )
-        .expect("valid decoded bytes with a larger destination bound");
+        let rebuilt =
+            rebuild_from_upx(&[], raw, 0x2000, 0, 0x1000, 0x2000, false, UNLIMITED_UNPACK)
+                .expect("valid decoded bytes with a larger destination bound");
         assert!(
             rebuilt
                 .windows(payload.len())
@@ -1758,7 +1749,7 @@ mod tests {
         let payload = b"you made me ink";
         let rebuilt = rebuild_from_upx(
             &[],
-            &RawUpxUnpacked {
+            RawUpxUnpacked {
                 bytes: payload.to_vec(),
                 dend: payload.len(),
                 magic: &[],
@@ -1791,7 +1782,7 @@ mod tests {
         let payload = b"you made me ink";
         let rebuilt = rebuild_from_upx(
             &[],
-            &RawUpxUnpacked {
+            RawUpxUnpacked {
                 bytes: payload.to_vec(),
                 dend: payload.len(),
                 magic: &[],
@@ -1845,7 +1836,7 @@ mod tests {
 
         let rebuilt = rebuild_from_upx(
             &[],
-            &RawUpxUnpacked {
+            RawUpxUnpacked {
                 bytes: unpacked,
                 dend,
                 magic: &[],
@@ -1896,7 +1887,7 @@ mod tests {
 
         let rebuilt = rebuild_from_upx(
             &[],
-            &RawUpxUnpacked {
+            RawUpxUnpacked {
                 bytes: unpacked,
                 dend,
                 magic: &[],

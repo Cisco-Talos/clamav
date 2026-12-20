@@ -668,7 +668,7 @@ pub unsafe fn populate_elf_target_info(ctx: *mut cli_ctx, exe_info: *mut c_void)
     let Some(section_count) = u16::try_from(sections.len()).ok() else {
         return cl_error_t_CL_BREAK;
     };
-    let Some(ep) = elf_entry_file_offset(&analysis) else {
+    let Some(ep) = elf_entry_file_offset(&analysis, bytes.len() as u64) else {
         return cl_error_t_CL_EFORMAT;
     };
     let Some(section_ptr) = allocate_target_sections(&sections) else {
@@ -2487,17 +2487,22 @@ fn elf_target_sections(analysis: &elf::ElfAnalysis) -> Option<Vec<CliExeSection>
         .collect()
 }
 
-fn elf_entry_file_offset(analysis: &elf::ElfAnalysis) -> Option<u32> {
+fn elf_entry_file_offset(analysis: &elf::ElfAnalysis, file_len: u64) -> Option<u32> {
     let entrypoint = analysis.entrypoint?;
     if entrypoint == 0 {
-        return Some(0);
+        return (file_len != 0).then_some(0);
     }
     analysis.segments.iter().find_map(|segment| {
         let relative = entrypoint.checked_sub(segment.virtual_address)?;
-        if relative >= segment.memory_size {
+        if segment.segment_type != elf::PT_LOAD
+            || relative >= segment.file_size.min(segment.memory_size)
+        {
             return None;
         }
-        u32::try_from(segment.offset.checked_add(relative)?).ok()
+        let offset = segment.offset.checked_add(relative)?;
+        (offset < file_len)
+            .then(|| u32::try_from(offset).ok())
+            .flatten()
     })
 }
 
@@ -2741,15 +2746,21 @@ mod tests {
                     ..elf::ElfSegment::default()
                 },
                 elf::ElfSegment {
+                    segment_type: elf::PT_LOAD,
                     virtual_address: address,
                     offset: 0x200,
+                    file_size: 0x100,
                     memory_size: 0x100,
                     ..elf::ElfSegment::default()
                 },
             ],
             ..elf::ElfAnalysis::default()
         };
-        assert_eq!(elf_entry_file_offset(&analysis), Some(0x210));
+        assert_eq!(elf_entry_file_offset(&analysis, 0x300), Some(0x210));
+        assert_eq!(elf_entry_file_offset(&analysis, 0x210), None);
+        let mut virtual_tail = analysis.clone();
+        virtual_tail.segments[1].file_size = 0x10;
+        assert_eq!(elf_entry_file_offset(&virtual_tail, 0x300), None);
         let sections = elf_target_sections(&analysis).unwrap();
         assert_eq!(sections[0].rva, 0x8000_0000);
         assert_eq!(sections[0].raw, 0x200);
