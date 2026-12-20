@@ -301,6 +301,36 @@ START_TEST(regex_list_match_test)
 }
 END_TEST
 
+/* A .pdb whose S: hash line loads, followed by a malformed line (#1900).
+ * The failed load must free the SHA2-256 prefix hash set. */
+START_TEST(regex_list_failed_load_frees_pfx_set)
+{
+    static const char db[] =
+        "S:F:0000000000000000000000000000000080a0df609020a0bf6fe080a8f0000000\n"
+        "R\n";
+    struct cl_engine *eng = cl_engine_new();
+    unsigned int signo    = 0;
+    FILE *f;
+    cl_error_t rc;
+
+    ck_assert_msg(!!eng, "cl_engine_new");
+
+    f = tmpfile();
+    ck_assert_msg(!!f, "tmpfile");
+    ck_assert_msg(fwrite(db, 1, sizeof(db) - 1, f) == sizeof(db) - 1, "fwrite");
+    rewind(f);
+
+    rc = load_regex_matcher(eng, &matcher, f, &signo, 0, 0, NULL, 1);
+    fclose(f);
+
+    ck_assert_msg(rc == CL_EMALFDB, "load_regex_matcher returned %d, expected CL_EMALFDB", rc);
+    ck_assert_msg(matcher.sha2_256_pfx_set.keys == NULL, "prefix hash set keys leaked");
+    ck_assert_msg(matcher.sha2_256_pfx_set.bitmap == NULL, "prefix hash set bitmap leaked");
+
+    cl_engine_free(eng);
+}
+END_TEST
+
 static struct cl_engine *engine;
 static int loaded_2 = 0;
 
@@ -720,6 +750,7 @@ Suite *test_regex_suite(void)
     tcase_add_checked_fixture(tc_matching, rsetup, rteardown);
 
     tcase_add_loop_test(tc_matching, regex_list_match_test, 0, sizeof(rtests) / sizeof(rtests[0]));
+    tcase_add_test(tc_matching, regex_list_failed_load_frees_pfx_set);
 
     tc_phish = tcase_create("phishingScan");
     suite_add_tcase(s, tc_phish);

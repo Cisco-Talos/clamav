@@ -656,6 +656,12 @@ void regex_list_done(struct regex_matcher *matcher)
         cli_bm_free(&matcher->hostkey_prefix);
     }
 
+    /* Normally freed by cli_build_regex_list(), but a load that fails, or an
+     * engine freed before compiling, never gets there. Safe to call twice. */
+    if (matcher->sha2_256_pfx_set.keys || matcher->sha2_256_pfx_set.bitmap) {
+        cli_hashset_destroy(&matcher->sha2_256_pfx_set);
+    }
+
 done:
     return;
 }
