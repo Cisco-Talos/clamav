@@ -36,6 +36,7 @@
 #include "fpu.h"
 #include "entconv.h"
 #include "actions.h"
+#include "pe.h"
 
 #include "checks.h"
 
@@ -1081,6 +1082,72 @@ START_TEST(test_cl_scanmap_callback_mem_allscan)
 }
 END_TEST
 #endif
+
+struct resource_visit_state {
+    unsigned int count;
+    uint32_t last_rva;
+    int stop;
+};
+
+static int visit_pe_resource(void *opaque, uint32_t type, uint32_t name, uint32_t language, uint32_t rva)
+{
+    struct resource_visit_state *state = opaque;
+    UNUSEDPARAM(type);
+    UNUSEDPARAM(name);
+    UNUSEDPARAM(language);
+    state->count++;
+    state->last_rva = rva;
+    return state->stop;
+}
+
+START_TEST(test_pe_resource_callback_stops_entire_lookup)
+{
+    uint8_t bytes[0x100] = {0};
+    struct cli_exe_info peinfo = {0};
+    struct resource_visit_state state;
+    cl_fmap_t *map;
+
+    peinfo.hdr_size = sizeof(bytes);
+    peinfo.ndatadirs = 3;
+    peinfo.dirs[2].VirtualAddress = 0x10;
+
+    /* One type directory, two entries for resource ID 7, and three leaves. */
+    bytes[0x1e] = 1;
+    cli_writeint32(bytes + 0x20, 3);
+    cli_writeint32(bytes + 0x24, 0x80000020);
+    bytes[0x3e] = 2;
+    cli_writeint32(bytes + 0x40, 7);
+    cli_writeint32(bytes + 0x44, 0x80000040);
+    cli_writeint32(bytes + 0x48, 7);
+    cli_writeint32(bytes + 0x4c, 0x80000060);
+    bytes[0x5e] = 2;
+    cli_writeint32(bytes + 0x64, 0x90);
+    cli_writeint32(bytes + 0x6c, 0xa0);
+    bytes[0x7e] = 1;
+    cli_writeint32(bytes + 0x84, 0xb0);
+
+    map = cl_fmap_open_memory(bytes, sizeof(bytes));
+    ck_assert_ptr_nonnull(map);
+
+    state = (struct resource_visit_state){.stop = 1};
+    findres(3, 7, map, &peinfo, visit_pe_resource, &state);
+    ck_assert_uint_eq(state.count, 1);
+    ck_assert_uint_eq(state.last_rva, 0xa0);
+
+    state = (struct resource_visit_state){0};
+    findres(3, 7, map, &peinfo, visit_pe_resource, &state);
+    ck_assert_uint_eq(state.count, 3);
+    ck_assert_uint_eq(state.last_rva, 0xc0);
+
+    /* A truncated first language directory also aborts the lookup. */
+    cli_writeint32(bytes + 0x44, 0x800000e8);
+    state = (struct resource_visit_state){0};
+    findres(3, 7, map, &peinfo, visit_pe_resource, &state);
+    ck_assert_uint_eq(state.count, 0);
+
+    cl_fmap_close(map);
+}
+END_TEST
 
 START_TEST(test_fmap_duplicate)
 {
@@ -2394,6 +2461,7 @@ static Suite *test_cli_suite(void)
 
     suite_add_tcase(s, tc_cli_assorted);
     tcase_add_test(tc_cli_assorted, test_sanitize_path);
+    tcase_add_test(tc_cli_assorted, test_pe_resource_callback_stops_entire_lookup);
     tcase_add_test(tc_cli_assorted, test_cli_codepage_to_utf8_jis);
     tcase_add_test(tc_cli_assorted, test_cli_codepage_to_utf8_utf16be_null_term);
     tcase_add_test(tc_cli_assorted, test_cli_codepage_to_utf8_utf16be_no_null_term);

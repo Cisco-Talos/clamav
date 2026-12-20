@@ -372,10 +372,15 @@ fn walk_resource_names(
         else {
             return;
         };
-        walk_resource_languages(fmap, name_raw, res_rva, type_id, name_id, callback, opaque);
+        if walk_resource_languages(fmap, name_raw, res_rva, type_id, name_id, callback, opaque)
+            .is_none()
+        {
+            return;
+        }
     }
 }
 
+/// Returns `None` when the callback or malformed input stops the whole lookup.
 fn walk_resource_languages(
     fmap: &FMap,
     name_raw: usize,
@@ -384,35 +389,24 @@ fn walk_resource_languages(
     name_id: u32,
     callback: PeResourceCallback,
     opaque: *mut c_void,
-) {
-    let Some((named_entries, id_entries)) = resource_directory_counts(fmap, name_raw) else {
-        return;
-    };
-    let Some(lang_count) = named_entries.checked_add(id_entries) else {
-        return;
-    };
-    let Some(lang_entry_base) = name_raw.checked_add(PE_RESOURCE_DIRECTORY_SIZE) else {
-        return;
-    };
+) -> Option<()> {
+    let (named_entries, id_entries) = resource_directory_counts(fmap, name_raw)?;
+    let lang_count = named_entries.checked_add(id_entries)?;
+    let lang_entry_base = name_raw.checked_add(PE_RESOURCE_DIRECTORY_SIZE)?;
 
     for index in 0..usize::from(lang_count) {
-        let Some(lang_entry_offset) = resource_indexed_entry_offset(lang_entry_base, index) else {
-            return;
-        };
-        let Some((lang_id, lang_offset)) = resource_directory_entry(fmap, lang_entry_offset) else {
-            return;
-        };
+        let lang_entry_offset = resource_indexed_entry_offset(lang_entry_base, index)?;
+        let (lang_id, lang_offset) = resource_directory_entry(fmap, lang_entry_offset)?;
         if lang_offset & PE_RESOURCE_SUBDIRECTORY != 0 {
             continue;
         }
-        let Some(data_entry_rva) = res_rva.checked_add(lang_offset) else {
-            return;
-        };
+        let data_entry_rva = res_rva.checked_add(lang_offset)?;
         let should_stop = unsafe { callback(opaque, type_id, name_id, lang_id, data_entry_rva) };
         if should_stop != 0 {
-            return;
+            return None;
         }
     }
+    Some(())
 }
 
 fn resource_rva_to_raw(
