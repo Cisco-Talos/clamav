@@ -25,7 +25,8 @@ use crate::{
     ctx,
     fmap::FMap,
     format_parsers::embedded::{
-        EMBEDDED_CHILD_SIZE_LIMIT_EXCEEDED, EMBEDDED_PROBE_BUDGET_EXHAUSTED,
+        EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED, EMBEDDED_CHILD_SIZE_LIMIT_EXCEEDED,
+        EMBEDDED_PROBE_BUDGET_EXHAUSTED,
     },
     format_parsers::executable::{
         elf::{self, ElfAnalysisOptions},
@@ -553,6 +554,9 @@ fn report_embedded_limits(
     let reason = skip_reasons.flatten().find_map(|reason| match reason {
         EMBEDDED_PROBE_BUDGET_EXHAUSTED => {
             Some(c"Heuristics.Limits.Exceeded.EmbeddedProbeBudget".to_bytes_with_nul())
+        }
+        EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED => {
+            Some(c"Heuristics.Limits.Exceeded.EmbeddedChildCount".to_bytes_with_nul())
         }
         EMBEDDED_CHILD_SIZE_LIMIT_EXCEEDED => {
             Some(c"Heuristics.Limits.Exceeded.EmbeddedChildSize".to_bytes_with_nul())

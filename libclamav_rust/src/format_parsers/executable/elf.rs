@@ -1811,6 +1811,7 @@ fn telfhash_symbol_excluded(value: &str) -> bool {
 
 fn probe_section_children(bytes: &[u8], sections: &[ElfSection]) -> Vec<ElfExtractedChild> {
     let mut children = Vec::with_capacity(sections.len().min(MAX_EXTRACTED_CHILDREN));
+    let mut child_ranges = std::collections::HashSet::new();
     let mut probes = EmbeddedProbeCache::default();
     for section in sections {
         if children.len() >= MAX_EXTRACTED_CHILDREN {
@@ -1828,6 +1829,10 @@ fn probe_section_children(bytes: &[u8], sections: &[ElfSection]) -> Vec<ElfExtra
         let index = children.len() + 1;
         match probe {
             EmbeddedChildProbe::Valid(candidate) => {
+                // Section metadata stays independent of recursive scan admission.
+                if !child_ranges.insert((section.offset, candidate.size)) {
+                    continue;
+                }
                 children.push(ElfExtractedChild {
                     index,
                     source: "section",
@@ -2029,6 +2034,42 @@ fn push_parse_error(analysis: &mut ElfAnalysis, message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aliased_elf_sections_schedule_only_one_scan_per_exact_range() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xae\x42\x60\x82";
+        let mut bytes = png.to_vec();
+        bytes.extend_from_slice(b"padding");
+        let second_offset = bytes.len();
+        bytes.extend_from_slice(png);
+        let sections = [
+            ElfSection {
+                index: 1,
+                section_type: 1,
+                offset: 0,
+                size: png.len() as u64,
+                ..Default::default()
+            },
+            ElfSection {
+                index: 2,
+                section_type: 1,
+                offset: 0,
+                size: second_offset as u64,
+                ..Default::default()
+            },
+            ElfSection {
+                index: 3,
+                section_type: 1,
+                offset: second_offset as u64,
+                size: png.len() as u64,
+                ..Default::default()
+            },
+        ];
+        let children = probe_section_children(&bytes, &sections);
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].source_index, 1);
+        assert_eq!(children[1].source_index, 3);
+    }
 
     fn minimal_elf64() -> Vec<u8> {
         let mut bytes = vec![0u8; 0x180];

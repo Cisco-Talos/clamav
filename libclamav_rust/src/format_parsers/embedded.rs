@@ -35,6 +35,7 @@ pub(crate) const MAX_EMBEDDED_CHILD_BYTES: u64 = 128 * 1024 * 1024;
 // Allow two maximum-size probes, including their over-limit sentinel byte.
 const EMBEDDED_PROBE_BUDGET: u64 = 2 * (MAX_EMBEDDED_CHILD_BYTES + 1);
 pub(crate) const EMBEDDED_PROBE_BUDGET_EXHAUSTED: &str = "embedded_probe_budget_exhausted";
+pub(crate) const EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED: &str = "embedded_child_count_limit_exceeded";
 pub(crate) const EMBEDDED_CHILD_SIZE_LIMIT_EXCEEDED: &str = "embedded_child_size_limit_exceeded";
 const MAGIC_PREFIX_BYTES: usize = 8;
 

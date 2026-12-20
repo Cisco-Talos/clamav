@@ -1481,6 +1481,7 @@ fn parse_resources(bytes: &[u8], directory: &PeDataDirectory, analysis: &mut PeA
     let mut queue = VecDeque::with_capacity(1);
     let mut visited = HashSet::new();
     let mut processed_entries = 0usize;
+    let mut child_ranges = HashSet::new();
     let mut probes = EmbeddedProbeCache::default();
     queue.push_back(ResourceFrame {
         offset: resource_base,
@@ -1582,20 +1583,23 @@ fn parse_resources(bytes: &[u8], directory: &PeDataDirectory, analysis: &mut PeA
             let codepage = read_u32_le(bytes, data_entry_offset + 8).unwrap_or_default();
             let file_offset = rvas.offset(rva).map(|offset| offset as u64);
             let resource_index = analysis.resources.len() + 1;
-            let child_decision = if analysis.resource_children.len() >= MAX_RESOURCE_CHILDREN {
-                ResourceChildDecision {
-                    skip_reason: Some("resource_child_limit_or_range"),
-                    ..ResourceChildDecision::default()
+            let child_probe = file_offset
+                .and_then(|offset| usize::try_from(offset).ok())
+                .and_then(|offset| probes.probe(bytes, offset, usize::try_from(size).ok()?));
+            let mut child_decision =
+                resource_child_decision(child_probe, resource_index, file_offset, bytes.len());
+            if let Some(child) = child_decision.child.take() {
+                let range = (child.file_offset, child.size);
+                if !child_ranges.contains(&range) {
+                    if analysis.resource_children.len() < MAX_RESOURCE_CHILDREN {
+                        child_ranges.insert(range);
+                        analysis.resource_children.push(child);
+                    } else {
+                        child_decision.extracted = false;
+                        child_decision.skip_reason =
+                            Some(super::super::embedded::EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED);
+                    }
                 }
-            } else {
-                let child_probe = file_offset
-                    .and_then(|offset| usize::try_from(offset).ok())
-                    .and_then(|offset| probes.probe(bytes, offset, usize::try_from(size).ok()?));
-                resource_child_decision(child_probe, resource_index, file_offset, bytes.len())
-            };
-            let extracted = child_decision.extracted;
-            if let Some(child) = child_decision.child {
-                analysis.resource_children.push(child);
             }
             if resource_path.type_id == Some(16) && analysis.version_info_offset.is_none() {
                 analysis.version_info_offset = file_offset;
@@ -1612,7 +1616,7 @@ fn parse_resources(bytes: &[u8], directory: &PeDataDirectory, analysis: &mut PeA
                 size,
                 codepage,
                 mime: child_decision.mime,
-                extracted,
+                extracted: child_decision.extracted,
                 skip_reason: child_decision.skip_reason,
             });
         }
@@ -3690,6 +3694,49 @@ mod tests {
             analysis.resource_children[0].size,
             minimal_png().len() as u64
         );
+    }
+
+    #[test]
+    fn resource_aliases_do_not_displace_a_later_unique_child() {
+        let repeats = MAX_RESOURCE_CHILDREN + 1;
+        let section = 0x98 + 0xe0;
+        let table = 0x200;
+        let entries_end = 16 + (repeats + 1) * 8;
+        let payload_start = entries_end + 32;
+        let png = minimal_png();
+        let raw_size =
+            0x200u32 * (fixture_usize_to_u32(payload_start + 2 * png.len()).div_ceil(0x200));
+        let mut pe = minimal_pe();
+        pe.resize(table + raw_size as usize, 0);
+        pe[table..].fill(0);
+        pe[section + 16..section + 20].copy_from_slice(&raw_size.to_le_bytes());
+        let directory = 0x98 + 96 + IMAGE_DIRECTORY_ENTRY_RESOURCE * 8;
+        pe[directory..directory + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[directory + 4..directory + 8]
+            .copy_from_slice(&fixture_usize_to_u32(payload_start).to_le_bytes());
+        pe[table + 14..table + 16]
+            .copy_from_slice(&u16::try_from(repeats + 1).unwrap().to_le_bytes());
+        for index in 0..=repeats {
+            let entry = table + 16 + index * 8;
+            let data = entries_end + if index == repeats { 16 } else { 0 };
+            pe[entry..entry + 4].copy_from_slice(&fixture_usize_to_u32(100 + index).to_le_bytes());
+            pe[entry + 4..entry + 8].copy_from_slice(&fixture_usize_to_u32(data).to_le_bytes());
+        }
+        for index in 0..2 {
+            let data = table + entries_end + index * 16;
+            let offset = payload_start + index * png.len();
+            pe[data..data + 4]
+                .copy_from_slice(&(0x1000 + fixture_usize_to_u32(offset)).to_le_bytes());
+            pe[data + 4..data + 8].copy_from_slice(&fixture_usize_to_u32(png.len()).to_le_bytes());
+            pe[table + offset..table + offset + png.len()].copy_from_slice(png.as_ref());
+        }
+
+        let analysis = analyze(&pe);
+        assert_eq!(analysis.resources.len(), repeats + 1);
+        assert_eq!(analysis.resource_children.len(), 2);
+        assert_eq!(analysis.resource_children[0].resource_index, 1);
+        assert_eq!(analysis.resource_children[1].resource_index, repeats + 1);
+        assert!(analysis.resources.iter().all(|row| row.extracted));
     }
 
     #[test]
