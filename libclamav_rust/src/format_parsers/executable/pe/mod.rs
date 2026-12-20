@@ -995,20 +995,22 @@ fn parse_imports(
         push_error(&mut analysis.parse_errors, "import_directory_unmapped");
         return;
     };
+    let descriptor_size = 20;
+    let Some(directory_end) = descriptor_offset
+        .checked_add(directory.size as usize)
+        .filter(|end| *end <= bytes.len())
+    else {
+        push_error(&mut analysis.parse_errors, "import_directory_truncated");
+        return;
+    };
     let mut descriptor_count = 0usize;
     let mut remaining_thunks = MAX_IMPORT_THUNKS;
-    loop {
-        if descriptor_offset
-            .checked_add(20)
-            .is_none_or(|end| end > bytes.len())
-        {
-            push_error(&mut analysis.parse_errors, "import_descriptor_truncated");
-            break;
-        }
+    // Legacy hashing excludes a descriptor ending exactly at the directory boundary.
+    while directory_end - descriptor_offset > descriptor_size {
         let original_first_thunk = read_u32_le(bytes, descriptor_offset).unwrap_or_default();
         let name_rva = read_u32_le(bytes, descriptor_offset + 12).unwrap_or_default();
         let first_thunk = read_u32_le(bytes, descriptor_offset + 16).unwrap_or_default();
-        if original_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+        if name_rva == 0 {
             break;
         }
         descriptor_count += 1;
@@ -1067,7 +1069,7 @@ fn parse_imports(
         if retain {
             let descriptor_rva = if let Some(rva) = descriptor_count
                 .saturating_sub(1)
-                .checked_mul(20)
+                .checked_mul(descriptor_size)
                 .and_then(|delta| u32::try_from(delta).ok())
                 .and_then(|delta| directory.rva.checked_add(delta))
             {
@@ -1091,14 +1093,7 @@ fn parse_imports(
             }
             break;
         }
-        let Some(next_descriptor_offset) = descriptor_offset.checked_add(20) else {
-            push_error(
-                &mut analysis.parse_errors,
-                "import_descriptor_offset_overflow",
-            );
-            break;
-        };
-        descriptor_offset = next_descriptor_offset;
+        descriptor_offset += descriptor_size;
     }
     analysis.import_hashes = hasher.and_then(PeImportHasher::finish);
 }
@@ -2855,6 +2850,51 @@ mod tests {
         };
         let named = calculate_pe_import_hashes(&analysis, algorithms, true).unwrap();
         assert_eq!(ordinal, named);
+    }
+
+    #[test]
+    fn import_hashes_ignore_descriptors_beyond_the_directory() {
+        let mut bytes = minimal_pe();
+        let import = 0x98 + 104;
+        bytes[import..import + 4].copy_from_slice(&0x1100u32.to_le_bytes());
+        bytes[0x300..0x304].copy_from_slice(&0x1180u32.to_le_bytes());
+        bytes[0x30c..0x310].copy_from_slice(&0x1140u32.to_le_bytes());
+        bytes[0x314..0x318].copy_from_slice(&0x1190u32.to_le_bytes());
+        bytes[0x320..0x324].copy_from_slice(&0x1160u32.to_le_bytes());
+        bytes[0x340..0x349].copy_from_slice(b"demo.dll\0");
+        bytes[0x360..0x36a].copy_from_slice(b"extra.dll\0");
+        bytes[0x380..0x384].copy_from_slice(&0x11c0u32.to_le_bytes());
+        bytes[0x390..0x394].copy_from_slice(&0x11d0u32.to_le_bytes());
+        bytes[0x3c2..0x3c7].copy_from_slice(b"Func\0");
+        bytes[0x3d2..0x3d8].copy_from_slice(b"Other\0");
+
+        let expected = hex_lower(&Md5::digest(b"demo.func"));
+        for size in [21u32, 32, 40] {
+            bytes[import + 4..import + 8].copy_from_slice(&size.to_le_bytes());
+            let analysis = analyze_with_options(
+                &bytes,
+                PeAnalysisOptions {
+                    calculate_imphash: true,
+                    ..PeAnalysisOptions::default()
+                },
+            );
+            assert_eq!(analysis.imports.len(), 1);
+            let hashes = analysis
+                .import_hashes
+                .expect("import hash bounded by the directory");
+            assert_eq!(hashes.imphash.as_deref(), Some(expected.as_str()));
+        }
+
+        bytes[import + 4..import + 8].copy_from_slice(&0x200u32.to_le_bytes());
+        let analysis = analyze_with_options(
+            &bytes,
+            PeAnalysisOptions {
+                calculate_imphash: true,
+                ..PeAnalysisOptions::default()
+            },
+        );
+        assert!(analysis.imports.is_empty());
+        assert!(analysis.import_hashes.is_none());
     }
 
     #[test]
