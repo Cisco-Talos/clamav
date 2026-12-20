@@ -20,7 +20,7 @@
  *  MA 02110-1301, USA.
  */
 
-use std::convert::TryFrom;
+use std::{convert::TryFrom, ops::Deref};
 
 use log::debug;
 
@@ -62,29 +62,63 @@ impl TryFrom<*mut sys::cl_fmap_t> for FMap {
     }
 }
 
-impl<'a> FMap {
-    /// Simple wrapper around C FMAP module's fmap.need() method.
-    pub fn need_off(&'a self, at: usize, len: usize) -> Result<&'a [u8], Error> {
-        // Get the need() method function pointer from the fmap.
-        let need_fn = match unsafe { *self.fmap_ptr }.need {
-            Some(ptr) => ptr,
-            None => return Err(Error::UninitializedPtr("need()")),
-        };
+/// A borrowed range whose pages remain pinned until the guard is dropped.
+pub(crate) struct FMapRange<'a> {
+    map: &'a FMap,
+    at: usize,
+    bytes: &'a [u8],
+    unneed: unsafe extern "C" fn(*mut sys::cl_fmap_t, usize, usize),
+}
 
-        let ptr: *const u8 = unsafe { need_fn(self.fmap_ptr, at, len, 1) } as *const u8;
+impl Deref for FMapRange<'_> {
+    type Target = [u8];
 
+    fn deref(&self) -> &Self::Target {
+        self.bytes
+    }
+}
+
+impl AsRef<[u8]> for FMapRange<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl Drop for FMapRange<'_> {
+    fn drop(&mut self) {
+        // This guard owns exactly one successful need() for this map and range.
+        unsafe { (self.unneed)(self.map.fmap_ptr, self.at, self.bytes.len()) };
+    }
+}
+
+impl FMap {
+    /// Pin the requested range for the duration of the returned guard.
+    pub(crate) fn need_off(&self, at: usize, len: usize) -> Result<FMapRange<'_>, Error> {
+        let fmap_size = self.len();
+        if len == 0
+            || len > isize::MAX as usize
+            || at.checked_add(len).is_none_or(|end| end > fmap_size)
+        {
+            return Err(Error::NotContained(at, len, fmap_size));
+        }
+        let need = unsafe { (*self.fmap_ptr).need }.ok_or(Error::UninitializedPtr("need()"))?;
+        let unneed = unsafe { (*self.fmap_ptr).unneed_off }
+            .ok_or(Error::UninitializedPtr("unneed_off()"))?;
+        let ptr = unsafe { need(self.fmap_ptr, at, len, 1) }.cast::<u8>();
         if ptr.is_null() {
-            let fmap_size = unsafe { *self.fmap_ptr }.len;
-            debug!(
-                "need_off at {:?} len {:?} for fmap size {:?} returned NULL",
-                at, len, fmap_size
-            );
+            debug!("need_off at {at} len {len} for fmap size {fmap_size} returned NULL");
             return Err(Error::NotContained(at, len, fmap_size));
         }
 
-        let slice: &[u8] = unsafe { std::slice::from_raw_parts(ptr, len) };
-
-        Ok(slice)
+        // The callback pins the complete range. The public slice borrow is tied
+        // to the guard through Deref and AsRef, so it cannot outlive the pin.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        Ok(FMapRange {
+            map: self,
+            at,
+            bytes,
+            unneed,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -105,5 +139,74 @@ impl<'a> FMap {
                 .unwrap_or(Some("<invalid-utf8>"))
                 .unwrap_or("<unnamed>")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        ffi::c_void,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    unsafe extern "C" fn need(
+        map: *mut sys::cl_fmap_t,
+        offset: usize,
+        len: usize,
+        lock: i32,
+    ) -> *const c_void {
+        let map = unsafe { &mut *map };
+        if map.handle_is_fd || lock != 1 || offset != 1 || len != 2 {
+            return std::ptr::null();
+        }
+        map.paged += 1;
+        unsafe { map.data.cast::<u8>().add(offset).cast() }
+    }
+
+    unsafe extern "C" fn unneed(map: *mut sys::cl_fmap_t, offset: usize, len: usize) {
+        let map = unsafe { &mut *map };
+        map.paged -= 1;
+        map.offset = offset;
+        map.mtime = len as u64;
+    }
+
+    #[test]
+    fn fmap_range_unpins_on_drop_and_unwind() {
+        // All-zero fields are valid for the C layout. The callbacks touch only
+        // the fields initialized here and the zero-initialized counters.
+        let mut raw: sys::cl_fmap_t = unsafe { std::mem::zeroed() };
+        raw.data = b"test".as_ptr().cast();
+        raw.len = 4;
+        raw.need = Some(need);
+        raw.unneed_off = Some(unneed);
+        let fmap = FMap::try_from(&raw mut raw).unwrap();
+
+        {
+            let first = fmap.need_off(1, 2).unwrap();
+            let second = fmap.need_off(1, 2).unwrap();
+            assert_eq!(&*first, b"es");
+            assert_eq!(&*second, b"es");
+            assert_eq!(raw.paged, 2);
+            drop(first);
+            assert_eq!(raw.paged, 1);
+        }
+        assert_eq!(raw.paged, 0);
+        assert_eq!(raw.offset, 1);
+        assert_eq!(raw.mtime, 2);
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _locked = fmap.need_off(1, 2).unwrap();
+            panic!("exercise range cleanup");
+        }));
+        assert!(panic.is_err());
+        assert_eq!(raw.paged, 0);
+
+        raw.handle_is_fd = true;
+        raw.offset = 0;
+        assert!(fmap.need_off(1, 2).is_err());
+        assert!(fmap.need_off(usize::MAX, 2).is_err());
+        assert_eq!(raw.paged, 0);
+        assert_eq!(raw.offset, 0);
     }
 }

@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ctx,
-    fmap::FMap,
+    fmap::{FMap, FMapRange},
     format_parsers::embedded::{
         EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED, EMBEDDED_CHILD_SIZE_LIMIT_EXCEEDED,
         EMBEDDED_PROBE_BUDGET_EXHAUSTED,
@@ -161,7 +161,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
     let Some(bytes) = full_fmap_bytes(&fmap, "scan_pe") else {
         return cl_error_t_CL_ERROR;
     };
-    if !pe::has_dos_magic(bytes) {
+    if !pe::has_dos_magic(&bytes) {
         return cl_error_t_CL_EFORMAT;
     }
 
@@ -170,7 +170,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
     let matcher = unsafe { ctx_ref.engine.as_ref() }.map_or(ptr::null(), |engine| engine.hm_imp);
     let collect_metadata = !ctx_ref.this_layer_metadata_json.is_null();
     let mut analysis = pe::analyze_with_options(
-        bytes,
+        &bytes,
         PeAnalysisOptions {
             import_table_hashes: enabled_import_hashes(dconf_pe, matcher),
             calculate_imphash: collect_metadata,
@@ -181,6 +181,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
             ..PeAnalysisOptions::default()
         },
     );
+    drop(bytes);
     debug!(
         "Rust PE parser found {} sections, {} resource children, {} overlay children",
         analysis.sections.len(),
@@ -204,7 +205,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         return cl_error_t_CL_EFORMAT;
     }
 
-    let clamav_services = pe_clamav_services_input(&analysis, bytes.len());
+    let clamav_services = pe_clamav_services_input(&analysis, fmap.len());
     if let Some((pedata, sections)) = &clamav_services {
         let import_md5 = cstring_opt(
             analysis
@@ -301,10 +302,13 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         }
     }
 
+    let Some(bytes) = full_fmap_bytes(&fmap, "unpack_pe") else {
+        return cl_error_t_CL_ERROR;
+    };
     let timed_out = Cell::new(false);
     let mut scan_result = cl_error_t_CL_SUCCESS;
     pe::unpack(
-        bytes,
+        &bytes,
         &mut analysis,
         &|size| check_unpack_limit(ctx, size, &timed_out),
         |packer| pe_unpacker_enabled(dconf_pe, packer),
@@ -328,6 +332,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
             scan_result == cl_error_t_CL_SUCCESS
         },
     );
+    drop(bytes);
     if let Some(root) = unsafe { current_metadata_json(ctx) }
         && let Some(packer) = successful_pe_packer_name(&analysis)
         && let Some(pe_json) = root.object("PE")
@@ -376,11 +381,11 @@ pub unsafe fn check_pe_header_at(ctx: *mut cli_ctx, offset: usize) -> cl_error_t
             return cl_error_t_CL_ERROR;
         }
     };
-    if !pe::has_dos_magic(bytes) {
+    if !pe::has_dos_magic(&bytes) {
         return cl_error_t_CL_EFORMAT;
     }
     let analysis = pe::analyze_with_options(
-        bytes,
+        &bytes,
         PeAnalysisOptions {
             probe_embedded_children: false,
             collect_imports: false,
@@ -414,11 +419,11 @@ pub unsafe fn populate_pe_target_info(ctx: *mut cli_ctx, exe_info: *mut c_void) 
     let Some(bytes) = full_fmap_bytes(&fmap, "populate_pe_target_info") else {
         return cl_error_t_CL_ERROR;
     };
-    if !pe::has_dos_magic(bytes) {
+    if !pe::has_dos_magic(&bytes) {
         return cl_error_t_CL_EFORMAT;
     }
     let analysis = pe::analyze_with_options(
-        bytes,
+        &bytes,
         PeAnalysisOptions {
             probe_embedded_children: false,
             calculate_checksum: false,
@@ -432,7 +437,7 @@ pub unsafe fn populate_pe_target_info(ctx: *mut cli_ctx, exe_info: *mut c_void) 
     if !analysis.is_pe {
         return cl_error_t_CL_EFORMAT;
     }
-    let Some(target) = pe_target_info_input(bytes, &analysis) else {
+    let Some(target) = pe_target_info_input(&bytes, &analysis) else {
         return cl_error_t_CL_EFORMAT;
     };
     unsafe {
@@ -473,13 +478,13 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
     let Some(bytes) = full_fmap_bytes(&fmap, "scan_elf") else {
         return cl_error_t_CL_ERROR;
     };
-    if !elf::has_elf_magic(bytes) {
+    if !elf::has_elf_magic(&bytes) {
         return cl_error_t_CL_EFORMAT;
     }
 
     let collect_metadata = unsafe { current_metadata_json(ctx) }.is_some();
     let mut analysis = elf::analyze_with_options(
-        bytes,
+        &bytes,
         ElfAnalysisOptions {
             probe_children: true,
             collect_metadata,
@@ -493,13 +498,14 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
         analysis.extracted_children.len()
     );
     add_elf_metadata(ctx, &analysis);
-    if elf::broken_headers(bytes, &analysis) {
+    if elf::broken_headers(&bytes, &analysis) {
         let result = unsafe { cli_report_broken_executable(ctx, false) };
         if result != cl_error_t_CL_SUCCESS {
             return result;
         }
     }
 
+    drop(bytes);
     report_embedded_limits(
         ctx,
         analysis
@@ -524,10 +530,17 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
         }
     }
 
+    if analysis.packers.is_empty() {
+        return cl_error_t_CL_SUCCESS;
+    }
+    let Some(bytes) = full_fmap_bytes(&fmap, "unpack_elf") else {
+        return cl_error_t_CL_ERROR;
+    };
     let timed_out = Cell::new(false);
-    elf::unpack(bytes, &mut analysis, &|size| {
+    elf::unpack(&bytes, &mut analysis, &|size| {
         check_unpack_limit(ctx, size, &timed_out)
     });
+    drop(bytes);
     if timed_out.get() {
         return cl_error_t_CL_ETIMEOUT;
     }
@@ -635,13 +648,13 @@ pub unsafe fn scan_macho(ctx: *mut cli_ctx, _expected_type: cli_file_t) -> cl_er
     let Some(bytes) = full_fmap_bytes(&fmap, "scan_macho") else {
         return cl_error_t_CL_ERROR;
     };
-    if !macho::has_macho_or_fat_magic(bytes) {
+    if !macho::has_macho_or_fat_magic(&bytes) {
         return cl_error_t_CL_EFORMAT;
     }
 
     let collect_metadata = unsafe { current_metadata_json(ctx) }.is_some();
     let analysis = macho::analyze_with_options(
-        bytes,
+        &bytes,
         MachoAnalysisOptions {
             calculate_dylib_hash: collect_metadata,
             calculate_import_hash: collect_metadata,
@@ -650,6 +663,7 @@ pub unsafe fn scan_macho(ctx: *mut cli_ctx, _expected_type: cli_file_t) -> cl_er
             collect_symbols: collect_metadata,
         },
     );
+    drop(bytes);
     debug!(
         "Rust Mach-O parser found {} files and {} universal slice children",
         analysis.files.len(),
@@ -701,11 +715,11 @@ pub unsafe fn populate_elf_target_info(ctx: *mut cli_ctx, exe_info: *mut c_void)
     let Some(bytes) = full_fmap_bytes(&fmap, "populate_elf_target_info") else {
         return cl_error_t_CL_ERROR;
     };
-    if !elf::has_elf_magic(bytes) {
+    if !elf::has_elf_magic(&bytes) {
         return cl_error_t_CL_EFORMAT;
     }
 
-    let analysis = elf::analyze_target(bytes);
+    let analysis = elf::analyze_target(&bytes);
     if !analysis.is_elf {
         return cl_error_t_CL_EFORMAT;
     }
@@ -749,12 +763,12 @@ pub unsafe fn populate_macho_target_info(ctx: *mut cli_ctx, exe_info: *mut c_voi
     let Some(bytes) = full_fmap_bytes(&fmap, "populate_macho_target_info") else {
         return cl_error_t_CL_ERROR;
     };
-    if !macho::has_macho_or_fat_magic(bytes) {
+    if !macho::has_macho_or_fat_magic(&bytes) {
         return cl_error_t_CL_EFORMAT;
     }
 
     let analysis = macho::analyze_with_options(
-        bytes,
+        &bytes,
         MachoAnalysisOptions {
             collect_symbols: false,
             ..MachoAnalysisOptions::default()
@@ -1733,7 +1747,7 @@ pub unsafe extern "C" fn cli_check_auth_header(
         return cl_error_t_CL_EFORMAT;
     };
     let analysis = pe::analyze_with_options(
-        bytes,
+        &bytes,
         PeAnalysisOptions {
             probe_embedded_children: false,
             section_hashes: pe::PeHashAlgorithmSet::default(),
@@ -1751,6 +1765,7 @@ pub unsafe extern "C" fn cli_check_auth_header(
     let Some(layout) = pe_authenticode_layout(bytes.len(), &analysis) else {
         return cl_error_t_CL_EFORMAT;
     };
+    drop(bytes);
     let Some(sec_dir) = pe_authenticode_certificate_directory(&analysis) else {
         if !catalog_hashes_configured(engine.hm_fp) {
             return cl_error_t_CL_BREAK;
@@ -1911,9 +1926,10 @@ fn pe_check_embedded_authenticode(
             usize::try_from(PE_AUTH_CERTIFICATE_HEADER_SIZE).ok()?,
         )
         .ok()?;
-    let declared_len = read_u32_from_slice(header, 0)?;
-    let revision = read_u16_from_slice(header, 4)?;
-    let certificate_type = read_u16_from_slice(header, 6)?;
+    let declared_len = read_u32_from_slice(&header, 0)?;
+    let revision = read_u16_from_slice(&header, 4)?;
+    let certificate_type = read_u16_from_slice(&header, 6)?;
+    drop(header);
     if revision != WIN_CERT_REV_2 {
         debug!("cli_check_auth_header: unsupported authenticode data revision");
         return None;
@@ -2084,7 +2100,7 @@ pub unsafe extern "C" fn scan_pe_section_hash_rust(
         if !found_size && !found_wild {
             continue;
         }
-        let digest = digest_for_hash_type(hash_type, section_bytes);
+        let digest = digest_for_hash_type(hash_type, &section_bytes);
         let ret = unsafe {
             scan_hash_digest(
                 ctx,
@@ -2270,12 +2286,12 @@ pub unsafe fn genhash_pe(ctx: *mut cli_ctx, class: u32, hash_type: u32) -> cl_er
     let Some(bytes) = full_fmap_bytes(&fmap, "genhash_pe") else {
         return cl_error_t_CL_ERROR;
     };
-    if !pe::has_dos_magic(bytes) {
+    if !pe::has_dos_magic(&bytes) {
         return cl_error_t_CL_EFORMAT;
     }
 
     let analysis = pe::analyze_with_options(
-        bytes,
+        &bytes,
         PeAnalysisOptions {
             probe_embedded_children: false,
             calculate_checksum: false,
@@ -2630,7 +2646,7 @@ unsafe fn current_fmap(ctx: *mut cli_ctx, scanner_name: &'static str) -> Option<
     })
 }
 
-fn full_fmap_bytes<'a>(fmap: &'a FMap, scanner_name: &'static str) -> Option<&'a [u8]> {
+fn full_fmap_bytes<'a>(fmap: &'a FMap, scanner_name: &'static str) -> Option<FMapRange<'a>> {
     let bytes = match fmap.need_off(0, fmap.len()) {
         Ok(bytes) => bytes,
         Err(error) => {

@@ -436,12 +436,12 @@ fn resource_indexed_entry_offset(base: usize, index: usize) -> Option<usize> {
 
 fn resource_directory_counts(fmap: &FMap, raw_offset: usize) -> Option<(u16, u16)> {
     let directory = fmap.need_off(raw_offset, PE_RESOURCE_DIRECTORY_SIZE).ok()?;
-    Some((read_u16_le(directory, 12)?, read_u16_le(directory, 14)?))
+    Some((read_u16_le(&directory, 12)?, read_u16_le(&directory, 14)?))
 }
 
 fn resource_directory_entry(fmap: &FMap, raw_offset: usize) -> Option<(u32, u32)> {
     let entry = fmap.need_off(raw_offset, PE_RESOURCE_ENTRY_SIZE).ok()?;
-    Some((read_u32_le(entry, 0)?, read_u32_le(entry, 4)?))
+    Some((read_u32_le(&entry, 0)?, read_u32_le(&entry, 4)?))
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
@@ -552,7 +552,7 @@ pub unsafe extern "C" fn scan_onenote(ctx: *mut cli_ctx) -> cl_error_t {
         }
     };
 
-    let one = match OneNote::from_bytes(file_bytes, Path::new(fmap.name())) {
+    let one = match OneNote::from_bytes(&file_bytes, Path::new(fmap.name())) {
         Ok(x) => x,
         Err(err) => {
             error!("Failed to parse OneNote file: {err}");
@@ -613,7 +613,7 @@ pub unsafe extern "C" fn scan_lha_lzh(ctx: *mut cli_ctx) -> cl_error_t {
     // Attempt to catch panics in case the parser encounter unexpected issues.
     let result_result = panic::catch_unwind(
         || -> Result<LhaDecodeReader<&[u8]>, delharc::decode::LhaDecodeError<&[u8]>> {
-            LhaDecodeReader::new(file_bytes)
+            LhaDecodeReader::new(&*file_bytes)
         },
     );
 
@@ -873,7 +873,7 @@ pub unsafe extern "C" fn cli_scanalz(ctx: *mut cli_ctx) -> cl_error_t {
 
     let mut alz_metadata_ret = cl_error_t_CL_SUCCESS;
     let alz_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        Alz::from_bytes_with_filter(file_bytes, |metadata| {
+        Alz::from_bytes_with_filter(&file_bytes, |metadata| {
             if alz_metadata_ret != cl_error_t_CL_SUCCESS {
                 return AlzExtractionDecision::Stop;
             }
@@ -1025,7 +1025,7 @@ pub unsafe extern "C" fn cli_scanzstd(ctx: *mut cli_ctx) -> cl_error_t {
     let mut output: Vec<u8> = Vec::new();
 
     let decompress = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let mut cursor = Cursor::new(file_bytes);
+        let mut cursor = Cursor::new(&*file_bytes);
         let total_len = file_bytes.len() as u64;
         let mut chunk = [0u8; 65536];
 
