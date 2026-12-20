@@ -2412,28 +2412,19 @@ fn parse_version_info_children(
     offsets: &mut Vec<u32>,
 ) {
     let mut remaining = end.saturating_sub(cursor);
-    let mut got_var_file_info = false;
     while remaining > 6 {
-        let Some(sfi_size) = read_u16_at(bytes, cursor).map(usize::from) else {
+        let Some(size) = read_u16_at(bytes, cursor).map(usize::from) else {
             break;
         };
-        if sfi_size > remaining {
+        if size > remaining || size < 6 {
             break;
         }
-        if !got_var_file_info
-            && sfi_size > 0x1e
-            && bytes.get(cursor + 6..cursor + 0x1e) == Some(VAR_FILE_INFO_KEY)
-        {
-            cursor = cursor.saturating_add(sfi_size);
-            remaining = remaining.saturating_sub(sfi_size);
-            got_var_file_info = true;
-            continue;
+        if size >= 0x24 && bytes.get(cursor + 6..cursor + 0x24) == Some(STRING_FILE_INFO_KEY) {
+            parse_string_file_info(bytes, cursor + 0x24, size - 0x24, offsets);
         }
-        if sfi_size <= 0x24 || bytes.get(cursor + 6..cursor + 0x24) != Some(STRING_FILE_INFO_KEY) {
-            break;
-        }
-        parse_string_file_info(bytes, cursor + 0x24, sfi_size - 0x24, offsets);
-        break;
+        let step = align_up_usize(size, 4);
+        cursor = cursor.saturating_add(step);
+        remaining = remaining.saturating_sub(step);
     }
 }
 
@@ -2447,14 +2438,13 @@ fn parse_string_file_info(
         let Some(table_size) = read_u16_at(bytes, cursor).map(usize::from) else {
             break;
         };
-        let next_cursor = cursor.saturating_add(table_size);
-        let next_remaining = remaining.saturating_sub(table_size);
         if table_size > remaining || table_size <= 24 {
             break;
         }
         parse_string_table(bytes, cursor + 24, table_size - 24, offsets);
-        cursor = next_cursor;
-        remaining = next_remaining;
+        let step = align_up_usize(table_size, 4);
+        cursor = cursor.saturating_add(step);
+        remaining = remaining.saturating_sub(step);
     }
 }
 
@@ -2465,10 +2455,9 @@ fn parse_string_table(
     offsets: &mut Vec<u32>,
 ) {
     while remaining > 6 {
-        let Some(raw_string_size) = read_u16_at(bytes, cursor).map(usize::from) else {
+        let Some(string_size) = read_u16_at(bytes, cursor).map(usize::from) else {
             break;
         };
-        let string_size = align_up_usize(raw_string_size, 4);
         if string_size > remaining || string_size <= 16 {
             break;
         }
@@ -2491,8 +2480,10 @@ fn parse_string_table(
         {
             offsets.push(offset);
         }
-        cursor = cursor.saturating_add(string_size);
-        remaining = remaining.saturating_sub(string_size);
+        // Padding belongs to the traversal, so a final record may end before it.
+        let step = align_up_usize(string_size, 4);
+        cursor = cursor.saturating_add(step);
+        remaining = remaining.saturating_sub(step);
     }
 }
 
@@ -2516,7 +2507,6 @@ fn align_up_usize(value: usize, alignment: usize) -> usize {
 }
 
 const VS_VERSION_INFO_KEY: &[u8] = b"V\0S\0_\0V\0E\0R\0S\0I\0O\0N\0_\0I\0N\0F\0O\0\0\0";
-const VAR_FILE_INFO_KEY: &[u8] = b"V\0a\0r\0F\0i\0l\0e\0I\0n\0f\0o\0\0\0";
 const STRING_FILE_INFO_KEY: &[u8] = b"S\0t\0r\0i\0n\0g\0F\0i\0l\0e\0I\0n\0f\0o\0\0\0";
 
 fn elf_target_sections(analysis: &elf::ElfAnalysis) -> Option<Vec<CliExeSection>> {

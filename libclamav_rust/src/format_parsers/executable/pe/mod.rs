@@ -1050,25 +1050,17 @@ fn parse_imports(
             hasher.imports_omitted = true;
         }
         let retain = options.collect_imports && descriptor_count <= MAX_RETAINED_IMPORT_DLLS;
-        let compute_hash = hasher.is_some();
+        let compute_hash = hasher.as_ref().is_some_and(|hash| !hash.imports_omitted);
         if !compute_hash && !retain {
             break;
         }
-        let hash_dll = dll
-            .as_deref()
-            .map(|name| import_name_prefix(name, LEGACY_IMPORT_NAME_BYTES));
-        let normalized_dll = if compute_hash {
-            hash_dll.and_then(normalized_import_library_name)
-        } else {
-            None
-        };
+        let hash_library = dll.as_deref().filter(|_| compute_hash).map(|dll| {
+            let dll = import_name_prefix(dll, LEGACY_IMPORT_NAME_BYTES);
+            (dll, legacy_import_library_name(dll))
+        });
         let mut hash_import = |import: &PeImport| {
-            if let Some((hasher, normalized_dll)) = hasher.as_mut().zip(normalized_dll.as_deref())
-                && let Some(dll) = hash_dll
-                && let Some(function) =
-                    normalized_import_function_name(dll, import, LEGACY_IMPORT_NAME_BYTES)
-            {
-                hasher.add_import(normalized_dll, function.as_ref());
+            if let Some((hasher, (dll, library))) = hasher.as_mut().zip(hash_library.as_ref()) {
+                hasher.add_legacy_import(dll, library, import);
             }
         };
         let (imports, imports_omitted, work_exhausted) = parse_import_thunks(
@@ -2378,6 +2370,39 @@ impl PeImportHasher {
         })
     }
 
+    fn add_legacy_import(&mut self, dll: &str, library: &str, import: &PeImport) {
+        if self.imports_omitted {
+            return;
+        }
+        let function = match import {
+            PeImport::Name {
+                name,
+                resolved: true,
+                ..
+            } => {
+                // Validate the exact legacy prefix before case folding. Trimming or
+                // discarding a malformed name could match a different import table.
+                let Some(name) =
+                    name.get(..name.len().min(LEGACY_IMPORT_NAME_BYTES))
+                        .filter(|name| {
+                            name.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.')
+                            })
+                        })
+                else {
+                    self.imports_omitted = true;
+                    return;
+                };
+                ascii_lowercase_cow(name)
+            }
+            PeImport::Name {
+                resolved: false, ..
+            } => return,
+            PeImport::Ordinal(ordinal) => import_ordinals::resolve(dll, *ordinal),
+        };
+        self.add_import(library, function.as_ref());
+    }
+
     fn add_import(&mut self, library: &str, function: &str) {
         if self.size != 0 {
             self.update(b",");
@@ -2467,12 +2492,9 @@ fn import_name_prefix(name: &str, max_bytes: usize) -> &str {
     &name[..end]
 }
 
-fn normalized_import_library_name(dll: &str) -> Option<Cow<'_, str>> {
-    let mut name = ascii_lowercase_cow(dll.trim());
-    if name.is_empty() {
-        return None;
-    }
-    // Legacy import digests inspect the first dot, even for names with multiple dots.
+fn legacy_import_library_name(dll: &str) -> Cow<'_, str> {
+    let mut name = ascii_lowercase_cow(dll);
+    // Match ClamAV's import stream, which checks the first dot for a known extension.
     if let Some(dot) = name.find('.')
         && [".dll", ".sys", ".ocx"]
             .iter()
@@ -2483,6 +2505,11 @@ fn normalized_import_library_name(dll: &str) -> Option<Cow<'_, str>> {
             Cow::Owned(value) => value.truncate(dot),
         }
     }
+    name
+}
+
+fn normalized_import_library_name(dll: &str) -> Option<Cow<'_, str>> {
+    let name = legacy_import_library_name(dll.trim());
     (!name.is_empty()).then_some(name)
 }
 

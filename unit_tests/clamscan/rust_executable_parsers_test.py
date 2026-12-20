@@ -46,13 +46,15 @@ def version_string_entry(key, value):
     return entry + bytes((-len(entry)) % 4)
 
 
-def pe_with_version_resource(unrelated_count=0, preceding_strings=0):
+def pe_with_version_resource(unrelated_count=0, preceding_strings=0, pad_final=True):
     key = 'CompanyName'
     entries = b''.join(
         version_string_entry(f'Fixture{index:04d}', 'on')
         for index in range(preceding_strings)
     )
-    entries += version_string_entry(key, 'ClamVersionFixture')
+    last_entry = version_string_entry(key, 'ClamVersionFixture')
+    declared_size = struct.unpack_from('<H', last_entry)[0]
+    entries += last_entry if pad_final else last_entry[:declared_size]
     table = struct.pack('<HHH', 24 + len(entries), 0, 1)
     table += '040904b0'.encode('utf-16le') + bytes(2) + entries
     strings = struct.pack('<HHH', 36 + len(table), 0, 1)
@@ -534,6 +536,10 @@ class TC(testcase.TestCase):
         self.step_name('VI signatures match keys beyond the first 512 version strings')
         self.assert_vi_signature_matches(*pe_with_version_resource(preceding_strings=512))
 
+    def test_vi_signatures_match_an_unpadded_final_string(self):
+        self.step_name('VI matches a final string without trailing alignment padding')
+        self.assert_vi_signature_matches(*pe_with_version_resource(preceding_strings=1, pad_final=False))
+
     def assert_vi_signature_matches(self, pe, key):
         sample = self.path_tmp / 'vi-after-inventory.exe'
         database = self.path_tmp / 'vi-after-inventory.ldb'
@@ -647,6 +653,44 @@ class TC(testcase.TestCase):
             )
             output = self.execute_command(command)
             assert output.ec == expected, output.out
+
+    def test_import_signature_preserves_function_name_validation(self):
+        self.step_name('Import signatures distinguish malformed function and DLL names')
+        database = self.path_tmp / 'import-name-validation.imp'
+        sample = self.path_tmp / 'import-name-validation.exe'
+        streams = (b'demo.exitprocess', b'demo.symbol_1.a', b'demo.')
+        database.write_text(''.join(
+            f'{hashlib.md5(stream).hexdigest()}:{len(stream)}:ImportNameFixture{index}\n'
+            for index, stream in enumerate(streams)
+        ))
+        command = (
+            '{valgrind} {valgrind_args} {clamscan} --cvdcertsdir={certs} -d {database} {sample}'
+        ).format(
+            valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan, certs=TC.path_source / 'certs',
+            database=database, sample=sample,
+        )
+        for dll, function, expected in (
+            (b'Demo.dll', b'ExitProcess', 1),
+            (b'Demo.dll', b'ExitProcess ', 0),
+            (b'Demo.dll', b'ExitProcess@4', 0),
+            (b'Demo.dll', b'ExitProcess\xff', 0),
+            (b'Demo.dll', b'Symbol_1.A', 1),
+            (b'Demo.dll', b'', 1),
+            (b'Demo.dll.backup', b'ExitProcess', 1),
+            (b'Demo ', b'ExitProcess', 0),
+        ):
+            with self.subTest(dll=dll, function=function):
+                section = bytearray(0x200)
+                section[0x80:0x80 + len(dll)] = dll
+                struct.pack_into('<II', section, 0xa0, 0x10b0, 0)
+                section[0xb2:0xb2 + len(function)] = function
+                struct.pack_into('<IIIII', section, 0, 0x10a0, 0, 0, 0x1080, 0x10a0)
+                pe = minimal_pe32(section)
+                struct.pack_into('<II', pe, 0x98 + 104, 0x1000, 40)
+                sample.write_bytes(pe)
+                output = self.execute_command(command)
+                assert output.ec == expected, output.out
 
     def test_import_signature_requires_readable_dll_descriptors(self):
         self.step_name('Malformed DLL descriptors cannot match a partial import digest')
