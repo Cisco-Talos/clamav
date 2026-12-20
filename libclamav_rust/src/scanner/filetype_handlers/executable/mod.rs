@@ -2308,23 +2308,8 @@ fn pe_hash_for_type<'a>(
 
 fn pe_version_info_string_offsets(bytes: &[u8], analysis: &pe::PeAnalysis) -> Vec<u32> {
     let mut offsets = Vec::new();
-    for resource in &analysis.resources {
-        if resource.type_id != Some(16) {
-            continue;
-        }
-        let Some(start) = resource
-            .file_offset
-            .and_then(|offset| usize::try_from(offset).ok())
-        else {
-            continue;
-        };
-        let Ok(size) = usize::try_from(resource.size) else {
-            continue;
-        };
-        if start.checked_add(size).is_none_or(|end| end > bytes.len()) {
-            continue;
-        }
-        parse_version_info_resource(bytes, start, size, &mut offsets);
+    for resource in pe::version_info_resource_ranges(bytes, analysis) {
+        parse_version_info_resource(bytes, resource.start, resource.len(), &mut offsets);
         if offsets.len() >= MAX_PE_VERSION_INFO_OFFSETS {
             break;
         }

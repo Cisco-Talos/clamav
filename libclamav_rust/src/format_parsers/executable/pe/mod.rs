@@ -1268,6 +1268,148 @@ fn parse_exports(bytes: &[u8], directory: &PeDataDirectory, analysis: &mut PeAna
     }
 }
 
+/// Find bounded PE version resources independently of the general inventory.
+/// Only the numeric RT_VERSION branch is traversed, so unrelated resources
+/// cannot consume the version-info budget.
+pub(crate) fn version_info_resource_ranges(
+    bytes: &[u8],
+    analysis: &PeAnalysis,
+) -> Vec<Range<usize>> {
+    const RT_VERSION: u32 = 16;
+    const MAX_VERSION_RESOURCES: usize = 16;
+    const MAX_VERSION_BRANCH_ENTRIES: usize = 512;
+
+    let Some(directory) = analysis
+        .data_directories
+        .iter()
+        .find(|directory| directory.index == IMAGE_DIRECTORY_ENTRY_RESOURCE)
+    else {
+        return Vec::new();
+    };
+    let Some(base) = directory
+        .file_offset
+        .and_then(|offset| usize::try_from(offset).ok())
+    else {
+        return Vec::new();
+    };
+    let file_len = bytes.len();
+    let Some(range) = resource_directory_range(base, directory.size, file_len) else {
+        return Vec::new();
+    };
+
+    let Some((named_count, id_count, entries_base)) =
+        resource_directory_entries(bytes, base, &range)
+    else {
+        return Vec::new();
+    };
+    let Some(version_branch) = (named_count..named_count + id_count).find_map(|index| {
+        let offset = table_record_offset(entries_base, 8, index)?;
+        if read_u32_le(bytes, offset) != Some(RT_VERSION) {
+            return None;
+        }
+        let target = read_u32_le(bytes, offset + 4)?;
+        (target & 0x8000_0000 != 0)
+            .then(|| base.checked_add((target & 0x7fff_ffff) as usize))
+            .flatten()
+    }) else {
+        return Vec::new();
+    };
+    let Some((named_count, id_count, entries_base)) =
+        resource_directory_entries(bytes, version_branch, &range)
+    else {
+        return Vec::new();
+    };
+    let mut seen_directories = HashSet::new();
+    let mut results = Vec::new();
+    let mut budget = MAX_VERSION_BRANCH_ENTRIES;
+    for index in 0..(named_count + id_count).min(MAX_VERSION_BRANCH_ENTRIES) {
+        let Some(name_entry) = table_record_offset(entries_base, 8, index) else {
+            break;
+        };
+        let Some(target) = read_u32_le(bytes, name_entry + 4) else {
+            break;
+        };
+        if target & 0x8000_0000 == 0 {
+            continue;
+        }
+        let Some(language_directory) = base.checked_add((target & 0x7fff_ffff) as usize) else {
+            continue;
+        };
+        if !seen_directories.insert(language_directory) {
+            continue;
+        }
+        let Some((named_count, id_count, languages_base)) =
+            resource_directory_entries(bytes, language_directory, &range)
+        else {
+            continue;
+        };
+        for language_index in 0..(named_count + id_count).min(budget) {
+            budget -= 1;
+            let Some(entry) = table_record_offset(languages_base, 8, language_index) else {
+                break;
+            };
+            let Some(data) = read_u32_le(bytes, entry + 4) else {
+                break;
+            };
+            if data & 0x8000_0000 != 0 {
+                continue;
+            }
+            if let Some(payload) = version_resource_payload(bytes, analysis, &range, data)
+                && !results.contains(&payload)
+            {
+                results.push(payload);
+                if results.len() == MAX_VERSION_RESOURCES {
+                    return results;
+                }
+            }
+        }
+        if budget == 0 {
+            break;
+        }
+    }
+    results
+}
+
+fn version_resource_payload(
+    bytes: &[u8],
+    analysis: &PeAnalysis,
+    resource_range: &Range<usize>,
+    relative_entry: u32,
+) -> Option<Range<usize>> {
+    let entry = resource_range
+        .start
+        .checked_add(usize::try_from(relative_entry).ok()?)?;
+    if !range_contains(resource_range, entry, 16) {
+        return None;
+    }
+    let rva = read_u32_le(bytes, entry)?;
+    let size = usize::try_from(read_u32_le(bytes, entry + 4)?).ok()?;
+    let file_len = bytes.len();
+    let offset = file_offset_for_rva(
+        rva,
+        &analysis.sections,
+        analysis.size_of_headers.unwrap_or_default(),
+        file_len,
+    )?;
+    let end = offset.checked_add(size)?;
+    (size != 0 && end <= file_len).then_some(offset..end)
+}
+
+fn resource_directory_entries(
+    bytes: &[u8],
+    directory_offset: usize,
+    range: &Range<usize>,
+) -> Option<(usize, usize, usize)> {
+    if !range_contains(range, directory_offset, 16) {
+        return None;
+    }
+    let named_count = usize::from(read_u16_le(bytes, directory_offset + 12)?);
+    let id_count = usize::from(read_u16_le(bytes, directory_offset + 14)?);
+    let entries_base = directory_offset.checked_add(16)?;
+    let table_size = (named_count + id_count).checked_mul(8)?;
+    range_contains(range, entries_base, table_size).then_some((named_count, id_count, entries_base))
+}
+
 fn parse_resources(bytes: &[u8], directory: &PeDataDirectory, analysis: &mut PeAnalysis) {
     let mut rva_cache = None;
     let Some(resource_base) = rva_to_file_offset_usize_cached(

@@ -34,6 +34,44 @@ def minimal_pe32(section_data):
     return data
 
 
+def pe_with_version_resource_after_inventory_cap():
+    key = 'CompanyName'.encode('utf-16le') + bytes(2)
+    value = 'ClamVersionFixture'.encode('utf-16le') + bytes(2)
+    string_header = 6 + len(key)
+    padding = bytes((-string_header) % 4)
+    entry = struct.pack('<HHH', string_header + len(padding) + len(value), len(value) // 2, 1)
+    entry += key + padding + value
+    entry += bytes((-len(entry)) % 4)
+    table = struct.pack('<HHH', 24 + len(entry), 0, 1)
+    table += '040904b0'.encode('utf-16le') + bytes(2) + entry
+    strings = struct.pack('<HHH', 36 + len(table), 0, 1)
+    strings += 'StringFileInfo'.encode('utf-16le') + bytes(2) + table
+    version = bytearray(0x5c)
+    struct.pack_into('<HHH', version, 0, 0x5c + len(strings), 52, 0)
+    version[6:0x26] = 'VS_VERSION_INFO'.encode('utf-16le') + bytes(2)
+    struct.pack_into('<I', version, 0x28, 0xfeef04bd)
+    version += strings
+
+    unrelated_count = 512
+    type_offset = 16 + (unrelated_count + 1) * 8
+    name_offset = type_offset + 24
+    data_offset = name_offset + 24
+    version_offset = data_offset + 16
+    resources = bytearray(version_offset)
+    struct.pack_into('<HH', resources, 12, unrelated_count, 1)
+    for index in range(unrelated_count):
+        struct.pack_into('<I', resources, 16 + index * 8, 0x80000000)
+    struct.pack_into('<II', resources, 16 + unrelated_count * 8, 16, 0x80000000 | type_offset)
+    struct.pack_into('<HII', resources, type_offset + 14, 1, 1, 0x80000000 | name_offset)
+    struct.pack_into('<HII', resources, name_offset + 14, 1, 1033, data_offset)
+    struct.pack_into('<II', resources, data_offset, 0x1000 + version_offset, len(version))
+    resources += version
+
+    pe = minimal_pe32(resources)
+    struct.pack_into('<II', pe, 0x98 + 96 + 2 * 8, 0x1000, len(resources))
+    return pe, key
+
+
 def minimal_elf64_with_ep_marker():
     marker = b'CLAMELF'
     entry_file_offset = 0x80
@@ -474,6 +512,28 @@ class TC(testcase.TestCase):
                 'cli_scanpe: using Rust executable parser',
             ],
         )
+
+    def test_vi_signatures_ignore_unrelated_resource_inventory_limit(self):
+        self.step_name('VI signatures see version resources after the general inventory is full')
+        pe, key = pe_with_version_resource_after_inventory_cap()
+        sample = self.path_tmp / 'vi-after-inventory.exe'
+        database = self.path_tmp / 'vi-after-inventory.ldb'
+        sample.write_bytes(pe)
+        database.write_text(f'Rust.VI.ResourceBudget;Engine:52-255,Target:1;0;VI:{key.hex()}\n')
+        command = (
+            '{valgrind} {valgrind_args} {clamscan} --cvdcertsdir={certs} -d {database} {sample}'
+        ).format(
+            valgrind=TC.valgrind,
+            valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan,
+            certs=TC.path_source / 'certs',
+            database=database,
+            sample=sample,
+        )
+        output = self.execute_command(command)
+
+        assert output.ec == 1
+        self.verify_output(output.out, expected=['vi-after-inventory.exe: Rust.VI.ResourceBudget.UNOFFICIAL FOUND'])
 
     def test_rust_elf_parser_emits_metadata_and_supports_ep_signatures(self):
         self.step_name('Rust ELF parser emits metadata and supports EP-relative signatures')
