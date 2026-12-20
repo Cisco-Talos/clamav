@@ -118,6 +118,7 @@ const MAX_RESOURCE_CHILDREN: usize = 64;
 const MAX_PARSE_ERRORS: usize = 32;
 const MAX_PACKER_MARKER_SCAN: usize = 4096;
 const MAX_PE_C_STRING_BYTES: usize = 4096;
+const LEGACY_IMPORT_NAME_BYTES: usize = 256;
 const MAX_RESOURCE_STRING_CHARS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -812,7 +813,11 @@ fn parse_sections(
         );
         if virtual_size == 0 && raw_size != 0 {
             virtual_size = align_up(
-                declared_raw_size,
+                section_file_backed_size(
+                    declared_raw_size,
+                    declared_raw_offset,
+                    bytes.len() as u64,
+                ),
                 analysis.section_alignment.unwrap_or_default(),
             );
         }
@@ -864,18 +869,15 @@ fn clamp_section_raw_size(
     declared_raw_offset: u32,
     file_len: u64,
 ) -> u32 {
-    if raw_size == 0 {
+    if u64::from(declared_raw_offset) >= file_len {
         return 0;
     }
-    let raw_offset = u64::from(raw_offset);
-    if raw_offset >= file_len || u64::from(declared_raw_offset) >= file_len {
-        return 0;
-    }
-    let available = file_len.saturating_sub(raw_offset);
-    match u32::try_from(available) {
-        Ok(available) => raw_size.min(available),
-        Err(_) => raw_size,
-    }
+    section_file_backed_size(raw_size, raw_offset, file_len)
+}
+
+pub(crate) fn section_file_backed_size(size: u32, offset: u32, file_len: u64) -> u32 {
+    let available = file_len.saturating_sub(u64::from(offset));
+    size.min(u32::try_from(available).unwrap_or(u32::MAX))
 }
 
 fn calculate_pe_section_hashes(
@@ -1041,15 +1043,19 @@ fn parse_imports(
         if !compute_hash && !retain {
             break;
         }
+        let hash_dll = dll
+            .as_deref()
+            .map(|name| import_name_prefix(name, LEGACY_IMPORT_NAME_BYTES));
         let normalized_dll = if compute_hash {
-            dll.as_deref().and_then(normalized_import_library_name)
+            hash_dll.and_then(normalized_import_library_name)
         } else {
             None
         };
         let mut hash_import = |import: &PeImport| {
             if let Some((hasher, normalized_dll)) = hasher.as_mut().zip(normalized_dll.as_deref())
-                && let Some(dll) = dll.as_deref()
-                && let Some(function) = normalized_import_function_name(dll, import)
+                && let Some(dll) = hash_dll
+                && let Some(function) =
+                    normalized_import_function_name(dll, import, LEGACY_IMPORT_NAME_BYTES)
             {
                 hasher.add_import(normalized_dll, function.as_ref());
             }
@@ -2421,24 +2427,33 @@ fn split_import_md5(
     }
 }
 
-pub(crate) fn for_each_normalized_import(analysis: &PeAnalysis, mut visit: impl FnMut(&str, &str)) {
+pub(crate) fn for_each_normalized_import(
+    analysis: &PeAnalysis,
+    max_name_bytes: usize,
+    mut visit: impl FnMut(&str, &str),
+) {
     for library in &analysis.imports {
         if library.name_unresolved {
             continue;
         }
-        visit_normalized_library(&library.dll, &library.imports, &mut visit);
+        let dll = import_name_prefix(&library.dll, max_name_bytes);
+        let Some(name) = normalized_import_library_name(dll) else {
+            continue;
+        };
+        for import in &library.imports {
+            if let Some(function) = normalized_import_function_name(dll, import, max_name_bytes) {
+                visit(name.as_ref(), function.as_ref());
+            }
+        }
     }
 }
 
-fn visit_normalized_library(dll: &str, imports: &[PeImport], mut visit: impl FnMut(&str, &str)) {
-    let Some(library) = normalized_import_library_name(dll) else {
-        return;
-    };
-    for import in imports {
-        if let Some(function) = normalized_import_function_name(dll, import) {
-            visit(library.as_ref(), function.as_ref());
-        }
+fn import_name_prefix(name: &str, max_bytes: usize) -> &str {
+    let mut end = name.len().min(max_bytes);
+    while !name.is_char_boundary(end) {
+        end -= 1;
     }
+    &name[..end]
 }
 
 fn normalized_import_library_name(dll: &str) -> Option<Cow<'_, str>> {
@@ -2460,14 +2475,18 @@ fn normalized_import_library_name(dll: &str) -> Option<Cow<'_, str>> {
     (!name.is_empty()).then_some(name)
 }
 
-fn normalized_import_function_name<'a>(dll: &str, import: &'a PeImport) -> Option<Cow<'a, str>> {
+fn normalized_import_function_name<'a>(
+    dll: &str,
+    import: &'a PeImport,
+    max_name_bytes: usize,
+) -> Option<Cow<'a, str>> {
     match import {
         PeImport::Name {
             name,
             resolved: true,
             ..
         } => {
-            let name = ascii_lowercase_cow(name.trim());
+            let name = ascii_lowercase_cow(import_name_prefix(name, max_name_bytes).trim());
             (!name.is_empty()).then_some(name)
         }
         PeImport::Name {
@@ -2740,7 +2759,12 @@ mod tests {
             ("ws2_32.dll", u64::from(u16::MAX), "ord65535"),
         ] {
             assert_eq!(
-                normalized_import_function_name(dll, &PeImport::Ordinal(ordinal)).as_deref(),
+                normalized_import_function_name(
+                    dll,
+                    &PeImport::Ordinal(ordinal),
+                    LEGACY_IMPORT_NAME_BYTES
+                )
+                .as_deref(),
                 Some(name)
             );
         }
@@ -2823,7 +2847,9 @@ mod tests {
             .imports
             .iter()
             .any(|library| library.imports_omitted != 0);
-        for_each_normalized_import(analysis, |dll, function| hasher.add_import(dll, function));
+        for_each_normalized_import(analysis, LEGACY_IMPORT_NAME_BYTES, |dll, function| {
+            hasher.add_import(dll, function)
+        });
         hasher.finish()
     }
 
@@ -2850,6 +2876,75 @@ mod tests {
         };
         let named = calculate_pe_import_hashes(&analysis, algorithms, true).unwrap();
         assert_eq!(ordinal, named);
+    }
+
+    #[test]
+    fn missing_virtual_size_uses_available_raw_section_bytes() {
+        let mut bytes = minimal_pe();
+        let section = 0x98 + 0xe0;
+        bytes[section + 8..section + 12].fill(0);
+        bytes[section + 16..section + 20].copy_from_slice(&0x20000u32.to_le_bytes());
+
+        let analysis = analyze(&bytes);
+        assert_eq!(analysis.sections[0].raw_size, 0x200);
+        assert_eq!(analysis.sections[0].virtual_size, 0x1000);
+        assert!(
+            analysis
+                .parse_errors
+                .iter()
+                .any(|reason| reason == "section_raw_data_truncated")
+        );
+    }
+
+    #[test]
+    fn import_signature_names_use_the_legacy_byte_limit() {
+        let mut bytes = minimal_pe();
+        bytes.resize(0xb00, 0);
+        let import = 0x98 + 104;
+        bytes[import..import + 4].copy_from_slice(&0x1100u32.to_le_bytes());
+        bytes[import + 4..import + 8].copy_from_slice(&40u32.to_le_bytes());
+        bytes[0x300..0x304].copy_from_slice(&0x800u32.to_le_bytes());
+        bytes[0x30c..0x310].copy_from_slice(&0x500u32.to_le_bytes());
+        bytes[0x800..0x804].copy_from_slice(&0x840u32.to_le_bytes());
+        let library = format!("Lib{}.dll", "a".repeat(300));
+        let function = format!("Function{}", "b".repeat(300));
+        bytes[0x500..0x500 + library.len()].copy_from_slice(library.as_bytes());
+        bytes[0x842..0x842 + function.len()].copy_from_slice(function.as_bytes());
+
+        let expected_stream = format!(
+            "{}.{}",
+            library[..256].to_ascii_lowercase(),
+            function[..256].to_ascii_lowercase(),
+        );
+        let expected = hex_lower(&Md5::digest(expected_stream.as_bytes()));
+        for collect_imports in [false, true] {
+            let analysis = analyze_with_options(
+                &bytes,
+                PeAnalysisOptions {
+                    collect_imports,
+                    calculate_imphash: true,
+                    ..PeAnalysisOptions::default()
+                },
+            );
+            let hashes = analysis
+                .import_hashes
+                .as_ref()
+                .expect("legacy import digest");
+            assert_eq!(hashes.imphash.as_deref(), Some(expected.as_str()));
+            if collect_imports {
+                let mut names = Vec::new();
+                for_each_normalized_import(&analysis, usize::MAX, |dll, name| {
+                    names.push((dll.to_owned(), name.to_owned()));
+                });
+                assert_eq!(
+                    names,
+                    [(
+                        library[..library.len() - 4].to_ascii_lowercase(),
+                        function.to_ascii_lowercase()
+                    )]
+                );
+            }
+        }
     }
 
     #[test]
@@ -2927,7 +3022,7 @@ mod tests {
             assert_eq!(hashes.imphash.as_deref(), Some(expected.as_str()));
             if collect_imports {
                 let mut imports = Vec::new();
-                for_each_normalized_import(&analysis, |dll, function| {
+                for_each_normalized_import(&analysis, usize::MAX, |dll, function| {
                     imports.push(format!("{dll}.{function}"));
                 });
                 assert_eq!(

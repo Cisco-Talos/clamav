@@ -199,7 +199,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         return cl_error_t_CL_EFORMAT;
     }
 
-    let clamav_services = pe_clamav_services_input(&analysis);
+    let clamav_services = pe_clamav_services_input(&analysis, bytes.len());
     if let Some((pedata, sections)) = &clamav_services {
         let import_md5 = cstring_opt(
             analysis
@@ -808,7 +808,7 @@ fn add_pe_metadata(ctx: *mut cli_ctx, analysis: &pe::PeAnalysis) {
 
 fn add_pe_import_table_metadata(root: JsonObject, analysis: &pe::PeAnalysis) {
     let mut imports = Vec::new();
-    pe::for_each_normalized_import(analysis, |dll, function| {
+    pe::for_each_normalized_import(analysis, usize::MAX, |dll, function| {
         imports.push(format!("{dll}.{function}"));
     });
     if imports.is_empty() {
@@ -1385,8 +1385,9 @@ fn allocate_target_sections(sections: &[CliExeSection]) -> Option<*mut CliExeSec
 
 fn pe_clamav_services_input(
     analysis: &pe::PeAnalysis,
+    file_len: usize,
 ) -> Option<(CliPeHookData, Vec<CliExeSection>)> {
-    let sections = pe_target_sections(analysis);
+    let sections = pe_target_sections(analysis, file_len);
     let mut data_directories = [CliPeImageDataDir::default(); 16];
     for directory in &analysis.data_directories {
         if directory.index < data_directories.len() {
@@ -1511,7 +1512,7 @@ fn pe_clamav_services_input(
     Some((pedata, sections))
 }
 
-fn pe_target_sections(analysis: &pe::PeAnalysis) -> Vec<CliExeSection> {
+fn pe_target_sections(analysis: &pe::PeAnalysis, file_len: usize) -> Vec<CliExeSection> {
     analysis
         .sections
         .iter()
@@ -1524,7 +1525,12 @@ fn pe_target_sections(analysis: &pe::PeAnalysis) -> Vec<CliExeSection> {
             urva: section.declared_virtual_address,
             uvsz: section.declared_virtual_size,
             uraw: section.declared_raw_offset,
-            ursz: section.declared_raw_size,
+            // Legacy callers use the unaligned range, still bounded by file bytes.
+            ursz: pe::section_file_backed_size(
+                section.declared_raw_size,
+                section.declared_raw_offset,
+                file_len as u64,
+            ),
         })
         .collect()
 }
@@ -1552,7 +1558,7 @@ struct PeTargetInfoInput {
 }
 
 fn pe_target_info_input(bytes: &[u8], analysis: &pe::PeAnalysis) -> Option<PeTargetInfoInput> {
-    let sections = pe_target_sections(analysis);
+    let sections = pe_target_sections(analysis, bytes.len());
     let mut dirs = [CliPeImageDataDir::default(); 16];
     for directory in &analysis.data_directories {
         if directory.index < dirs.len() {
@@ -2626,6 +2632,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_pe_interfaces_bound_unaligned_section_sizes() {
+        let bytes = vec![0; 0x8400];
+        let analysis = pe::PeAnalysis {
+            machine: Some(0x14c),
+            optional_header_magic: Some(0x10b),
+            sections: vec![
+                pe::PeSection {
+                    raw_offset: 0x400,
+                    raw_size: 0x8000,
+                    declared_raw_offset: 0x410,
+                    declared_raw_size: 0x20000,
+                    ..pe::PeSection::default()
+                },
+                pe::PeSection {
+                    declared_raw_offset: 0x9000,
+                    declared_raw_size: 0x200,
+                    ..pe::PeSection::default()
+                },
+            ],
+            ..pe::PeAnalysis::default()
+        };
+
+        let (_, hook_sections) = pe_clamav_services_input(&analysis, bytes.len()).unwrap();
+        let target = pe_target_info_input(&bytes, &analysis).unwrap();
+        for sections in [&hook_sections, &target.sections] {
+            assert_eq!(sections[0].rsz, 0x8000);
+            assert_eq!(sections[0].ursz, 0x7ff0);
+            assert_eq!(sections[1].ursz, 0);
+        }
+        assert_eq!(analysis.sections[0].declared_raw_size, 0x20000);
+    }
+
+    #[test]
     fn legacy_pe_interfaces_use_the_mapped_header_span() {
         for is_64bit in [false, true] {
             let analysis = pe::PeAnalysis {
@@ -2637,7 +2676,7 @@ mod tests {
                 ..pe::PeAnalysis::default()
             };
 
-            let (hook, _) = pe_clamav_services_input(&analysis).expect("PE hook");
+            let (hook, _) = pe_clamav_services_input(&analysis, 0).expect("PE hook");
             let target = pe_target_info_input(&[], &analysis).expect("PE target info");
             assert_eq!(hook.hdr_size, 0x1000);
             assert_eq!(target.hdr_size, 0x1000);
