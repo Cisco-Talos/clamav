@@ -194,6 +194,8 @@ CLAMAV_PRIVATE {
     cli_check_auth_header;
     cli_genhash_pe;
     cli_scanpe_clamav_services_from_rust;
+    cli_scanpe_bytecode_unpacker_from_rust;
+    cli_report_broken_executable;
     cli_pe_targetinfo_from_rust;
     cli_magic_scan_nested_fmap_type;
     cli_append_virus;

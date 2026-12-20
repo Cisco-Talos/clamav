@@ -589,6 +589,7 @@ fn parse_load_commands(bytes: &[u8], header: ThinHeader, file: &mut MachoFile) {
         push_file_error(file, "macho_load_commands_omitted".to_owned());
     }
     let mut offset = header.header_size;
+    let mut saw_symtab = false;
     for command_index in 0..count {
         if offset
             .checked_add(8)
@@ -621,7 +622,11 @@ fn parse_load_commands(bytes: &[u8], header: ThinHeader, file: &mut MachoFile) {
             );
             break;
         }
-        parse_load_command(bytes, header, file, offset, command_end, cmd);
+        if cmd == LC_SYMTAB && std::mem::replace(&mut saw_symtab, true) {
+            push_file_error(file, "macho_duplicate_symtab".to_owned());
+        } else {
+            parse_load_command(bytes, header, file, offset, command_end, cmd);
+        }
         offset = command_end;
     }
 }
@@ -1675,6 +1680,32 @@ mod tests {
         let excessive_section_count = fixture_usize_to_u32(MAX_SECTIONS) + 1;
         bytes[32 + 64..32 + 68].copy_from_slice(&excessive_section_count.to_le_bytes());
         bytes
+    }
+
+    #[test]
+    fn repeated_symbol_table_commands_do_not_repeat_symbols() {
+        let mut bytes = vec![0; 0x90];
+        bytes[..4].copy_from_slice(&MH_CIGAM_64.to_be_bytes());
+        bytes[16..20].copy_from_slice(&2u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&48u32.to_le_bytes());
+        for command in [32, 56] {
+            write_command_header(&mut bytes, command, LC_SYMTAB, 24);
+            bytes[command + 8..command + 12].copy_from_slice(&0x50u32.to_le_bytes());
+            bytes[command + 12..command + 16].copy_from_slice(&1u32.to_le_bytes());
+            bytes[command + 16..command + 20].copy_from_slice(&0x60u32.to_le_bytes());
+            bytes[command + 20..command + 24].copy_from_slice(&9u32.to_le_bytes());
+        }
+        bytes[0x50..0x54].copy_from_slice(&1u32.to_le_bytes());
+        bytes[0x61..0x68].copy_from_slice(b"symbol\0");
+
+        let analysis = analyze(&bytes);
+        assert_eq!(analysis.files[0].symbols.len(), 1);
+        assert!(
+            analysis.files[0]
+                .parse_errors
+                .iter()
+                .any(|error| error == "macho_duplicate_symtab")
+        );
     }
 
     fn write_command_header(bytes: &mut [u8], offset: usize, cmd: u32, cmdsize: u32) {

@@ -130,6 +130,34 @@ const MAX_SECTION_HEADERS: usize = 4096;
 const MAX_DYNAMIC_ENTRIES: usize = 2048;
 const MAX_NOTES: usize = 1024;
 const MAX_SYMBOLS: usize = 8192;
+// Table declarations can alias the same bytes. Charge inspected records,
+// including duplicates, before allocating names or deduplicating metadata.
+struct ElfTableBudget {
+    dynamic_entries: usize,
+    symbols: usize,
+    gnu_hash_words: usize,
+}
+
+impl ElfTableBudget {
+    fn take_gnu_words(&mut self, count: usize, analysis: &mut ElfAnalysis) -> Option<()> {
+        let Some(remaining) = self.gnu_hash_words.checked_sub(count) else {
+            push_parse_error(analysis, "elf_dynamic_gnu_hash_work_omitted".to_owned());
+            return None;
+        };
+        self.gnu_hash_words = remaining;
+        Some(())
+    }
+}
+
+impl Default for ElfTableBudget {
+    fn default() -> Self {
+        Self {
+            dynamic_entries: MAX_DYNAMIC_ENTRIES,
+            symbols: MAX_SYMBOLS,
+            gnu_hash_words: MAX_SYMBOLS * 2,
+        }
+    }
+}
 const MAX_EXTRACTED_CHILDREN: usize = 64;
 const MAX_PARSE_ERRORS: usize = 64;
 const MAX_ELF_STRING_BYTES: usize = 4096;
@@ -143,6 +171,7 @@ fn bounded_u64_count_to_usize(count: u64, limit: usize) -> usize {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ElfAnalysisOptions {
     pub(crate) probe_children: bool,
+    pub(crate) collect_metadata: bool,
     pub(crate) calculate_import_md5: bool,
     pub(crate) calculate_telfhash: bool,
 }
@@ -151,6 +180,7 @@ impl Default for ElfAnalysisOptions {
     fn default() -> Self {
         Self {
             probe_children: true,
+            collect_metadata: true,
             calculate_import_md5: false,
             calculate_telfhash: false,
         }
@@ -319,20 +349,37 @@ struct ElfHeader {
     section_name_string_table_index: u16,
 }
 
-pub(crate) fn analyze_with_options(bytes: &[u8], options: ElfAnalysisOptions) -> ElfAnalysis {
+fn analyze_structure(bytes: &[u8]) -> (ElfAnalysis, Option<ElfHeader>) {
     let mut analysis = ElfAnalysis::default();
     let Some(header) = parse_header(bytes, &mut analysis) else {
-        return analysis;
+        return (analysis, None);
     };
     parse_segments(bytes, header, &mut analysis);
     parse_sections(bytes, header, &mut analysis);
-    parse_interpreter(bytes, &mut analysis);
-    parse_notes(bytes, &mut analysis);
-    parse_dynamic(bytes, header, &mut analysis);
-    parse_symbols(bytes, header, &mut analysis);
-    derive_imports_exports(&mut analysis);
-    if options.calculate_import_md5 || options.calculate_telfhash {
-        calculate_elf_hashes(&mut analysis, options);
+    (analysis, Some(header))
+}
+
+pub(crate) fn analyze_target(bytes: &[u8]) -> ElfAnalysis {
+    analyze_structure(bytes).0
+}
+
+pub(crate) fn analyze_with_options(bytes: &[u8], options: ElfAnalysisOptions) -> ElfAnalysis {
+    let (mut analysis, header) = analyze_structure(bytes);
+    let Some(header) = header else {
+        return analysis;
+    };
+    if options.collect_metadata {
+        parse_interpreter(bytes, &mut analysis);
+        parse_notes(bytes, &mut analysis);
+        let mut budget = ElfTableBudget::default();
+        parse_dynamic(bytes, header, &mut analysis, &mut budget);
+        parse_symbols(bytes, header, &mut analysis, &mut budget);
+        deduplicate_symbols(&mut analysis.dynsym);
+        deduplicate_symbols(&mut analysis.symtab);
+        derive_imports_exports(&mut analysis);
+        if options.calculate_import_md5 || options.calculate_telfhash {
+            calculate_elf_hashes(&mut analysis, options);
+        }
     }
     if options.probe_children {
         analysis.extracted_children = probe_section_children(bytes, &analysis.sections);
@@ -735,8 +782,10 @@ fn parse_notes(bytes: &[u8], analysis: &mut ElfAnalysis) {
             let Some(name_end_unaligned) = name_start.checked_add(name_size as usize) else {
                 break;
             };
+            let name_end_bounded =
+                name_end_unaligned.min(name_start.saturating_add(MAX_ELF_STRING_BYTES));
             let name = bytes
-                .get(name_start..name_end_unaligned)
+                .get(name_start..name_end_bounded)
                 .map(fixed_name)
                 .unwrap_or_default();
             analysis.notes.push(ElfNote {
@@ -752,7 +801,12 @@ fn parse_notes(bytes: &[u8], analysis: &mut ElfAnalysis) {
     }
 }
 
-fn parse_dynamic(bytes: &[u8], header: ElfHeader, analysis: &mut ElfAnalysis) {
+fn parse_dynamic(
+    bytes: &[u8],
+    header: ElfHeader,
+    analysis: &mut ElfAnalysis,
+    budget: &mut ElfTableBudget,
+) {
     for segment_index in 0..analysis.segments.len() {
         let Some((index, offset, file_size)) = ({
             let segment = &analysis.segments[segment_index];
@@ -772,6 +826,7 @@ fn parse_dynamic(bytes: &[u8], header: ElfHeader, analysis: &mut ElfAnalysis) {
             file_size,
             None,
             &format!("elf_dynamic_segment_{index}"),
+            budget,
         );
     }
 
@@ -799,10 +854,17 @@ fn parse_dynamic(bytes: &[u8], header: ElfHeader, analysis: &mut ElfAnalysis) {
             size,
             dynstr_range,
             &format!("elf_dynamic_section_{index}"),
+            budget,
         );
     }
+    deduplicate_dynamic(&mut analysis.dynamic);
+    let mut seen = std::collections::HashSet::new();
+    analysis
+        .needed_libraries
+        .retain(|name| seen.insert(name.clone()));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_dynamic_range(
     bytes: &[u8],
     header: ElfHeader,
@@ -811,6 +873,7 @@ fn parse_dynamic_range(
     size: u64,
     linked_dynstr_range: Option<std::ops::Range<usize>>,
     source_name: &str,
+    budget: &mut ElfTableBudget,
 ) {
     let entry_size = if header.class == ELFCLASS32 {
         8u64
@@ -822,13 +885,14 @@ fn parse_dynamic_range(
         return;
     };
     let declared_count = range.len() as u64 / entry_size;
-    let count = bounded_u64_count_to_usize(declared_count, MAX_DYNAMIC_ENTRIES);
-    if declared_count > MAX_DYNAMIC_ENTRIES as u64 {
+    let count = bounded_u64_count_to_usize(declared_count, budget.dynamic_entries);
+    if declared_count > budget.dynamic_entries as u64 {
         push_parse_error(analysis, format!("{source_name}_entries_omitted"));
     }
 
     let mut raw_entries = Vec::with_capacity(count);
     for index in 0..count {
+        budget.dynamic_entries -= 1;
         let Some(entry_offset) = table_record_offset(range.start, entry_size, index) else {
             push_parse_error(analysis, format!("{source_name}_entry_offset_overflow"));
             break;
@@ -893,14 +957,19 @@ fn parse_dynamic_range(
             string_value,
         });
     }
-    append_unique_strings(&mut analysis.needed_libraries, needed_libraries);
-    append_unique_dynamic(&mut analysis.dynamic, dynamic_entries);
+    analysis.needed_libraries.extend(needed_libraries);
+    analysis.dynamic.extend(dynamic_entries);
 
-    parse_dynamic_symbols(bytes, header, analysis, &raw_entries, dynstr_table);
+    parse_dynamic_symbols(bytes, header, analysis, &raw_entries, dynstr_table, budget);
     record_dynamic_relocations(bytes, header, analysis, &raw_entries);
 }
 
-fn parse_symbols(bytes: &[u8], header: ElfHeader, analysis: &mut ElfAnalysis) {
+fn parse_symbols(
+    bytes: &[u8],
+    header: ElfHeader,
+    analysis: &mut ElfAnalysis,
+    budget: &mut ElfTableBudget,
+) {
     for section_index in 0..analysis.sections.len() {
         let Some((index, section_type, offset, size, section_entry_size, link)) = ({
             let section = &analysis.sections[section_index];
@@ -942,11 +1011,12 @@ fn parse_symbols(bytes: &[u8], header: ElfHeader, analysis: &mut ElfAnalysis) {
             entry_size,
             string_table,
             &format!("elf_symbol_section_{index}"),
+            budget,
         );
         if section_type == SHT_DYNSYM {
-            append_unique_symbols(&mut analysis.dynsym, symbols);
+            analysis.dynsym.extend(symbols);
         } else {
-            append_unique_symbols(&mut analysis.symtab, symbols);
+            analysis.symtab.extend(symbols);
         }
     }
 }
@@ -957,10 +1027,15 @@ fn parse_dynamic_symbols(
     analysis: &mut ElfAnalysis,
     entries: &[(i64, u64)],
     dynstr_table: Option<&[u8]>,
+    budget: &mut ElfTableBudget,
 ) {
     let Some(symtab_vaddr) = dynamic_value(entries, DT_SYMTAB) else {
         return;
     };
+    if budget.symbols == 0 {
+        push_parse_error(analysis, "elf_dynamic_symtab_symbols_omitted".to_owned());
+        return;
+    }
     let Some(symtab_offset) = vaddr_to_file_offset(analysis, symtab_vaddr) else {
         push_parse_error(analysis, "elf_dynamic_symtab_unmapped".to_owned());
         return;
@@ -969,7 +1044,7 @@ fn parse_dynamic_symbols(
     let entry_size = dynamic_value(entries, DT_SYMENT)
         .filter(|value| *value >= min_entry_size)
         .unwrap_or(min_entry_size);
-    let Some(symbol_count) = dynamic_symbol_count(bytes, header, analysis, entries) else {
+    let Some(symbol_count) = dynamic_symbol_count(bytes, header, analysis, entries, budget) else {
         push_parse_error(analysis, "elf_dynamic_symbol_count_unavailable".to_owned());
         return;
     };
@@ -986,8 +1061,9 @@ fn parse_dynamic_symbols(
         entry_size,
         Some(dynstr_table),
         "elf_dynamic_symtab",
+        budget,
     );
-    append_unique_symbols(&mut analysis.dynsym, symbols);
+    analysis.dynsym.extend(symbols);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1000,6 +1076,7 @@ fn parse_symbol_table(
     entry_size: u64,
     string_table: Option<&[u8]>,
     source_name: &str,
+    budget: &mut ElfTableBudget,
 ) -> Vec<ElfSymbol> {
     let Some(total_size) = entry_size.checked_mul(declared_count) else {
         push_parse_error(analysis, format!("{source_name}_size_overflow"));
@@ -1010,15 +1087,16 @@ fn parse_symbol_table(
         return Vec::new();
     };
     let available_count = range.len() as u64 / entry_size;
-    let count = bounded_u64_count_to_usize(available_count, MAX_SYMBOLS);
+    let count = bounded_u64_count_to_usize(available_count, budget.symbols);
     if available_count < declared_count {
         push_parse_error(analysis, format!("{source_name}_truncated"));
     }
-    if declared_count > MAX_SYMBOLS as u64 {
+    if declared_count > budget.symbols as u64 {
         push_parse_error(analysis, format!("{source_name}_symbols_omitted"));
     }
     let mut symbols = Vec::with_capacity(count);
     for index in 0..count {
+        budget.symbols -= 1;
         let Some(symbol_offset) = table_record_offset(range.start, entry_size, index) else {
             push_parse_error(analysis, format!("{source_name}_symbol_offset_overflow"));
             break;
@@ -1064,9 +1142,10 @@ fn dynamic_symbol_count(
     header: ElfHeader,
     analysis: &mut ElfAnalysis,
     entries: &[(i64, u64)],
+    budget: &mut ElfTableBudget,
 ) -> Option<u64> {
     dynamic_sysv_symbol_count(bytes, header, analysis, entries)
-        .or_else(|| dynamic_gnu_symbol_count(bytes, header, analysis, entries))
+        .or_else(|| dynamic_gnu_symbol_count(bytes, header, analysis, entries, budget))
 }
 
 fn dynamic_sysv_symbol_count(
@@ -1093,6 +1172,7 @@ fn dynamic_gnu_symbol_count(
     header: ElfHeader,
     analysis: &mut ElfAnalysis,
     entries: &[(i64, u64)],
+    budget: &mut ElfTableBudget,
 ) -> Option<u64> {
     let hash_vaddr = dynamic_value(entries, DT_GNU_HASH)?;
     let Some(hash_offset) = vaddr_to_file_offset(analysis, hash_vaddr) else {
@@ -1188,6 +1268,7 @@ fn dynamic_gnu_symbol_count(
         return None;
     }
 
+    budget.take_gnu_words(bucket_count, analysis)?;
     let mut max_symbol = symbol_offset;
     let mut saw_bucket = false;
     let mut visited_chains = std::collections::HashSet::new();
@@ -1227,6 +1308,7 @@ fn dynamic_gnu_symbol_count(
                 chain_terminated = true;
                 break;
             }
+            budget.take_gnu_words(1, analysis)?;
             visited_chain_count = visited_chain_count.saturating_add(1);
             if visited_chain_count > MAX_SYMBOLS {
                 push_parse_error(analysis, "elf_dynamic_gnu_hash_chains_omitted".to_owned());
@@ -1401,34 +1483,24 @@ fn vaddr_to_file_offset(analysis: &ElfAnalysis, vaddr: u64) -> Option<u64> {
     None
 }
 
-fn append_unique_dynamic(target: &mut Vec<ElfDynamicEntry>, entries: Vec<ElfDynamicEntry>) {
-    if entries.is_empty() {
-        return;
-    }
-    if target.is_empty() && entries.len() == 1 {
-        for mut entry in entries {
-            entry.index = 1;
-            target.push(entry);
-        }
-        return;
-    }
-
+fn deduplicate_dynamic(entries: &mut Vec<ElfDynamicEntry>) {
     let accepted = {
-        let mut seen =
-            std::collections::HashSet::with_capacity(target.len().saturating_add(entries.len()));
-        seen.extend(target.iter().map(ElfDynamicKey::from));
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
         entries
             .iter()
             .map(|entry| seen.insert(ElfDynamicKey::from(entry)))
             .collect::<Vec<_>>()
     };
-    for (mut entry, keep) in entries.into_iter().zip(accepted) {
-        if !keep {
-            continue;
+    let mut accepted = accepted.into_iter();
+    let mut index = 0;
+    entries.retain_mut(|entry| {
+        let keep = accepted.next() == Some(true);
+        if keep {
+            index += 1;
+            entry.index = index;
         }
-        entry.index = target.len() + 1;
-        target.push(entry);
-    }
+        keep
+    });
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1448,34 +1520,24 @@ impl<'a> From<&'a ElfDynamicEntry> for ElfDynamicKey<'a> {
     }
 }
 
-fn append_unique_symbols(target: &mut Vec<ElfSymbol>, symbols: Vec<ElfSymbol>) {
-    if symbols.is_empty() {
-        return;
-    }
-    if target.is_empty() && symbols.len() == 1 {
-        for mut symbol in symbols {
-            symbol.index = 1;
-            target.push(symbol);
-        }
-        return;
-    }
-
+fn deduplicate_symbols(entries: &mut Vec<ElfSymbol>) {
     let accepted = {
-        let mut seen =
-            std::collections::HashSet::with_capacity(target.len().saturating_add(symbols.len()));
-        seen.extend(target.iter().map(ElfSymbolKey::from));
-        symbols
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        entries
             .iter()
-            .map(|symbol| seen.insert(ElfSymbolKey::from(symbol)))
+            .map(|entry| seen.insert(ElfSymbolKey::from(entry)))
             .collect::<Vec<_>>()
     };
-    for (mut symbol, keep) in symbols.into_iter().zip(accepted) {
-        if !keep {
-            continue;
+    let mut accepted = accepted.into_iter();
+    let mut index = 0;
+    entries.retain_mut(|symbol| {
+        let keep = accepted.next() == Some(true);
+        if keep {
+            index += 1;
+            symbol.index = index;
         }
-        symbol.index = target.len() + 1;
-        target.push(symbol);
-    }
+        keep
+    });
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1497,35 +1559,6 @@ impl<'a> From<&'a ElfSymbol> for ElfSymbolKey<'a> {
             symbol_type: symbol.symbol_type,
             section_index: symbol.section_index,
             name: symbol.name.as_str(),
-        }
-    }
-}
-
-fn append_unique_strings(target: &mut Vec<String>, values: Vec<String>) {
-    if values.is_empty() {
-        return;
-    }
-    if values.len() == 1 {
-        for value in values {
-            if !target.iter().any(|existing| existing == &value) {
-                target.push(value);
-            }
-        }
-        return;
-    }
-
-    let accepted = {
-        let mut seen =
-            std::collections::HashSet::with_capacity(target.len().saturating_add(values.len()));
-        seen.extend(target.iter().map(String::as_str));
-        values
-            .iter()
-            .map(|value| seen.insert(value.as_str()))
-            .collect::<Vec<_>>()
-    };
-    for (value, keep) in values.into_iter().zip(accepted) {
-        if keep {
-            target.push(value);
         }
     }
 }
@@ -2196,6 +2229,7 @@ mod tests {
             &bytes,
             ElfAnalysisOptions {
                 probe_children: false,
+                collect_metadata: true,
                 calculate_import_md5: false,
                 calculate_telfhash: false,
             },
@@ -2233,6 +2267,7 @@ mod tests {
             &bytes,
             ElfAnalysisOptions {
                 probe_children: false,
+                collect_metadata: true,
                 calculate_import_md5: false,
                 calculate_telfhash: false,
             },
@@ -2251,6 +2286,7 @@ mod tests {
             &stripped_dynamic_elf64(),
             ElfAnalysisOptions {
                 probe_children: false,
+                collect_metadata: true,
                 calculate_import_md5: true,
                 calculate_telfhash: true,
             },
@@ -2315,6 +2351,7 @@ mod tests {
             &bytes,
             ElfAnalysisOptions {
                 probe_children: false,
+                collect_metadata: true,
                 calculate_import_md5: true,
                 calculate_telfhash: false,
             },
@@ -2364,6 +2401,7 @@ mod tests {
             &bytes,
             ElfAnalysisOptions {
                 probe_children: false,
+                collect_metadata: true,
                 calculate_import_md5: false,
                 calculate_telfhash: false,
             },
@@ -2403,6 +2441,7 @@ mod tests {
             &bytes,
             ElfAnalysisOptions {
                 probe_children: false,
+                collect_metadata: true,
                 calculate_import_md5: false,
                 calculate_telfhash: false,
             },
@@ -2425,22 +2464,6 @@ mod tests {
     }
 
     #[test]
-    fn append_unique_strings_batches_duplicate_detection() {
-        let mut values = vec!["liba.so".to_owned()];
-        append_unique_strings(
-            &mut values,
-            vec![
-                "liba.so".to_owned(),
-                "libb.so".to_owned(),
-                "libb.so".to_owned(),
-                "libc.so".to_owned(),
-            ],
-        );
-
-        assert_eq!(values, ["liba.so", "libb.so", "libc.so"]);
-    }
-
-    #[test]
     fn normalize_telfhash_symbol_borrows_lowercase_slices() {
         assert!(matches!(
             normalize_telfhash_symbol("_exported@plt"),
@@ -2454,7 +2477,52 @@ mod tests {
     }
 
     #[test]
-    fn append_unique_symbols_deduplicates_by_full_symbol_key() {
+    fn symbol_table_budget_counts_records_across_sources() {
+        let mut bytes = minimal_elf64();
+        bytes.resize(0x300, 0);
+        let input = bytes.as_slice();
+        let mut analysis = ElfAnalysis::default();
+        let header = parse_header(input, &mut analysis).expect("ELF header");
+        let mut budget = ElfTableBudget {
+            symbols: 3,
+            ..ElfTableBudget::default()
+        };
+        let first = parse_symbol_table(
+            input,
+            header,
+            &mut analysis,
+            0x280,
+            2,
+            24,
+            None,
+            "elf_dynamic_symtab",
+            &mut budget,
+        );
+        let second = parse_symbol_table(
+            input,
+            header,
+            &mut analysis,
+            0x280,
+            2,
+            24,
+            None,
+            "elf_symbol_section_1",
+            &mut budget,
+        );
+
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 1);
+        assert_eq!(budget.symbols, 0);
+        assert!(
+            analysis
+                .parse_errors
+                .iter()
+                .any(|error| error == "elf_symbol_section_1_symbols_omitted")
+        );
+    }
+
+    #[test]
+    fn deduplicate_symbols_preserves_first_occurrences() {
         fn symbol(name: &str) -> ElfSymbol {
             ElfSymbol {
                 name: name.to_owned(),
@@ -2467,12 +2535,14 @@ mod tests {
             }
         }
 
-        let mut symbols = Vec::new();
-        append_unique_symbols(
-            &mut symbols,
-            vec![symbol("alpha"), symbol("beta"), symbol("alpha")],
-        );
-        append_unique_symbols(&mut symbols, vec![symbol("beta"), symbol("gamma")]);
+        let mut symbols = vec![
+            symbol("alpha"),
+            symbol("beta"),
+            symbol("alpha"),
+            symbol("beta"),
+            symbol("gamma"),
+        ];
+        deduplicate_symbols(&mut symbols);
 
         assert_eq!(
             symbols
@@ -2491,7 +2561,7 @@ mod tests {
     }
 
     #[test]
-    fn append_unique_dynamic_deduplicates_by_full_entry_key() {
+    fn deduplicate_dynamic_preserves_first_occurrences() {
         fn entry(tag: i64, value: u64, string_value: Option<&str>) -> ElfDynamicEntry {
             ElfDynamicEntry {
                 tag,
@@ -2501,22 +2571,14 @@ mod tests {
             }
         }
 
-        let mut entries = Vec::new();
-        append_unique_dynamic(
-            &mut entries,
-            vec![
-                entry(DT_NEEDED, 1, Some("liba.so")),
-                entry(DT_NEEDED, 1, Some("libb.so")),
-                entry(DT_NEEDED, 1, Some("liba.so")),
-            ],
-        );
-        append_unique_dynamic(
-            &mut entries,
-            vec![
-                entry(DT_NEEDED, 1, Some("libb.so")),
-                entry(DT_RPATH, 2, Some("/tmp")),
-            ],
-        );
+        let mut entries = vec![
+            entry(DT_NEEDED, 1, Some("liba.so")),
+            entry(DT_NEEDED, 1, Some("libb.so")),
+            entry(DT_NEEDED, 1, Some("liba.so")),
+            entry(DT_NEEDED, 1, Some("libb.so")),
+            entry(DT_RPATH, 2, Some("/tmp")),
+        ];
+        deduplicate_dynamic(&mut entries);
 
         assert_eq!(
             entries

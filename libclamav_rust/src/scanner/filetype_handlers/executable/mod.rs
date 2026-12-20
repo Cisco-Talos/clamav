@@ -169,6 +169,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         PeAnalysisOptions {
             import_table_hashes: enabled_import_hashes(dconf_pe, matcher),
             calculate_imphash: collect_metadata,
+            collect_imports: collect_metadata,
             // Section signatures hash only the necessary ranges and algorithms
             // after checking DCONF and matcher sizes in the C scan stage.
             ..PeAnalysisOptions::default()
@@ -347,7 +348,13 @@ pub unsafe fn check_pe_header_at(ctx: *mut cli_ctx, offset: usize) -> cl_error_t
     if !pe::has_dos_magic(bytes) {
         return cl_error_t_CL_EFORMAT;
     }
-    let analysis = pe::analyze_with_options(bytes, PeAnalysisOptions::default());
+    let analysis = pe::analyze_with_options(
+        bytes,
+        PeAnalysisOptions {
+            collect_imports: false,
+            ..PeAnalysisOptions::default()
+        },
+    );
     if analysis.is_pe {
         cl_error_t_CL_SUCCESS
     } else {
@@ -385,6 +392,7 @@ pub unsafe fn populate_pe_target_info(ctx: *mut cli_ctx, exe_info: *mut c_void) 
             section_hashes: pe::PeHashAlgorithmSet::default(),
             import_table_hashes: pe::PeHashAlgorithmSet::default(),
             calculate_imphash: false,
+            collect_imports: false,
         },
     );
     if !analysis.is_pe {
@@ -440,6 +448,7 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
         bytes,
         ElfAnalysisOptions {
             probe_children: true,
+            collect_metadata,
             calculate_import_md5: collect_metadata,
             calculate_telfhash: collect_metadata,
         },
@@ -625,7 +634,7 @@ pub unsafe fn populate_elf_target_info(ctx: *mut cli_ctx, exe_info: *mut c_void)
         return cl_error_t_CL_EFORMAT;
     }
 
-    let analysis = elf::analyze_with_options(bytes, ElfAnalysisOptions::default());
+    let analysis = elf::analyze_target(bytes);
     if !analysis.is_elf {
         return cl_error_t_CL_EFORMAT;
     }
@@ -1644,6 +1653,7 @@ pub unsafe extern "C" fn cli_check_auth_header(
             section_hashes: pe::PeHashAlgorithmSet::default(),
             import_table_hashes: pe::PeHashAlgorithmSet::default(),
             calculate_imphash: false,
+            collect_imports: false,
             calculate_checksum: false,
         },
     );
@@ -2193,6 +2203,7 @@ pub unsafe fn genhash_pe(ctx: *mut cli_ctx, class: u32, hash_type: u32) -> cl_er
                 pe::PeHashAlgorithmSet::default()
             },
             calculate_imphash: false,
+            collect_imports: false,
         },
     );
     if !analysis.is_pe {
