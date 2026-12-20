@@ -79,6 +79,8 @@ int cli_XzDecode(struct CLI_XZ *XZ)
     XZ->next_in += inbytes;
     XZ->avail_out -= outbytes;
     XZ->next_out += outbytes;
+    if (res == SZ_ERROR_MEM)
+        return XZ_RESULT_MEM_ERROR;
     if (XZ->status == CODER_STATUS_FINISHED_WITH_MARK || XzUnpacker_IsStreamWasFinished(&XZ->state))
         return XZ_STREAM_END;
     if (XZ->status == CODER_STATUS_NOT_FINISHED && XZ->avail_out == 0)
