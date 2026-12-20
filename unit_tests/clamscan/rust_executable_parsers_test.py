@@ -648,6 +648,35 @@ class TC(testcase.TestCase):
             output = self.execute_command(command)
             assert output.ec == expected, output.out
 
+    def test_import_signature_requires_readable_dll_descriptors(self):
+        self.step_name('Malformed DLL descriptors cannot match a partial import digest')
+        section = bytearray(0x200)
+        section[0x80:0x89] = b'demo.dll\0'
+        struct.pack_into('<II', section, 0xa0, 0x10b0, 0)
+        section[0xb2:0xb7] = b'Func\0'
+        struct.pack_into('<IIIII', section, 0, 0x10a0, 0, 0, 0x1080, 0x10a0)
+        database = self.path_tmp / 'unreadable-imports.imp'
+        sample = self.path_tmp / 'unreadable-imports.exe'
+        normalized = b'demo.func'
+        digest = hashlib.md5(normalized).hexdigest()
+        database.write_text(f'{digest}:{len(normalized)}:PartialImportFixture\n')
+        command = (
+            '{valgrind} {valgrind_args} {clamscan} --cvdcertsdir={certs} -d {database} {sample}'
+        ).format(
+            valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan, certs=TC.path_source / 'certs',
+            database=database, sample=sample,
+        )
+        for name, thunk, expected in ((0, 0, 1), (0xdead0000, 0x10a0, 0),
+                                      (0x1080, 0xdead0000, 0)):
+            with self.subTest(name=name, thunk=thunk):
+                struct.pack_into('<IIIII', section, 20, thunk, 0, 0, name, thunk)
+                pe = minimal_pe32(section)
+                struct.pack_into('<II', pe, 0x98 + 104, 0x1000, 60)
+                sample.write_bytes(pe)
+                output = self.execute_command(command)
+                assert output.ec == expected, output.out
+
     def test_elf_entrypoint_in_virtual_tail_does_not_match_ep_signature(self):
         self.step_name('ELF EP signatures require a file-backed entrypoint')
         sample = self.path_tmp / 'elf-virtual-tail.elf'

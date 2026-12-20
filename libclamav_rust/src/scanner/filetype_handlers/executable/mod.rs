@@ -24,6 +24,9 @@ use sha2::{Digest, Sha256};
 use crate::{
     ctx,
     fmap::FMap,
+    format_parsers::embedded::{
+        EMBEDDED_CHILD_SIZE_LIMIT_EXCEEDED, EMBEDDED_PROBE_BUDGET_EXHAUSTED,
+    },
     format_parsers::executable::{
         elf::{self, ElfAnalysisOptions},
         macho::{self, MachoAnalysisOptions},
@@ -42,6 +45,7 @@ use crate::{
 /// cbindgen:ignore
 unsafe extern "C" {
     fn cli_report_broken_executable(ctx: *mut cli_ctx, pe: bool) -> cl_error_t;
+    fn emax_reached(ctx: *mut cli_ctx);
     fn cli_checklimits(
         who: *const c_char,
         ctx: *mut cli_ctx,
@@ -252,6 +256,19 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         }
     }
 
+    report_embedded_limits(
+        ctx,
+        analysis
+            .resources
+            .iter()
+            .map(|resource| resource.skip_reason)
+            .chain(
+                analysis
+                    .overlay_children
+                    .iter()
+                    .map(|child| child.skip_reason),
+            ),
+    );
     for child in &analysis.resource_children {
         let ret = scan_parent_range(
             ctx,
@@ -482,6 +499,13 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
         }
     }
 
+    report_embedded_limits(
+        ctx,
+        analysis
+            .extracted_children
+            .iter()
+            .map(|child| child.skip_reason),
+    );
     for child in &analysis.extracted_children {
         if child.status != "extracted" {
             continue;
@@ -520,6 +544,29 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
     }
 
     cl_error_t_CL_SUCCESS
+}
+
+fn report_embedded_limits(
+    ctx: *mut cli_ctx,
+    skip_reasons: impl Iterator<Item = Option<&'static str>>,
+) {
+    let reason = skip_reasons.flatten().find_map(|reason| match reason {
+        EMBEDDED_PROBE_BUDGET_EXHAUSTED => {
+            Some(c"Heuristics.Limits.Exceeded.EmbeddedProbeBudget".to_bytes_with_nul())
+        }
+        EMBEDDED_CHILD_SIZE_LIMIT_EXCEEDED => {
+            Some(c"Heuristics.Limits.Exceeded.EmbeddedChildSize".to_bytes_with_nul())
+        }
+        _ => None,
+    });
+    if let Some(reason) = reason {
+        // Keep scanning reachable children and reject clean-cache entries for
+        // this layer and its ancestors.
+        unsafe {
+            emax_reached(ctx);
+            crate::util::append_potentially_unwanted_if_heur_exceedsmax(ctx, reason);
+        }
+    }
 }
 
 fn enabled_import_hashes(dconf: u32, matcher: *const cli_matcher) -> pe::PeHashAlgorithmSet {

@@ -1044,6 +1044,11 @@ fn parse_imports(
                 .filter(|offset| *offset != 0)
         };
         let thunk_offset = map_thunk(original_first_thunk).or_else(|| map_thunk(first_thunk));
+        if (dll.is_none() || thunk_offset.is_none())
+            && let Some(hasher) = &mut hasher
+        {
+            hasher.imports_omitted = true;
+        }
         let retain = options.collect_imports && descriptor_count <= MAX_RETAINED_IMPORT_DLLS;
         let compute_hash = hasher.is_some();
         if !compute_hash && !retain {
@@ -3052,7 +3057,13 @@ mod tests {
             },
         );
         assert!(analysis.imports[0].name_unresolved);
-        assert!(analysis.import_hashes.is_none());
+        assert_eq!(
+            analysis
+                .import_hashes
+                .as_ref()
+                .and_then(|hashes| hashes.skip_reason),
+            Some("imports_omitted")
+        );
     }
 
     #[test]
