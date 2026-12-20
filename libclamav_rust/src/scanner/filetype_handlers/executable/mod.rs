@@ -1606,7 +1606,6 @@ fn pe_target_info_input(bytes: &[u8], analysis: &pe::PeAnalysis) -> Option<PeTar
     })
 }
 
-const MAX_PE_VERSION_INFO_OFFSETS: usize = 512;
 const CL_GENHASH_PE_CLASS_SECTION: u32 = 0;
 const CL_GENHASH_PE_CLASS_IMPTBL: u32 = 1;
 const CLI_HASH_MD5: u32 = 0;
@@ -2308,12 +2307,11 @@ fn pe_hash_for_type<'a>(
 }
 
 fn pe_version_info_string_offsets(bytes: &[u8], analysis: &pe::PeAnalysis) -> Vec<u32> {
+    // The resource walk is bounded and each version structure has a 16-bit
+    // length. Keep every string key offset within those bounds for VI matching.
     let mut offsets = Vec::new();
     for resource in pe::version_info_resource_ranges(bytes, analysis) {
         parse_version_info_resource(bytes, resource.start, resource.len(), &mut offsets);
-        if offsets.len() >= MAX_PE_VERSION_INFO_OFFSETS {
-            break;
-        }
     }
     offsets
 }
@@ -2382,7 +2380,7 @@ fn parse_string_file_info(
     mut remaining: usize,
     offsets: &mut Vec<u32>,
 ) {
-    while remaining > 6 && offsets.len() < MAX_PE_VERSION_INFO_OFFSETS {
+    while remaining > 6 {
         let Some(table_size) = read_u16_at(bytes, cursor).map(usize::from) else {
             break;
         };
@@ -2403,7 +2401,7 @@ fn parse_string_table(
     mut remaining: usize,
     offsets: &mut Vec<u32>,
 ) {
-    while remaining > 6 && offsets.len() < MAX_PE_VERSION_INFO_OFFSETS {
+    while remaining > 6 {
         let Some(raw_string_size) = read_u16_at(bytes, cursor).map(usize::from) else {
             break;
         };
