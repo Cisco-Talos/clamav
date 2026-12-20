@@ -3211,6 +3211,9 @@ cl_error_t cli_ac_addsig(struct cli_matcher *root, const char *virname, const ch
             cli_warnmsg("cli_ac_addsig: cannot use filter for trie\n");
             MPOOL_FREE(root->mempool, root->filter);
             root->filter = NULL;
+            mpool_ac_free_special(root->mempool, new);
+            MPOOL_FREE(root->mempool, new->pattern);
+            MPOOL_FREE(root->mempool, new);
             return CL_EMALFDB;
         }
 

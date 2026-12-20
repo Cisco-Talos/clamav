@@ -225,6 +225,26 @@ START_TEST(test_ac_logical_pattern_does_not_keep_borrowed_virname)
 }
 END_TEST
 
+/* A pattern the prefilter cannot index (a multi-byte alternation right after
+ * the first byte) is rejected; the rejected pattern must be freed (#1895).
+ * The leak itself shows up under LeakSanitizer in a build without USE_MPOOL. */
+START_TEST(test_ac_addsig_filter_reject_no_leak)
+{
+    struct cli_matcher *root = ctx.engine->root[0];
+    cl_error_t status;
+
+    status = cli_ac_init(root, CLI_DEFAULT_AC_MINDEPTH, CLI_DEFAULT_AC_MAXDEPTH, 1);
+    ck_assert_int_eq(status, CL_SUCCESS);
+    ck_assert_ptr_nonnull(root->filter);
+
+    status = cli_ac_addsig(root, "test", "aa(bbcc|ddee)11223344", 0, 0, 0, 0, 0, 0, 0, 0, "*", NULL, 0);
+    ck_assert_int_eq(status, CL_EMALFDB);
+    /* The prefilter rejected it: the filter is dropped and nothing was added. */
+    ck_assert_ptr_null(root->filter);
+    ck_assert_uint_eq(root->ac_patterns, 0);
+}
+END_TEST
+
 START_TEST(test_ac_scanbuff)
 {
     struct cli_ac_data mdata;
@@ -701,6 +721,7 @@ Suite *test_matchers_suite(void)
     suite_add_tcase(s, tc_matchers);
     tcase_add_checked_fixture(tc_matchers, setup, teardown);
     tcase_add_test(tc_matchers, test_ac_logical_pattern_does_not_keep_borrowed_virname);
+    tcase_add_test(tc_matchers, test_ac_addsig_filter_reject_no_leak);
     tcase_add_test(tc_matchers, test_ac_scanbuff);
     tcase_add_test(tc_matchers, test_ac_repeated_prefix_does_not_shift_to_repeated_window);
     tcase_add_test(tc_matchers, test_ac_scanbuff_ex);
