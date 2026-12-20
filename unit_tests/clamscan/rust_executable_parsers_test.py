@@ -4,6 +4,7 @@
 Run clamscan tests for the Rust executable parser migration.
 """
 
+import gzip
 import os
 import shutil
 import struct
@@ -594,6 +595,35 @@ class TC(testcase.TestCase):
                 '"Name":".shstrtab"',
             ],
         )
+
+    def test_macho_universal_recognizes_non_macho_child_bytes(self):
+        self.step_name('A bounded universal range can contain a recursively scanned gzip member')
+        marker = b'Inert payload inside a universal Mach-O gzip slice'
+        payload = gzip.compress(marker, mtime=0)
+        offset = 0x100
+        fat = bytearray(offset)
+        struct.pack_into('>IIIIIII', fat, 0, 0xcafebabe, 1, 0x01000007, 3, offset, len(payload), 2)
+        fat += payload
+        sample = self.path_tmp / 'universal-gzip.macho'
+        signature = self.path_tmp / 'universal-gzip.ndb'
+        sample.write_bytes(fat)
+        signature.write_text(f'Rust.MachO.Universal.Gzip:0:*:{marker.hex()}\n')
+        command = (
+            '{valgrind} {valgrind_args} {clamscan} --debug '
+            '--cvdcertsdir={certs} -d {signature} {sample}'
+        ).format(
+            valgrind=TC.valgrind,
+            valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan,
+            certs=TC.path_source / 'certs',
+            signature=signature,
+            sample=sample,
+        )
+        output = self.execute_command(command)
+
+        assert output.ec == 1
+        self.verify_output(output.out, expected=['universal-gzip.macho: Rust.MachO.Universal.Gzip.UNOFFICIAL FOUND'])
+        self.verify_output(output.err, expected=['Rust Mach-O parser found 0 files and 1 universal slice children'])
 
     def test_rust_macho_parser_emits_metadata_and_supports_ep_signatures(self):
         self.step_name('Rust Mach-O parser emits metadata and supports EP-relative signatures')

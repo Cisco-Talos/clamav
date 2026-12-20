@@ -611,7 +611,7 @@ pub unsafe fn scan_macho(ctx: *mut cli_ctx, _expected_type: cli_file_t) -> cl_er
             fmap_ptr,
             child.source_offset,
             child.source_size,
-            cli_file_CL_TYPE_MACHO,
+            cli_file_CL_TYPE_ANY,
             Some(&child.filename),
         );
         if ret != cl_error_t_CL_SUCCESS {

@@ -229,7 +229,6 @@ pub(crate) struct MachoSliceChild {
     pub(crate) arch_index: usize,
     pub(crate) source_offset: u64,
     pub(crate) source_size: u64,
-    pub(crate) mime: &'static str,
     pub(crate) status: &'static str,
     pub(crate) skip_reason: Option<&'static str>,
     pub(crate) filename: String,
@@ -479,17 +478,22 @@ fn parse_fat(
             );
             break;
         };
-        let valid = arch.offset >= table_end
-            && checked_range(arch.offset, arch.size, bytes.len())
-                .and_then(|range| bytes.get(range.start..range.end))
-                .and_then(|slice| slice.get(..4))
-                .is_some_and(is_macho_magic);
+        let valid = arch.size != 0
+            && arch.offset >= table_end
+            && arch
+                .offset
+                .checked_add(arch.size)
+                .is_some_and(|end| end <= bytes.len() as u64);
         let mut arch = arch;
         arch.valid = valid;
-        arch.skip_reason = (!valid).then_some("invalid_slice_range_or_magic");
+        arch.skip_reason = (!valid).then_some("invalid_slice_range");
         let child_index = analysis.slice_children.len() + 1;
         if arch.valid {
             let range = arch.offset..arch.offset + arch.size;
+            let is_thin_macho = bytes
+                .get(range.start as usize..range.end as usize)
+                .and_then(|slice| slice.get(..4))
+                .is_some_and(is_macho_magic);
             // Exact duplicate records share the same bytes. Other overlaps
             // keep their recursive scan, but do not reparse overlapping data
             // to retain a second copy of file metadata on the parent.
@@ -507,11 +511,18 @@ fn parse_fat(
                 arch_index: arch.index,
                 source_offset: arch.offset,
                 source_size: arch.size,
-                mime: "application/x-mach-binary",
                 status: "extracted",
                 skip_reason: None,
-                filename: format!("macho-slice-{}.macho", arch.index),
+                filename: format!(
+                    "macho-slice-{}.{}",
+                    arch.index,
+                    if is_thin_macho { "macho" } else { "bin" },
+                ),
             });
+            if !is_thin_macho {
+                analysis.fat_arches.push(arch);
+                continue;
+            }
             if retained_ranges
                 .iter()
                 .any(|previous| range.start < previous.end && previous.start < range.end)
@@ -2048,8 +2059,9 @@ mod tests {
             bytes[20..24].copy_from_slice(&size.to_be_bytes());
             let analysis = analyze(&bytes);
             assert!(analysis.is_universal);
-            assert!(!analysis.fat_arches[0].valid);
-            assert!(analysis.slice_children.is_empty());
+            assert!(analysis.fat_arches[0].valid);
+            assert_eq!(analysis.slice_children.len(), 1);
+            assert_eq!(analysis.slice_children[0].filename, "macho-slice-1.bin");
             assert!(analysis.files.is_empty());
         }
     }
