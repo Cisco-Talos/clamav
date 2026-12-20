@@ -1473,7 +1473,7 @@ cl_error_t index_local_file_headers(
     cl_error_t ret;
 
     uint32_t i               = 0;
-    uint32_t start_offset    = 0;
+    uint64_t start_offset    = 0;
     uint32_t end_offset      = 0;
     size_t total_files_found = 0;
 
@@ -1531,12 +1531,21 @@ cl_error_t index_local_file_headers(
         }
 
         curr_record  = &((*catalogue)[i]);
-        start_offset = curr_record->local_header_offset + curr_record->local_header_size + curr_record->compressed_size;
+        start_offset = (uint64_t)curr_record->local_header_offset + curr_record->local_header_size + curr_record->compressed_size;
         if (i + 1 == *num_records) {
             end_offset = fsize;
         } else {
             next_record = &((*catalogue)[i + 1]);
             end_offset  = next_record->local_header_offset;
+        }
+
+        if (start_offset >= end_offset) {
+            if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+                cli_dbgmsg("cli_unzip: Time limit reached (max: %u)\n", ctx->engine->maxscantime);
+                status = CL_ETIMEOUT;
+                goto done;
+            }
+            continue;
         }
 
         ret = index_local_file_headers_within_bounds(
