@@ -235,6 +235,10 @@ pub(crate) struct PeSection {
     pub(crate) virtual_address: u32,
     pub(crate) raw_size: u32,
     pub(crate) raw_offset: u32,
+    pub(crate) declared_virtual_address: u32,
+    pub(crate) declared_virtual_size: u32,
+    pub(crate) declared_raw_offset: u32,
+    pub(crate) declared_raw_size: u32,
     pub(crate) characteristics: u32,
     pub(crate) start: u64,
     pub(crate) end: u64,
@@ -421,7 +425,7 @@ pub(crate) fn analyze_with_options(bytes: &[u8], options: PeAnalysisOptions) -> 
     }
     let section_hints = PackerSectionHints::from_sections(&analysis.sections);
     analysis.upx_layout_candidate = section_hints.upx_layout;
-    analysis.packers = detect_packers(bytes, section_hints, analysis.entrypoint_offset);
+    analysis.packers = detect_packers(bytes, section_hints, &analysis);
     analysis
 }
 
@@ -434,6 +438,63 @@ pub(crate) fn unpack(
 ) {
     analysis.unpacked_children = unpacker::unpack_pe(bytes, analysis, limit, enabled, on_child);
     promote_successful_structural_upx(analysis);
+}
+
+/// Structural failures historically reported when ClamAV's broken executable
+/// heuristic is active. Optional directory and resource diagnostics are separate.
+pub(crate) fn broken_headers(analysis: &PeAnalysis) -> bool {
+    if analysis.parse_errors.iter().any(|reason| {
+        matches!(
+            reason.as_str(),
+            "pe_header_too_short"
+                | "optional_header_truncated"
+                | "optional_header_too_small"
+                | "section_table_truncated"
+                | "section_count_exceeded"
+        )
+    }) {
+        return true;
+    }
+    if !analysis.is_pe {
+        // DOS and NE objects can reach the MZ scanner without a PE header.
+        return false;
+    }
+    if analysis.sections.is_empty()
+        || (analysis.entrypoint_rva != Some(0) && analysis.entrypoint_offset.is_none())
+    {
+        return true;
+    }
+
+    let section_alignment = analysis.section_alignment.unwrap_or_default();
+    let file_alignment = analysis.file_alignment.unwrap_or_default();
+    let native = analysis.subsystem == Some(1);
+    if section_alignment == 0
+        || (!native
+            && (section_alignment % 0x1000 != 0
+                || file_alignment == 0
+                || file_alignment % 0x200 != 0))
+    {
+        return true;
+    }
+
+    let mut expected_rva = Some(align_up(
+        analysis.size_of_headers.unwrap_or_default(),
+        section_alignment,
+    ));
+    for section in &analysis.sections {
+        if section.declared_virtual_address >> 31 != 0
+            || section.declared_virtual_size >> 31 != 0
+            || (section.raw_size != 0 && section.declared_raw_offset >> 31 != 0)
+            || section.declared_raw_size >> 31 != 0
+            || expected_rva != Some(section.declared_virtual_address)
+        {
+            return true;
+        }
+        expected_rva = section
+            .declared_virtual_address
+            .checked_add(section.virtual_size);
+    }
+    false
 }
 
 fn parse_headers(bytes: &[u8], analysis: &mut PeAnalysis) -> Option<PeHeaders> {
@@ -732,6 +793,10 @@ fn parse_sections(bytes: &[u8], headers: &PeHeaders, analysis: &mut PeAnalysis) 
             raw_size,
             raw_offset,
             characteristics,
+            declared_virtual_address,
+            declared_virtual_size,
+            declared_raw_offset,
+            declared_raw_size,
             start,
             end,
             hash_size: None,
@@ -1575,9 +1640,10 @@ fn rejected_overlay_child(
 fn detect_packers(
     bytes: &[u8],
     section_hints: PackerSectionHints,
-    entrypoint_offset: Option<u64>,
+    analysis: &PeAnalysis,
 ) -> Vec<PePacker> {
-    let entrypoint_marker_bytes = entrypoint_offset
+    let entrypoint_marker_bytes = analysis
+        .entrypoint_offset
         .and_then(|offset| usize::try_from(offset).ok())
         .and_then(|offset| bytes.get(offset..))
         .map(|tail| &tail[..tail.len().min(MAX_PACKER_MARKER_SCAN)])
@@ -1603,11 +1669,18 @@ fn detect_packers(
     if section_hints.aspack || entrypoint_markers.aspack {
         add("aspack", Some("ASPack section or marker".to_owned()));
     }
+    let fsg_layout = unpacker::fsg_layout_candidate(analysis, entrypoint_marker_bytes);
     if section_hints.fsg
         || entrypoint_markers.fsg
         || (section_hints.clamav && entrypoint_markers.papadding)
+        || fsg_layout
     {
-        add("fsg", Some("FSG section or marker".to_owned()));
+        let detail = if fsg_layout {
+            "FSG entrypoint and section layout"
+        } else {
+            "FSG section or marker"
+        };
+        add("fsg", Some(detail.to_owned()));
     }
     if entrypoint_markers.petite || section_hints.petite {
         add("petite", Some("Petite marker".to_owned()));

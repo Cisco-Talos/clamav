@@ -33,6 +33,7 @@ use crate::format_parsers::executable::{
     },
 };
 
+const MAX_CANDIDATE_LENGTHS: usize = 16;
 const MAX_UPX_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
 const UPX_REBUILD_HEADROOM: usize = 8192;
 const PE32_REBUILD_HEADER_SIZE: usize = 0xf8;
@@ -320,7 +321,6 @@ fn packheader_lzma_fallback(
     };
     // A candidate supplies only an output length. Retrying the same
     // compressed bytes with that length cannot produce a different result.
-    const MAX_CANDIDATE_LENGTHS: usize = 16;
     let mut attempted_lengths = Vec::new();
     let mut refused = None;
     for cursor in memchr::memmem::find_iter(file, b"UPX!") {

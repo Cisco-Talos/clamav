@@ -47,59 +47,96 @@ pub(crate) fn unpack_pe(
     let ep_rva = analysis.entrypoint_rva.ok_or("fsg_entrypoint_missing")?;
     let ep = super::pe_entrypoint_sample(bytes, analysis);
 
-    if ep.get(0..2) == Some(&[0x87, 0x25]) {
-        return unpack_200(bytes, image_base, empty, packed, ep, limit);
-    }
-
-    let min_rva = analysis
-        .sections
-        .iter()
-        .map(|section| section.virtual_address)
-        .min()
-        .unwrap_or_default();
-    let size_of_headers = analysis.size_of_headers.unwrap_or_default();
-    if ep.first() == Some(&0xbe)
-        && read_u32_le(ep, 1)
-            .and_then(|value| va_to_rva(value, image_base))
-            .is_some_and(|rva| rva < min_rva)
-    {
-        return unpack_133(
+    match fsg_stub_kind(analysis, packed, image_base, ep_rva, ep) {
+        Some(FsgStub::V200) => unpack_200(bytes, image_base, empty, packed, ep, limit),
+        Some(FsgStub::V133) => unpack_133(
             bytes,
             image_base,
-            size_of_headers,
+            analysis.size_of_headers.unwrap_or_default(),
             empty,
             packed,
             ep_rva,
             ep,
             limit,
-        );
+        ),
+        Some(FsgStub::V131) => unpack_131(
+            bytes,
+            image_base,
+            analysis.size_of_headers.unwrap_or_default(),
+            empty,
+            packed,
+            ep_rva,
+            ep,
+            limit,
+        ),
+        None => Err("fsg_stub_not_recognized"),
     }
+}
 
-    if ep.first() == Some(&0xbb)
-        && ep.get(5) == Some(&0xbf)
+#[derive(Clone, Copy)]
+enum FsgStub {
+    V200,
+    V133,
+    V131,
+}
+
+pub(super) fn layout_candidate(analysis: &PeAnalysis, ep: &[u8]) -> bool {
+    if analysis.is_64bit {
+        return false;
+    }
+    let Some(pair) = find_empty_section_pair(&analysis.sections) else {
+        return false;
+    };
+    let Ok(image_base) = u32::try_from(analysis.image_base.unwrap_or_default()) else {
+        return false;
+    };
+    analysis.entrypoint_rva.is_some_and(|entrypoint| {
+        fsg_stub_kind(
+            analysis,
+            &analysis.sections[pair + 1],
+            image_base,
+            entrypoint,
+            ep,
+        )
+        .is_some()
+    })
+}
+
+fn fsg_stub_kind(
+    analysis: &PeAnalysis,
+    packed: &PeSection,
+    image_base: u32,
+    ep_rva: u32,
+    ep: &[u8],
+) -> Option<FsgStub> {
+    if ep.starts_with(&[0x87, 0x25]) {
+        return Some(FsgStub::V200);
+    }
+    if !matches!(ep.first(), Some(0xbe | 0xbb)) {
+        return None;
+    }
+    let support_rva = va_to_rva(read_u32_le(ep, 1)?, image_base)?;
+    let min_rva = analysis
+        .sections
+        .iter()
+        .map(|section| section.virtual_address)
+        .min()?;
+    if support_rva >= min_rva {
+        return None;
+    }
+    if ep.first() == Some(&0xbe) {
+        return Some(FsgStub::V133);
+    }
+    if ep.get(5) == Some(&0xbf)
         && ep.get(10) == Some(&0xbe)
-        && read_u32_le(ep, 1)
-            .and_then(|value| va_to_rva(value, image_base))
-            .is_some_and(|rva| rva < min_rva)
-        && ep_rva >= packed.virtual_address
         && ep_rva
             .checked_sub(packed.virtual_address)
             .zip(packed.virtual_address.checked_sub(0xe0))
             .is_some_and(|(entry_delta, virtual_slack)| entry_delta > virtual_slack)
     {
-        return unpack_131(
-            bytes,
-            image_base,
-            size_of_headers,
-            empty,
-            packed,
-            ep_rva,
-            ep,
-            limit,
-        );
+        return Some(FsgStub::V131);
     }
-
-    Err("fsg_stub_not_recognized")
+    None
 }
 
 #[expect(
@@ -743,6 +780,39 @@ fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markerless_fsg_stub_requires_an_empty_section_pair() {
+        let mut analysis = PeAnalysis {
+            entrypoint_rva: Some(0x3000),
+            image_base: Some(0x40_0000),
+            sections: vec![
+                PeSection {
+                    virtual_address: 0x1000,
+                    virtual_size: 0x1000,
+                    ..PeSection::default()
+                },
+                PeSection {
+                    virtual_address: 0x2000,
+                    virtual_size: 0x2000,
+                    raw_size: 0x200,
+                    ..PeSection::default()
+                },
+            ],
+            ..PeAnalysis::default()
+        };
+        assert!(layout_candidate(&analysis, &[0x87, 0x25]));
+        let support = 0x40_0200_u32.to_le_bytes();
+        let mut fsg_133 = [0xbe, 0, 0, 0, 0];
+        fsg_133[1..].copy_from_slice(&support);
+        assert!(layout_candidate(&analysis, &fsg_133));
+        let mut fsg_131 = [0xbb, 0, 0, 0, 0, 0xbf, 0, 0, 0, 0, 0xbe];
+        fsg_131[1..5].copy_from_slice(&support);
+        analysis.entrypoint_rva = Some(0x4000);
+        assert!(layout_candidate(&analysis, &fsg_131));
+        analysis.sections[0].raw_size = 1;
+        assert!(!layout_candidate(&analysis, &[0x87, 0x25]));
+    }
 
     #[test]
     fn rejects_overflow_in_the_match_length_adjustment() {

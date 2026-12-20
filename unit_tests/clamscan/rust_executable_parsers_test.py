@@ -316,6 +316,29 @@ class TC(testcase.TestCase):
         self.verify_output(limited.out, expected=['Heuristics.Limits.Exceeded.MaxScanSize FOUND'])
         self.verify_output(limited.err, expected=['executable unpacker: scansize exceeded'])
 
+    def test_rust_executable_parsers_report_configured_broken_headers(self):
+        self.step_name('Rust executable parsers preserve the broken-executable heuristic')
+
+        pe = minimal_pe32(bytearray(0x200))
+        struct.pack_into('<I', pe, 0x98 + 32, 0x400)
+        elf = bytearray(minimal_elf64_with_ep_marker())
+        elf[4] = 3
+        macho = bytearray(minimal_macho64_with_ep_marker())
+        struct.pack_into('<I', macho, 16, 0)
+        command = (
+            f'{TC.valgrind} {TC.valgrind_args} {TC.clamscan} '
+            f'--cvdcertsdir="{TC.path_source / "certs"}" '
+            f'-d "{TC.path_build / "unit_tests" / "input" / "clamav.hdb"}"'
+        )
+        for name, data in [('broken-pe.exe', pe), ('broken-elf', elf), ('broken-macho', macho)]:
+            sample = self.path_tmp / name
+            sample.write_bytes(data)
+            enabled = self.execute_command(f'{command} --alert-broken=yes "{sample}"')
+            assert enabled.ec == 1, (name, enabled.out, enabled.err)
+            self.verify_output(enabled.out, expected=['Heuristics.Broken.Executable FOUND'])
+            disabled = self.execute_command(f'{command} --alert-broken=no "{sample}"')
+            assert disabled.ec == 0, (name, disabled.out, disabled.err)
+
     def test_rust_pe_parser_preserves_pe_allmatch_fixture_parity(self):
         self.step_name('Rust PE parser preserves PE allmatch fixture parity')
 

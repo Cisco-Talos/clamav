@@ -352,6 +352,56 @@ pub(crate) fn unpack(bytes: &[u8], analysis: &mut ElfAnalysis, limit: &super::Un
     analysis.unpacked_children = unpacker::unpack_elf(bytes, analysis, limit);
 }
 
+/// Recognized ELF structural failures covered by the legacy scan heuristic.
+pub(crate) fn broken_headers(bytes: &[u8], analysis: &ElfAnalysis) -> bool {
+    if bytes.len() < 52 {
+        return false;
+    }
+    let (program_entry_size, section_entry_size) = match bytes[4] {
+        ELFCLASS32 => (32_u64, 40_u64),
+        ELFCLASS64 if bytes.len() >= 64 => (56, 64),
+        ELFCLASS64 => return false,
+        _ => return true,
+    };
+    let fits = |offset: u64, count: u16, size: u64| {
+        offset
+            .checked_add(u64::from(count) * size)
+            .is_some_and(|end| end <= bytes.len() as u64)
+    };
+    let program_count = analysis.program_header_count.unwrap_or_default();
+    if program_count > 128 {
+        return true;
+    }
+    if program_count != 0
+        && let Some(entrypoint) = analysis.entrypoint.filter(|entrypoint| *entrypoint != 0)
+    {
+        if analysis.program_header_entry_size.map(u64::from) != Some(program_entry_size)
+            || !analysis
+                .program_header_offset
+                .is_some_and(|offset| fits(offset, program_count, program_entry_size))
+        {
+            return true;
+        }
+        let mapped = analysis.segments.iter().any(|segment| {
+            entrypoint
+                .checked_sub(segment.virtual_address)
+                .is_some_and(|delta| delta < segment.memory_size)
+        });
+        if !mapped {
+            return true;
+        }
+    }
+
+    let section_count = analysis.section_header_count.unwrap_or_default();
+    analysis.section_header_count.is_some()
+        && section_count <= 2048
+        && (analysis.section_header_entry_size.map(u64::from) != Some(section_entry_size)
+            || (section_count != 0
+                && !analysis
+                    .section_header_offset
+                    .is_some_and(|offset| fits(offset, section_count, section_entry_size))))
+}
+
 fn parse_header(bytes: &[u8], analysis: &mut ElfAnalysis) -> Option<ElfHeader> {
     if bytes.len() < 16 || !has_elf_magic(bytes) {
         return None;

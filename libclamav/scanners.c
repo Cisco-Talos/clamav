@@ -4396,6 +4396,45 @@ done:
     return status;
 }
 
+static cl_error_t scan_executable_bytecode_unpacker(cli_ctx *ctx, unsigned int hook)
+{
+    struct cli_bc_ctx *bc_ctx = cli_bytecode_context_alloc();
+    char *tempfile = NULL;
+    int ndesc = -1;
+    cl_error_t ret;
+
+    if (!bc_ctx)
+        return CL_EMEM;
+
+    cli_bytecode_context_setctx(bc_ctx, ctx);
+    ret = cli_bytecode_runhook(ctx, ctx->engine, bc_ctx, hook, ctx->fmap);
+    if (ret == CL_SUCCESS)
+        ndesc = cli_bytecode_context_getresult_file(bc_ctx, &tempfile);
+    cli_bytecode_context_destroy(bc_ctx);
+
+    if (ndesc != -1) {
+        if (tempfile) {
+            lseek(ndesc, 0, SEEK_SET);
+            ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+        }
+        close(ndesc);
+    }
+    if (tempfile) {
+        if (!ctx->engine->keeptmp)
+            (void)cli_unlink(tempfile);
+        free(tempfile);
+    }
+
+    return ret;
+}
+
+cl_error_t cli_report_broken_executable(cli_ctx *ctx, bool pe)
+{
+    if (SCAN_HEURISTIC_BROKEN && (!pe || !ctx->corrupted_input))
+        return cli_append_potentially_unwanted(ctx, "Heuristics.Broken.Executable");
+    return CL_SUCCESS;
+}
+
 /**
  * @brief A unified list of reasons why a scan result inside the magic_scan function
  *        should goto done instead of continuing to parse/scan this layer.
@@ -5452,6 +5491,19 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
                 ctx->corrupted_input         = corrupted_input;
             }
             perf_nested_stop(ctx, PERFT_PE, PERFT_SCAN);
+            break;
+
+        case CL_TYPE_ELF:
+            perf_nested_start(ctx, PERFT_ELF, PERFT_SCAN);
+            ret = scan_executable_bytecode_unpacker(ctx, BC_ELF_UNPACKER);
+            perf_nested_stop(ctx, PERFT_ELF, PERFT_SCAN);
+            break;
+
+        case CL_TYPE_MACHO:
+        case CL_TYPE_MACHO_UNIBIN:
+            perf_nested_start(ctx, PERFT_MACHO, PERFT_SCAN);
+            ret = scan_executable_bytecode_unpacker(ctx, BC_MACHO_UNPACKER);
+            perf_nested_stop(ctx, PERFT_MACHO, PERFT_SCAN);
             break;
 
         case CL_TYPE_AI_MODEL:

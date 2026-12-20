@@ -393,6 +393,22 @@ pub(crate) fn analyze(bytes: &[u8]) -> MachoAnalysis {
     analyze_with_options(bytes, MachoAnalysisOptions::default())
 }
 
+/// Malformed commands and fat slice records covered by the scan heuristic.
+pub(crate) fn broken_headers(analysis: &MachoAnalysis) -> bool {
+    analysis
+        .parse_errors
+        .iter()
+        .any(|reason| reason.starts_with("macho_fat_arch_") && reason.ends_with("_truncated"))
+        || analysis.files.iter().any(|file| {
+            !(1..=1024).contains(&file.command_count)
+                || file.parse_errors.iter().any(|reason| {
+                    (reason.starts_with("macho_load_command_")
+                        && (reason.ends_with("_truncated") || reason.ends_with("_bad_size")))
+                        || reason == "macho_section_records_truncated"
+                })
+        })
+}
+
 fn parse_fat(bytes: &[u8], raw_magic: u32, analysis: &mut MachoAnalysis) {
     let (endian, is_64bit) = match raw_magic {
         FAT_MAGIC => (Endian::Big, false),
@@ -423,10 +439,11 @@ fn parse_fat(bytes: &[u8], raw_magic: u32, analysis: &mut MachoAnalysis) {
             );
             break;
         };
-        let valid = checked_range(arch.offset, arch.size, bytes.len())
-            .and_then(|range| bytes.get(range.start..))
-            .and_then(|slice| slice.get(..4))
-            .is_some_and(is_macho_magic);
+        let valid = arch.offset >= (offset + arch_size) as u64
+            && checked_range(arch.offset, arch.size, bytes.len())
+                .and_then(|range| bytes.get(range.start..range.end))
+                .and_then(|slice| slice.get(..4))
+                .is_some_and(is_macho_magic);
         let mut arch = arch;
         arch.valid = valid;
         arch.skip_reason = (!valid).then_some("invalid_slice_range_or_magic");
@@ -492,6 +509,9 @@ fn parse_thin(bytes: &[u8], base_offset: u64, size: u64, index: usize) -> Option
     let range = checked_range(base_offset, size, bytes.len())?;
     let slice = &bytes[range.start..range.end];
     let header = thin_header(slice)?;
+    if slice.len() < header.header_size {
+        return None;
+    }
     let endian = header.endian;
     let cpu_type = endian.read_i32(slice, 4)?;
     let cpu_subtype = endian.read_i32(slice, 8)?;
@@ -529,7 +549,7 @@ fn parse_thin(bytes: &[u8], base_offset: u64, size: u64, index: usize) -> Option
 }
 
 fn thin_header(bytes: &[u8]) -> Option<ThinHeader> {
-    let raw = u32::from_be_bytes([*bytes.first()?, bytes[1], bytes[2], bytes[3]]);
+    let raw = u32::from_be_bytes(*bytes.first_chunk()?);
     match raw {
         MH_MAGIC => Some(ThinHeader {
             magic: raw,
@@ -1752,6 +1772,23 @@ mod tests {
         bytes[exportoff as usize..exportoff as usize + export_trie.len()]
             .copy_from_slice(&export_trie);
         bytes
+    }
+
+    #[test]
+    fn universal_slice_cannot_borrow_magic_beyond_its_declared_end() {
+        let mut bytes = vec![0_u8; 0x40];
+        bytes[..4].copy_from_slice(&FAT_MAGIC.to_be_bytes());
+        bytes[4..8].copy_from_slice(&1_u32.to_be_bytes());
+        bytes[16..20].copy_from_slice(&0x20_u32.to_be_bytes());
+        bytes[0x20..0x24].copy_from_slice(&MH_MAGIC_64.to_be_bytes());
+        for size in 1_u32..=3 {
+            bytes[20..24].copy_from_slice(&size.to_be_bytes());
+            let analysis = analyze(&bytes);
+            assert!(analysis.is_universal);
+            assert!(!analysis.fat_arches[0].valid);
+            assert!(analysis.slice_children.is_empty());
+            assert!(analysis.files.is_empty());
+        }
     }
 
     #[test]

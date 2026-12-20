@@ -719,6 +719,7 @@ mod tests {
             md5: None,
             sha1: None,
             sha256: None,
+            ..PeSection::default()
         }];
 
         assert_eq!(

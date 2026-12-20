@@ -41,6 +41,7 @@ use crate::{
 #[allow(unused_doc_comments)]
 /// cbindgen:ignore
 unsafe extern "C" {
+    fn cli_report_broken_executable(ctx: *mut cli_ctx, pe: bool) -> cl_error_t;
     fn cli_checklimits(
         who: *const c_char,
         ctx: *mut cli_ctx,
@@ -176,6 +177,12 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         analysis.overlay_children.len()
     );
     add_pe_metadata(ctx, &analysis);
+    if pe::broken_headers(&analysis) {
+        let result = unsafe { cli_report_broken_executable(ctx, true) };
+        if result != cl_error_t_CL_SUCCESS {
+            return result;
+        }
+    }
 
     if let Some((pedata, sections)) = pe_clamav_services_input(&analysis) {
         let import_md5 = cstring_opt(
@@ -268,6 +275,8 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
                 return false;
             }
             if let Some(bytes) = child.bytes.take() {
+                let previous_corrupted_input = unsafe { (*ctx).corrupted_input };
+                unsafe { (*ctx).corrupted_input = 2 };
                 scan_result = unsafe {
                     scan_generated_bytes(
                         ctx,
@@ -275,6 +284,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
                         Some(&format!("{}-unpacked-{}.exe", child.packer, child.index)),
                     )
                 };
+                unsafe { (*ctx).corrupted_input = previous_corrupted_input };
             }
             scan_result == cl_error_t_CL_SUCCESS
         },
@@ -421,6 +431,12 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
         analysis.extracted_children.len()
     );
     add_elf_metadata(ctx, &analysis);
+    if elf::broken_headers(bytes, &analysis) {
+        let result = unsafe { cli_report_broken_executable(ctx, false) };
+        if result != cl_error_t_CL_SUCCESS {
+            return result;
+        }
+    }
 
     for child in &analysis.extracted_children {
         let ret = scan_parent_range(
@@ -529,6 +545,12 @@ pub unsafe fn scan_macho(ctx: *mut cli_ctx, _expected_type: cli_file_t) -> cl_er
         analysis.slice_children.len()
     );
     add_macho_metadata(ctx, &analysis);
+    if macho::broken_headers(&analysis) {
+        let result = unsafe { cli_report_broken_executable(ctx, false) };
+        if result != cl_error_t_CL_SUCCESS {
+            return result;
+        }
+    }
 
     for child in &analysis.slice_children {
         let ret = scan_parent_range(
@@ -1439,10 +1461,10 @@ fn pe_target_sections(analysis: &pe::PeAnalysis) -> Vec<CliExeSection> {
             raw: section.raw_offset,
             rsz: section.raw_size,
             chr: section.characteristics,
-            urva: section.virtual_address,
-            uvsz: section.virtual_size,
-            uraw: section.raw_offset,
-            ursz: section.raw_size,
+            urva: section.declared_virtual_address,
+            uvsz: section.declared_virtual_size,
+            uraw: section.declared_raw_offset,
+            ursz: section.declared_raw_size,
         })
         .collect()
 }

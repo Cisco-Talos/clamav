@@ -53,6 +53,10 @@ mod yc;
 type PeUnpackFn =
     fn(&[u8], &PeAnalysis, &UnpackLimit<'_>) -> Result<UnpackedArtifact, &'static str>;
 
+const OTHER_PE_PACKERS: [&str; 9] = [
+    "fsg", "mew", "upack", "petite", "pespin", "yc", "wwpack", "aspack", "nspack",
+];
+
 const MAX_PE_ENTRYPOINT_SAMPLE: usize = 4096;
 
 const MAX_LZMA_DECODER_MEMORY_KIB: u32 = 64 * 1024;
@@ -126,14 +130,24 @@ pub(super) fn unpack_pe(
             return children;
         }
     }
-    if analysis.upx_layout_candidate
-        && enabled("upx")
-        && !analysis.packers.iter().any(|packer| packer.name == "upx")
-        && let Ok(artifact) = upx::unpack_pe(bytes, analysis, limit)
-    {
-        let mut child = unpacked_child_from_artifact(children.len() + 1, "upx", artifact);
-        on_child(&mut child);
+    let structural = OTHER_PE_PACKERS
+        .into_iter()
+        .chain(analysis.upx_layout_candidate.then_some("upx"));
+    for name in structural {
+        if !enabled(name) || analysis.packers.iter().any(|packer| packer.name == name) {
+            continue;
+        }
+        let Some(artifact) =
+            pe_unpacker(name).and_then(|unpack| unpack(bytes, analysis, limit).ok())
+        else {
+            continue;
+        };
+        let mut child = unpacked_child_from_artifact(children.len() + 1, name, artifact);
+        let keep_going = on_child(&mut child);
         children.push(child);
+        if !keep_going {
+            break;
+        }
     }
     children
 }
@@ -179,6 +193,10 @@ pub(super) fn unpack_elf(
             )
         })
         .collect()
+}
+
+pub(super) fn fsg_layout_candidate(analysis: &PeAnalysis, entrypoint: &[u8]) -> bool {
+    fsg::layout_candidate(analysis, entrypoint)
 }
 
 fn pe_unpacker(name: &str) -> Option<PeUnpackFn> {
