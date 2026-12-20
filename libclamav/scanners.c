@@ -1375,7 +1375,7 @@ static cl_error_t cli_scanxz(cli_ctx *ctx)
         rc = cli_XzDecode(&strm);
         if (XZ_RESULT_OK != rc && XZ_STREAM_END != rc) {
             cli_dbgmsg("cli_scanxz: decompress error: %d\n", rc);
-            ret = CL_EMEM;
+            ret = (rc == XZ_RESULT_MEM_ERROR) ? CL_EMEM : CL_EFORMAT;
             goto xz_exit;
         }
         // cli_dbgmsg("cli_scanxz: xz decompressed %li of %li available bytes\n",

@@ -50,6 +50,25 @@ class TC(testcase.TestCase):
         ]
         self.verify_output(output.out, expected=expected_results)
 
+    def test_corrupt_xz_is_not_a_memory_error(self):
+        self.step_name('Test that a corrupt XZ stream does not abort the scan')
+
+        marker = b'CLAMAV-CORRUPT-XZ-REGRESSION-MARKER'
+        path_db = TC.path_tmp / 'corrupt_xz.ndb'
+        path_db.write_text('Test.CorruptXz.Marker:0:*:{}\n'.format(marker.hex()))
+        testfile = TC.path_tmp / 'corrupt.xz'
+        testfile.write_bytes(b'\xfd7zXZ\x00\x00\x0a' + marker)
+
+        command = '{valgrind} {valgrind_args} {clamscan} --no-summary -d {path_db} {testfile}'.format(
+            valgrind=TC.valgrind, valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan, path_db=path_db, testfile=testfile,
+        )
+        output = self.execute_command(command)
+
+        assert output.ec == 1
+        self.verify_output(output.out, expected=['corrupt.xz: Test.CorruptXz.Marker.UNOFFICIAL FOUND'])
+        self.verify_output(output.out, unexpected=["Can't allocate memory"])
+
     def test_weak_indicator_icon(self):
         self.step_name('Test icon (.ldb + .idb) weak indicator matching signatures')
 
