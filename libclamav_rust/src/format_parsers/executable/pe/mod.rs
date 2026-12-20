@@ -125,6 +125,7 @@ pub(crate) struct PeAnalysisOptions {
     pub(crate) import_table_hashes: PeHashAlgorithmSet,
     pub(crate) calculate_imphash: bool,
     pub(crate) collect_imports: bool,
+    pub(crate) remove_missing_sections: bool,
 }
 
 impl Default for PeAnalysisOptions {
@@ -136,6 +137,7 @@ impl Default for PeAnalysisOptions {
             import_table_hashes: PeHashAlgorithmSet::default(),
             calculate_imphash: false,
             collect_imports: true,
+            remove_missing_sections: false,
         }
     }
 }
@@ -412,7 +414,12 @@ pub(crate) fn analyze_with_options(bytes: &[u8], options: PeAnalysisOptions) -> 
     let Some(headers) = parse_headers(bytes, &mut analysis) else {
         return analysis;
     };
-    parse_sections(bytes, &headers, &mut analysis);
+    parse_sections(
+        bytes,
+        &headers,
+        &mut analysis,
+        options.remove_missing_sections,
+    );
     calculate_pe_section_hashes(bytes, &mut analysis.sections, options.section_hashes);
     analysis.entrypoint_offset =
         rva_to_file_offset(headers.entrypoint_rva, &analysis.sections, bytes.len());
@@ -717,7 +724,12 @@ pub(crate) fn has_dos_magic(bytes: &[u8]) -> bool {
     bytes.get(..2) == Some(b"MZ")
 }
 
-fn parse_sections(bytes: &[u8], headers: &PeHeaders, analysis: &mut PeAnalysis) {
+fn parse_sections(
+    bytes: &[u8],
+    headers: &PeHeaders,
+    analysis: &mut PeAnalysis,
+    remove_missing: bool,
+) {
     let count = cmp::min(headers.section_count, MAX_SECTIONS);
     let record_offset = |index| table_record_offset(headers.section_table_offset, 40, index);
     let declared_alignment = analysis.file_alignment.unwrap_or_default();
@@ -733,7 +745,10 @@ fn parse_sections(bytes: &[u8], headers: &PeHeaders, analysis: &mut PeAnalysis) 
             };
             let raw_size = read_u32_le(record, 16).unwrap_or_default();
             let raw_offset = read_u32_le(record, 20).unwrap_or_default();
-            raw_size != 0 && raw_offset % declared_alignment != 0 && raw_offset % 0x200 == 0
+            raw_size != 0
+                && u64::from(raw_offset) < bytes.len() as u64
+                && raw_offset % declared_alignment != 0
+                && raw_offset % 0x200 == 0
         }) {
         0x200
     } else {
@@ -793,6 +808,12 @@ fn parse_sections(bytes: &[u8], headers: &PeHeaders, analysis: &mut PeAnalysis) 
                 .is_none_or(|end| end > bytes.len() as u64)
         {
             push_error(&mut analysis.parse_errors, "section_raw_data_truncated");
+        }
+        // A section declaring bytes beyond EOF cannot participate in the
+        // scan-time layout. An actual virtual-only section still can.
+        if remove_missing && declared_raw_size != 0 && raw_size == 0 {
+            push_error(&mut analysis.parse_errors, "section_raw_data_missing");
+            continue;
         }
         analysis.sections.push(PeSection {
             index: section_index + 1,

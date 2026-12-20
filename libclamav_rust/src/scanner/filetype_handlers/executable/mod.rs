@@ -170,6 +170,7 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
             import_table_hashes: enabled_import_hashes(dconf_pe, matcher),
             calculate_imphash: collect_metadata,
             collect_imports: collect_metadata,
+            remove_missing_sections: true,
             // Section signatures hash only the necessary ranges and algorithms
             // after checking DCONF and matcher sizes in the C scan stage.
             ..PeAnalysisOptions::default()
@@ -187,6 +188,15 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         if result != cl_error_t_CL_SUCCESS {
             return result;
         }
+    }
+
+    if analysis.sections.is_empty()
+        && analysis
+            .parse_errors
+            .iter()
+            .any(|reason| reason == "section_raw_data_missing")
+    {
+        return cl_error_t_CL_EFORMAT;
     }
 
     let clamav_services = pe_clamav_services_input(&analysis);
@@ -352,6 +362,7 @@ pub unsafe fn check_pe_header_at(ctx: *mut cli_ctx, offset: usize) -> cl_error_t
         bytes,
         PeAnalysisOptions {
             collect_imports: false,
+            remove_missing_sections: false,
             ..PeAnalysisOptions::default()
         },
     );
@@ -393,6 +404,7 @@ pub unsafe fn populate_pe_target_info(ctx: *mut cli_ctx, exe_info: *mut c_void) 
             import_table_hashes: pe::PeHashAlgorithmSet::default(),
             calculate_imphash: false,
             collect_imports: false,
+            remove_missing_sections: false,
         },
     );
     if !analysis.is_pe {
@@ -1661,6 +1673,7 @@ pub unsafe extern "C" fn cli_check_auth_header(
             import_table_hashes: pe::PeHashAlgorithmSet::default(),
             calculate_imphash: false,
             collect_imports: false,
+            remove_missing_sections: false,
             calculate_checksum: false,
         },
     );
@@ -2211,6 +2224,7 @@ pub unsafe fn genhash_pe(ctx: *mut cli_ctx, class: u32, hash_type: u32) -> cl_er
             },
             calculate_imphash: false,
             collect_imports: false,
+            remove_missing_sections: false,
         },
     );
     if !analysis.is_pe {

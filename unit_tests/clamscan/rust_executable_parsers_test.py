@@ -209,6 +209,44 @@ class TC(testcase.TestCase):
             ],
         )
 
+    def test_pe_unpacking_ignores_a_section_entirely_past_eof(self):
+        self.step_name('An absent final section does not suppress WWPack extraction')
+        fixture = TC.path_build / 'unit_tests' / 'input' / 'clamav_hdb_scanfiles' / 'clam-wwpack.exe'
+        data = bytearray(fixture.read_bytes())
+        pe_offset = int.from_bytes(data[0x3c:0x40], 'little')
+        section_count = int.from_bytes(data[pe_offset + 6:pe_offset + 8], 'little')
+        optional_size = int.from_bytes(data[pe_offset + 20:pe_offset + 22], 'little')
+        extra_section = pe_offset + 24 + optional_size + section_count * 40
+        assert not any(data[extra_section:extra_section + 40])
+        last_rva = int.from_bytes(data[extra_section - 28:extra_section - 24], 'little')
+        data[pe_offset + 6:pe_offset + 8] = (section_count + 1).to_bytes(2, 'little')
+        data[extra_section:extra_section + 8] = b'.missing'
+        data[extra_section + 8:extra_section + 12] = (0x1000).to_bytes(4, 'little')
+        data[extra_section + 12:extra_section + 16] = (last_rva + 0x1000).to_bytes(4, 'little')
+        data[extra_section + 16:extra_section + 20] = (0x200).to_bytes(4, 'little')
+        beyond_eof = ((len(data) + 0x1ff) // 0x200 + 1) * 0x200
+        data[extra_section + 20:extra_section + 24] = beyond_eof.to_bytes(4, 'little')
+
+        tempdir = self.path_tmp / 'TD'
+        tempdir.mkdir()
+        sample = tempdir / 'wwpack-missing-section.exe'
+        sample.write_bytes(data)
+        command = (
+            '{valgrind} {valgrind_args} {clamscan} '
+            '--cvdcertsdir={certs} -d {path_db} {sample}'
+        ).format(
+            valgrind=TC.valgrind,
+            valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan,
+            certs=TC.path_source / 'certs',
+            path_db=TC.path_build / 'unit_tests' / 'input' / 'clamav.hdb',
+            sample=sample,
+        )
+        output = self.execute_command(command)
+
+        assert output.ec == 1
+        self.verify_output(output.out, expected=['wwpack-missing-section.exe: ClamAV-Test-File.UNOFFICIAL FOUND'])
+
     def test_rust_pe_parser_detects_packed_fixture_and_emits_metadata(self):
         self.step_name('Rust PE parser scans UPX child and emits ClamAV PE metadata')
 
