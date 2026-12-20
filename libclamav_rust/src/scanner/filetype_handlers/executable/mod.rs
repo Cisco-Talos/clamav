@@ -721,12 +721,15 @@ pub unsafe fn populate_macho_target_info(ctx: *mut cli_ctx, exe_info: *mut c_voi
     let Some(section_count) = u16::try_from(sections.len()).ok() else {
         return cl_error_t_CL_EFORMAT;
     };
+    let Some(ep) = macho_entry_file_offset(file) else {
+        return cl_error_t_CL_EFORMAT;
+    };
     let Some(section_ptr) = allocate_target_sections(&sections) else {
         return cl_error_t_CL_EMEM;
     };
 
     info.sections = section_ptr;
-    info.ep = macho_entry_file_offset(file).unwrap_or(0);
+    info.ep = ep;
     info.nsections = section_count;
 
     cl_error_t_CL_SUCCESS
@@ -1564,6 +1567,7 @@ struct PeTargetInfoInput {
 }
 
 fn pe_target_info_input(bytes: &[u8], analysis: &pe::PeAnalysis) -> Option<PeTargetInfoInput> {
+    let ep = u32::try_from(analysis.entrypoint_offset?).ok()?;
     let sections = pe_target_sections(analysis, bytes.len());
     let mut dirs = [CliPeImageDataDir::default(); 16];
     for directory in &analysis.data_directories {
@@ -1593,7 +1597,7 @@ fn pe_target_info_input(bytes: &[u8], analysis: &pe::PeAnalysis) -> Option<PeTar
     };
     Some(PeTargetInfoInput {
         sections,
-        ep: u32::try_from(analysis.entrypoint_offset.unwrap_or_default()).ok()?,
+        ep,
         res_addr,
         hdr_size: analysis.rva_header_size(),
         vep: analysis.entrypoint_rva.unwrap_or_default(),
@@ -2536,7 +2540,11 @@ fn macho_section_alignment(align_exponent: u32) -> Option<u64> {
 }
 
 fn macho_entry_file_offset(file: &macho::MachoFile) -> Option<u32> {
-    let entrypoint = file.entrypoint?;
+    // Legacy target info treats an absent or zero entry point as offset zero.
+    let entrypoint = file.entrypoint.unwrap_or_default();
+    if entrypoint == 0 {
+        return Some(0);
+    }
     // LC_MAIN reports a file offset. LC_THREAD and LC_UNIXTHREAD report a
     // virtual address and must map into a file-backed section.
     if !file.thread_entrypoint {
@@ -2643,6 +2651,7 @@ mod tests {
         let analysis = pe::PeAnalysis {
             machine: Some(0x14c),
             optional_header_magic: Some(0x10b),
+            entrypoint_offset: Some(0),
             sections: vec![
                 pe::PeSection {
                     raw_offset: 0x400,
@@ -2678,6 +2687,7 @@ mod tests {
                 machine: Some(if is_64bit { 0x8664 } else { 0x14c }),
                 optional_header_magic: Some(if is_64bit { 0x20b } else { 0x10b }),
                 size_of_headers: Some(0x200),
+                entrypoint_offset: Some(0),
                 section_alignment: Some(0x1000),
                 ..pe::PeAnalysis::default()
             };
@@ -2686,6 +2696,7 @@ mod tests {
             let target = pe_target_info_input(&[], &analysis).expect("PE target info");
             assert_eq!(hook.hdr_size, 0x1000);
             assert_eq!(target.hdr_size, 0x1000);
+            assert_eq!(target.ep, 0);
             let declared_size = if is_64bit {
                 hook.opt64.size_of_headers
             } else {

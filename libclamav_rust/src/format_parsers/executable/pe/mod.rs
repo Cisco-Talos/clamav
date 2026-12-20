@@ -444,10 +444,13 @@ pub(crate) fn analyze_with_options(bytes: &[u8], options: PeAnalysisOptions) -> 
         options.remove_missing_sections,
     );
     calculate_pe_section_hashes(bytes, &mut analysis.sections, options.section_hashes);
-    analysis.entrypoint_offset =
-        PeRvaMapper::new(&analysis.sections, analysis.rva_header_size(), bytes.len())
-            .offset(headers.entrypoint_rva)
-            .map(|offset| offset as u64);
+    analysis.entrypoint_offset = file_offset_for_rva(
+        headers.entrypoint_rva,
+        &analysis.sections,
+        analysis.rva_header_size(),
+        bytes.len(),
+    )
+    .map(|offset| offset as u64);
     parse_data_directory_payloads(bytes, &headers, &mut analysis, options);
     analysis.overlay = compute_overlay(bytes, analysis.size_of_headers, &analysis.sections);
     if options.probe_embedded_children {
@@ -3555,6 +3558,17 @@ mod tests {
             let hashes = analysis.import_hashes.expect("mapped imports");
             assert_eq!(hashes.imphash.as_deref(), Some(expected.as_str()));
         }
+    }
+
+    #[test]
+    fn entrypoint_does_not_map_unowned_file_bytes_from_an_rva_gap() {
+        let mut bytes = minimal_pe();
+        bytes.resize(0x3000, 0);
+        let optional = 0x98;
+        bytes[optional + 16..optional + 20].copy_from_slice(&0x2800u32.to_le_bytes());
+        let analysis = analyze(&bytes);
+        assert_eq!(analysis.entrypoint_rva, Some(0x2800));
+        assert_eq!(analysis.entrypoint_offset, None);
     }
 
     #[test]

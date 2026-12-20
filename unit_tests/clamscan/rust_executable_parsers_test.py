@@ -613,6 +613,52 @@ class TC(testcase.TestCase):
             ],
         )
 
+    def test_relative_signatures_require_mapped_entrypoints(self):
+        self.step_name('Unmapped executable entrypoints do not match EP-relative signatures')
+        database = self.path_tmp / 'entrypoint.ldb'
+        marker = b'TestMarkerAtRelativeEntrypoint'
+        database.write_text(
+            f'Rust.PE.RealEP;Engine:52-255,Target:1;0;EP+80:{marker.hex()}\n'
+            f'Rust.MachO.RealEP;Engine:52-255,Target:9;0;EP+256:{marker.hex()}\n'
+        )
+
+        for extension, entrypoint, expected in (
+            ('exe', 0, 1),
+            ('exe', 0x1300, 0),
+            ('exe', 0x2800, 0),
+            ('macho', 0, 1),
+            ('macho', 0x11000, 0),
+        ):
+            with self.subTest(extension=extension, entrypoint=entrypoint):
+                if extension == 'exe':
+                    data = minimal_pe32(bytes(0x200))
+                    struct.pack_into('<I', data, 0x98 + 16, entrypoint)
+                    data[0x50:0x50 + len(marker)] = marker
+                    if entrypoint == 0x2800:
+                        data.extend(bytes(0x3000 - len(data)))
+                        start = entrypoint + 80
+                        data[start:start + len(marker)] = marker
+                else:
+                    data = bytearray(minimal_macho64_with_ep_marker())
+                    struct.pack_into('<Q', data, 32 + 152 + 8, entrypoint)
+                    data[0x100:0x100 + len(marker)] = marker
+
+                sample = self.path_tmp / f'entrypoint-{entrypoint:x}.{extension}'
+                sample.write_bytes(data)
+                command = (
+                    '{valgrind} {valgrind_args} {clamscan} --alert-broken=no '
+                    '--cvdcertsdir={certs} -d {database} {sample}'
+                ).format(
+                    valgrind=TC.valgrind,
+                    valgrind_args=TC.valgrind_args,
+                    clamscan=TC.clamscan,
+                    certs=TC.path_source / 'certs',
+                    database=database,
+                    sample=sample,
+                )
+                output = self.execute_command(command)
+                assert output.ec == expected, output.out
+
     def test_pe_and_elf_scan_only_extracted_children(self):
         self.step_name('Rejected embedded ranges remain diagnostic records in PE and ELF scans')
         database = self.path_tmp / 'embedded-child.ndb'
