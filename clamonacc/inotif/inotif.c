@@ -72,6 +72,7 @@ static int onas_ddd_watch(const char *pathname, int fan_fd, uint64_t fan_mask, i
 static int onas_ddd_watch_hierarchy(const char *pathname, size_t len, int fd, uint64_t mask, uint32_t type);
 static int onas_ddd_unwatch(const char *pathname, int fan_fd, int in_fd);
 static int onas_ddd_unwatch_hierarchy(const char *pathname, size_t len, int fd, uint32_t type);
+static cl_error_t onas_ddd_exclude_regex(const char *pattern);
 
 static void onas_ddd_handle_in_moved_to(struct onas_context *ctx, const char *path, const char *child_path, const struct inotify_event *event, int wd, uint64_t in_mask);
 static void onas_ddd_handle_in_create(struct onas_context *ctx, const char *path, const char *child_path, const struct inotify_event *event, int wd, uint64_t in_mask);
@@ -352,6 +353,82 @@ static int onas_ddd_unwatch_hierarchy(const char *pathname, size_t len, int fd, 
     return CL_SUCCESS;
 }
 
+/**
+ * @brief Removes every directory whose path matches an OnAccessExcludePath pattern from the DDD
+ * hash table, together with everything under it.
+ *
+ * The matching paths are collected first and removed afterwards: removing a hierarchy frees table
+ * elements, which can include the element the search would read next. A collected path that is no
+ * longer in the table was under an earlier match and was removed with it.
+ *
+ * @param pattern   the OnAccessExcludePath value, a POSIX extended regular expression
+ * @return cl_error_t CL_SUCCESS, or an error if a matching directory could not be removed
+ */
+static cl_error_t onas_ddd_exclude_regex(const char *pattern)
+{
+    cl_error_t status       = CL_SUCCESS;
+    char **matches          = NULL;
+    char **tmp              = NULL;
+    size_t nmatches         = 0;
+    size_t len              = 0;
+    size_t i                = 0;
+    struct onas_bucket *ob  = NULL;
+    struct onas_element *oe = NULL;
+
+    /* match_regex() returns 2 when the pattern does not compile, which must not count as a match. */
+    if (2 == match_regex("/", pattern)) {
+        logg(LOGG_ERROR, "ClamInotif: OnAccessExcludePath '%s' is not a valid regular expression, ignoring it\n", pattern);
+        return CL_SUCCESS;
+    }
+
+    for (ob = ddd_ht->head; ob != NULL; ob = ob->next) {
+        for (oe = ob->head; oe != NULL; oe = oe->next) {
+            if (1 != match_regex(oe->key, pattern)) {
+                continue;
+            }
+
+            tmp = cli_safer_realloc(matches, (nmatches + 1) * sizeof(char *));
+            if (NULL == tmp) {
+                status = CL_EMEM;
+                goto done;
+            }
+            matches = tmp;
+
+            matches[nmatches] = cli_safer_strdup(oe->key);
+            if (NULL == matches[nmatches]) {
+                status = CL_EMEM;
+                goto done;
+            }
+            nmatches++;
+        }
+    }
+
+    for (i = 0; i < nmatches; i++) {
+        len = strlen(matches[i]);
+
+        if (CL_SUCCESS != onas_ht_get(ddd_ht, matches[i], len, NULL)) {
+            /* Already removed with a matching directory above it. */
+            continue;
+        }
+
+        if (onas_ht_rm_hierarchy(ddd_ht, matches[i], len, 0)) {
+            logg(LOGG_ERROR, "ClamInotif: can't exclude '%s'\n", matches[i]);
+            status = CL_ERROR;
+            goto done;
+        }
+
+        logg(LOGG_INFO, "ClamInotif: excluding '%s' (and all sub-directories)\n", matches[i]);
+    }
+
+done:
+    for (i = 0; i < nmatches; i++) {
+        free(matches[i]);
+    }
+    free(matches);
+
+    return status;
+}
+
 cl_error_t onas_enable_inotif_ddd(struct onas_context **ctx)
 {
 
@@ -531,27 +608,8 @@ void *onas_ddd_th(void *arg)
     /* Remove provided paths recursively. */
     if ((pt = optget(ctx->clamdopts, "OnAccessExcludePath"))->enabled) {
         while (pt) {
-            struct onas_bucket *ob = ddd_ht->head;
-            /* Iterate through the activated buckets to find matched paths */
-            while (ob != NULL) {
-                struct onas_element *oe = ob->head;
-                while (oe != NULL) {
-                    if (match_regex(oe->key, pt->strarg)) {
-                        if (onas_ht_get(ddd_ht, oe->key, oe->klen, NULL) == CL_SUCCESS) {
-                            char *oe_key = cli_safer_strdup(oe->key);
-                            if (onas_ht_rm_hierarchy(ddd_ht, oe->key, oe->klen, 0)) {
-                                logg(LOGG_ERROR, "ClamInotif: can't exclude '%s'\n", oe_key);
-                                free(oe_key);
-                                return NULL;
-                            } else {
-                                logg(LOGG_INFO, "ClamInotif: excluding '%s' (and all sub-directories)\n", oe_key);
-                                free(oe_key);
-                            }
-                        }
-                    }
-                    oe = oe->next;
-                }
-                ob = ob->next;
+            if (CL_SUCCESS != onas_ddd_exclude_regex(pt->strarg)) {
+                return NULL;
             }
             pt = (struct optstruct *)pt->nextarg;
         }
