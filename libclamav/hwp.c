@@ -482,6 +482,14 @@ struct hwp3_docsummary_entry {
 
 #define HWP3_FIELD_LENGTH 512
 
+/* Additional information block #1 sizes and offsets. */
+#define HWP3_IMAGE_INFO_SIZE 32             /* 16-byte name + 16-byte image format. */
+#define HWP3_BACKGROUND_IMAGE_INFO_SIZE 324 /* Fixed background-image fields before the image bytes. */
+#define HWP3_INFO_BLOCK_HEADER_SIZE 8
+#define HWP3_HYPERTEXT_RECORD_SIZE 617
+#define HWP3_HYPERTEXT_MACRO_OFFSET 288
+#define HWP3_HYPERTEXT_MACRO_SIZE 325
+
 #define PI_PPFS 0    /* offset 0 (1 byte)  - prior paragraph format style */
 #define PI_NCHARS 1  /* offset 1 (2 bytes) - character count */
 #define PI_NLINES 3  /* offset 3 (2 bytes) - line count */
@@ -1498,15 +1506,65 @@ static inline cl_error_t parsehwp3_paragraph(cli_ctx *ctx, fmap_t *map, int p, u
     return CL_SUCCESS;
 }
 
-static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t *offset, int *last)
+static bool hwp3_parse_error_is_recoverable(cl_error_t ret)
+{
+    /* Do not hide resource-limit, allocation, callback, or detection results. */
+    return (ret == CL_EREAD) || (ret == CL_EFORMAT) || (ret == CL_EPARSE);
+}
+
+/* The caller has validated the block's extent against the map. */
+static cl_error_t scanhwp3_infoblk_1_payload(cli_ctx *ctx, fmap_t *map, size_t offset, uint32_t infoid, uint32_t infolen)
+{
+    size_t prefix = 0;
+
+    switch (infoid) {
+        case 0:     /* Terminating Entry */
+        case 4:     /* Presentation Information */
+        case 5:     /* Booking Information */
+        case 0x100: /* Table Extension */
+        case 0x101: /* Press Frame Information Field Name */
+            return CL_SUCCESS;
+        case 1: /* Image Data */
+            prefix = HWP3_IMAGE_INFO_SIZE;
+            break;
+        case 3: /* Hypertext/Hyperlink Information */
+        {
+            size_t i;
+
+            if (infolen % HWP3_HYPERTEXT_RECORD_SIZE)
+                return CL_EFORMAT;
+
+            for (i = 0; i < infolen; i += HWP3_HYPERTEXT_RECORD_SIZE) {
+                cl_error_t ret = cli_magic_scan_nested_fmap_type(map, offset + i + HWP3_HYPERTEXT_MACRO_OFFSET,
+                                                                 HWP3_HYPERTEXT_MACRO_SIZE, ctx,
+                                                                 CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+                if (ret != CL_SUCCESS && !hwp3_parse_error_is_recoverable(ret))
+                    return ret;
+            }
+            return CL_SUCCESS;
+        }
+        case 6: /* Background Image Data */
+            prefix = HWP3_BACKGROUND_IMAGE_INFO_SIZE;
+            break;
+    }
+
+    /* A zero length asks the nested scanner to scan the rest of the map. */
+    if (infolen <= prefix)
+        return CL_SUCCESS;
+
+    return cli_magic_scan_nested_fmap_type(map, offset + prefix, infolen - prefix, ctx,
+                                           CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
+}
+
+static cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *map, size_t *offset, int *last)
 {
     cl_error_t ret = CL_SUCCESS;
 
     uint32_t infoid, infolen;
-    fmap_t *map = (dmap ? dmap : ctx->fmap);
-    int i, count;
+    int count;
     long long unsigned infoloc = (long long unsigned)(*offset);
 #if HWP3_DEBUG
+    int i;
     char field[HWP3_FIELD_LENGTH];
 #endif
     json_object *infoblk_1, *contents = NULL, *counter, *entry = NULL;
@@ -1578,8 +1636,8 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
     hwp3_debug("HWP3.x: Information Block[%llu]: LEN: %u\n", infoloc, infolen);
 
     /* check information block bounds */
-    if (*offset + infolen > map->len) {
-        cli_errmsg("HWP3.x: Information blocks length exceeds remaining map length, %zu > %zu\n", *offset + infolen, map->len);
+    if (infolen > map->len - *offset) {
+        cli_errmsg("HWP3.x: Information block length %u exceeds remaining map length %zu\n", infolen, map->len - *offset);
         return CL_EREAD;
     }
 
@@ -1601,6 +1659,16 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
         case 1: /* Image Data */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Image Data\n", infoloc);
 
+            /*
+             * The image bytes follow two fixed 16-byte fields: name and format.
+             * A shorter block cannot contain image data and subtracting the
+             * prefix size from its unsigned length would underflow.
+             */
+            if (infolen < HWP3_IMAGE_INFO_SIZE) {
+                cli_errmsg("HWP3.x: Information Block[%llu]: Image Data block is too short: %u\n", infoloc, infolen);
+                break;
+            }
+
             if (SCAN_COLLECT_METADATA)
                 cli_jsonstr(entry, "Type", "Image Data");
 
@@ -1619,10 +1687,6 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
             }
             hwp3_debug("HWP3.x: Information Block[%llu]: FORM: %s\n", infoloc, field);
 #endif
-            /* 32 bytes for extra data fields */
-            if (infolen > 0)
-                ret = cli_magic_scan_nested_fmap_type(map, *offset + 32, infolen - 32, ctx,
-                                                      CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
             break;
         case 2: /* OLE2 Data */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: OLE2 Data\n", infoloc);
@@ -1630,18 +1694,15 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
             if (SCAN_COLLECT_METADATA)
                 cli_jsonstr(entry, "Type", "OLE2 Data");
 
-            if (infolen > 0)
-                ret = cli_magic_scan_nested_fmap_type(map, *offset, infolen, ctx,
-                                                      CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
             break;
         case 3: /* Hypertext/Hyperlink Information */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Hypertext/Hyperlink Information\n", infoloc);
-            if (infolen % 617) {
+            if (infolen % HWP3_HYPERTEXT_RECORD_SIZE) {
                 cli_errmsg("HWP3.x: Information Block[%llu]: Invalid multiple of 617 => %u\n", infoloc, infolen);
                 return CL_EFORMAT;
             }
 
-            count = (infolen / 617);
+            count = infolen / HWP3_HYPERTEXT_RECORD_SIZE;
             hwp3_debug("HWP3.x: Information Block[%llu]: COUNT: %d entries\n", infoloc, count);
 
             if (SCAN_COLLECT_METADATA) {
@@ -1649,19 +1710,17 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
                 cli_jsonint(entry, "Count", count);
             }
 
-            for (i = 0; i < count; i++) {
 #if HWP3_DEBUG /* additional fields can be added */
+            for (i = 0; i < count; i++) {
+                size_t record = *offset + (size_t)i * HWP3_HYPERTEXT_RECORD_SIZE;
                 memset(field, 0, HWP3_FIELD_LENGTH);
-                if (fmap_readn(map, field, *offset, 256) != 256) {
-                    cli_errmsg("HWP3.x: Failed to read information block field @ %zu\n", *offset);
+                if (fmap_readn(map, field, record, 256) != 256) {
+                    cli_errmsg("HWP3.x: Failed to read information block field @ %zu\n", record);
                     return CL_EREAD;
                 }
                 hwp3_debug("HWP3.x: Information Block[%llu]: %d: NAME: %s\n", infoloc, i, field);
-#endif
-                /* scanning macros - TODO - check numbers */
-                ret = cli_magic_scan_nested_fmap_type(map, *offset + (617 * i) + 288, 325, ctx,
-                                                      CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
             }
+#endif
             break;
         case 4: /* Presentation Information */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Presentation Information\n", infoloc);
@@ -1682,9 +1741,19 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
         case 6: /* Background Image Data */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Background Image Data\n", infoloc);
 
+            /*
+             * A background image has 324 bytes of fixed fields before its image.
+             * A shorter block cannot contain image data and subtracting the
+             * prefix size from its unsigned length would underflow.
+             */
+            if (infolen < HWP3_BACKGROUND_IMAGE_INFO_SIZE) {
+                cli_errmsg("HWP3.x: Information Block[%llu]: Background Image Data block is too short: %u\n", infoloc, infolen);
+                break;
+            }
+
             if (SCAN_COLLECT_METADATA) {
                 cli_jsonstr(entry, "Type", "Background Image Data");
-                cli_jsonint(entry, "ImageSize", infolen - 324);
+                cli_jsonint(entry, "ImageSize", infolen - HWP3_BACKGROUND_IMAGE_INFO_SIZE);
             }
 
 #if HWP3_DEBUG /* additional fields can be added */
@@ -1695,10 +1764,6 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
             }
             hwp3_debug("HWP3.x: Information Block[%llu]: NAME: %s\n", infoloc, field);
 #endif
-            /* 324 bytes for extra data fields */
-            if (infolen > 0)
-                ret = cli_magic_scan_nested_fmap_type(map, *offset + 324, infolen - 324, ctx,
-                                                      CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
             break;
         case 0x100: /* Table Extension */
             hwp3_debug("HWP3.x: Information Block[%llu]: TYPE: Table Extension\n", infoloc);
@@ -1718,12 +1783,90 @@ static inline cl_error_t parsehwp3_infoblk_1(cli_ctx *ctx, fmap_t *dmap, size_t 
             break;
         default:
             cli_warnmsg("HWP3.x: Information Block[%llu]: TYPE: UNKNOWN(%u)\n", infoloc, infoid);
-            if (infolen > 0)
-                ret = cli_magic_scan_nested_fmap_type(map, *offset, infolen, ctx,
-                                                      CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
     }
 
+    ret = scanhwp3_infoblk_1_payload(ctx, map, *offset, infoid, infolen);
     *offset += infolen;
+    return ret;
+}
+
+static cl_error_t scanhwp3_recover_infoblk_1(cli_ctx *ctx, fmap_t *map, size_t start)
+{
+    unsigned char buffer[FILEBUFF];
+    cl_error_t ret;
+    size_t end, length;
+    uint8_t *boundaries;
+
+    if (start >= map->len)
+        return CL_SUCCESS;
+
+    /*
+     * Work backward from EOF. A complete block is a possible boundary if it
+     * ends at EOF or at a boundary already found. A terminating record can
+     * also end a chain before trailing data, but never stops the search.
+     * Remember one bit per possible offset so overlapping chains do not
+     * cause repeated parsing. Read in chunks with room for split headers.
+     */
+    length     = map->len - start;
+    boundaries = cli_max_calloc(length / 8 + 1, 1);
+    if (!boundaries)
+        return CL_EMEM;
+    boundaries[length / 8] = 1u << (length % 8);
+
+    for (end = map->len; end > start;) {
+        size_t offset;
+        size_t begin     = end - MIN(end - start, sizeof(buffer) - (HWP3_INFO_BLOCK_HEADER_SIZE - 1));
+        size_t read_size = MIN(map->len - begin, sizeof(buffer));
+
+        ret = cli_checktimelimit(ctx);
+        if (ret != CL_SUCCESS)
+            goto done;
+        if (fmap_readn(map, buffer, begin, read_size) != read_size) {
+            ret = CL_EREAD;
+            goto done;
+        }
+
+        for (offset = end; offset > begin;) {
+            const unsigned char *header;
+            uint32_t infoid, infolen = 0;
+            size_t available, payload, next, index;
+
+            offset--;
+            header    = buffer + (offset - begin);
+            available = map->len - offset;
+
+            if (available < sizeof(infoid))
+                continue;
+            infoid = (uint32_t)cli_readint32(header);
+            if (infoid == 5) {
+                /* Booking Information consists of just its ID. */
+                payload = offset + sizeof(infoid);
+            } else {
+                if (available < HWP3_INFO_BLOCK_HEADER_SIZE)
+                    continue;
+                infolen = (uint32_t)cli_readint32(header + sizeof(infoid));
+                if (infolen > available - HWP3_INFO_BLOCK_HEADER_SIZE || (infoid == 0 && infolen != 0))
+                    continue;
+                payload = offset + HWP3_INFO_BLOCK_HEADER_SIZE;
+            }
+
+            next = payload + infolen - start;
+            if (infoid != 0 && !(boundaries[next / 8] & (1u << (next % 8))))
+                continue;
+
+            index = offset - start;
+            boundaries[index / 8] |= 1u << (index % 8);
+
+            ret = scanhwp3_infoblk_1_payload(ctx, map, payload, infoid, infolen);
+            if (ret != CL_SUCCESS && !hwp3_parse_error_is_recoverable(ret))
+                goto done;
+        }
+        end = begin;
+    }
+    ret = CL_SUCCESS;
+
+done:
+    free(boundaries);
     return ret;
 }
 
@@ -1733,6 +1876,7 @@ static cl_error_t hwp3_cb(void *cbdata, int fd, const char *filepath, cli_ctx *c
     fmap_t *map, *dmap;
     size_t offset, start, new_offset;
     int i, p = 0, last = 0;
+    bool paragraph_parse_failed = false;
     uint16_t nstyles;
     json_object *fonts = NULL;
 
@@ -1820,21 +1964,33 @@ static cl_error_t hwp3_cb(void *cbdata, int fd, const char *filepath, cli_ctx *c
     while (!last && ((ret = parsehwp3_paragraph(ctx, map, p++, 0, &offset, &last)) == CL_SUCCESS)) continue;
     /* return is never a virus */
     if (ret != CL_SUCCESS) {
-        if (dmap)
-            fmap_free(dmap);
-        return ret;
+        if (!hwp3_parse_error_is_recoverable(ret)) {
+            if (dmap)
+                fmap_free(dmap);
+            return ret;
+        }
+
+        paragraph_parse_failed = true;
+        cli_warnmsg("HWP3.x: Paragraph parsing failed; attempting to recover additional information blocks\n");
     }
 
     if (SCAN_COLLECT_METADATA)
         cli_jsonint(ctx->this_layer_metadata_json, "ParagraphCount", p);
 
-    last = 0;
-    /* 'additional information block #1's - attachments and media */
-    while (!last && ((ret = parsehwp3_infoblk_1(ctx, map, &offset, &last)) == CL_SUCCESS)) continue;
+    /* Additional information blocks #1 contain attachments and media. */
+    if (paragraph_parse_failed) {
+        ret = scanhwp3_recover_infoblk_1(ctx, map, offset);
+    } else {
+        last = 0;
+        while (!last && ((ret = parsehwp3_infoblk_1(ctx, map, &offset, &last)) == CL_SUCCESS)) continue;
+    }
 
-    /* scan the uncompressed stream - both compressed and uncompressed cases [ALLMATCH] */
-    if (ret == CL_SUCCESS) {
-        size_t dlen = offset - start;
+    /*
+     * Scan the complete content stream after paragraph recovery. This preserves
+     * raw-signature coverage even if a later information block is also malformed.
+     */
+    if ((ret == CL_SUCCESS) || (paragraph_parse_failed && hwp3_parse_error_is_recoverable(ret))) {
+        size_t dlen = paragraph_parse_failed ? map->len - start : offset - start;
 
         ret = cli_magic_scan_nested_fmap_type(map, start, dlen, ctx, CL_TYPE_ANY, NULL, LAYER_ATTRIBUTES_NONE);
     }
