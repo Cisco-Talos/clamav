@@ -379,6 +379,7 @@ pub(crate) struct PeUnpackedChild {
 #[derive(Clone, Debug)]
 struct PeHeaders {
     section_table_offset: usize,
+    section_table_end: Option<usize>,
     section_count: usize,
     is_64bit: bool,
     entrypoint_rva: u32,
@@ -452,7 +453,7 @@ pub(crate) fn analyze_with_options(bytes: &[u8], options: PeAnalysisOptions) -> 
     )
     .map(|offset| offset as u64);
     parse_data_directory_payloads(bytes, &headers, &mut analysis, options);
-    analysis.overlay = compute_overlay(bytes, analysis.size_of_headers, &analysis.sections);
+    analysis.overlay = compute_overlay(bytes, &headers, &analysis);
     if options.probe_embedded_children {
         analysis.overlay_children = probe_overlay_children(bytes, analysis.overlay.as_ref());
     }
@@ -581,10 +582,10 @@ fn parse_headers(bytes: &[u8], analysis: &mut PeAnalysis) -> Option<PeHeaders> {
         push_error(&mut analysis.parse_errors, "optional_header_truncated");
         return None;
     }
-    if section_table_offset
+    let section_table_end = section_table_offset
         .checked_add(section_count.saturating_mul(40))
-        .is_none_or(|end| end > bytes.len())
-    {
+        .filter(|&end| end <= bytes.len());
+    if section_table_end.is_none() {
         push_error(&mut analysis.parse_errors, "section_table_truncated");
     }
     if section_count > MAX_SECTIONS {
@@ -736,6 +737,7 @@ fn parse_headers(bytes: &[u8], analysis: &mut PeAnalysis) -> Option<PeHeaders> {
 
     Some(PeHeaders {
         section_table_offset,
+        section_table_end,
         section_count,
         is_64bit,
         entrypoint_rva,
@@ -1742,13 +1744,15 @@ fn resource_leaf_path<'a>(
     }
 }
 
-fn compute_overlay(
-    bytes: &[u8],
-    size_of_headers: Option<u32>,
-    sections: &[PeSection],
-) -> Option<PeOverlay> {
-    let mut end = u64::from(size_of_headers.unwrap_or_default());
-    for section in sections {
+fn compute_overlay(bytes: &[u8], headers: &PeHeaders, analysis: &PeAnalysis) -> Option<PeOverlay> {
+    if headers.section_count > MAX_SECTIONS {
+        return None;
+    }
+    // The declared SizeOfHeaders can be zero or smaller than the headers we parsed.
+    // A valid overlay starts after the entire on-disk header and section table.
+    let header_end = u64::try_from(headers.section_table_end?).ok()?;
+    let mut end = header_end.max(u64::from(analysis.size_of_headers.unwrap_or_default()));
+    for section in &analysis.sections {
         if section.raw_size != 0 {
             end = end.max(section.end);
         }
@@ -3799,6 +3803,30 @@ mod tests {
             assert_eq!(analysis.resource_children[0].size, payload.len() as u64);
             assert_eq!(analysis.resource_children[0].mime, expected_mime);
         }
+    }
+
+    #[test]
+    fn pe_overlay_starts_after_headers_when_declared_header_size_is_zero() {
+        let mut bytes = minimal_pe();
+        let optional_header = 0x98;
+        let section = optional_header + 0xe0;
+        bytes[optional_header + 60..optional_header + 64].fill(0);
+        bytes[section + 16..section + 24].fill(0);
+        bytes.truncate(section + 40);
+
+        let analysis = analyze(&bytes);
+        assert!(analysis.is_pe);
+        assert!(analysis.overlay.is_none());
+        assert!(analysis.overlay_children.is_empty());
+
+        let overlay_offset = bytes.len() as u64;
+        let zip = minimal_empty_zip();
+        bytes.extend_from_slice(&zip);
+        let analysis = analyze(&bytes);
+        assert_eq!(analysis.overlay.unwrap().offset, overlay_offset);
+        assert_eq!(analysis.overlay_children.len(), 1);
+        assert_eq!(analysis.overlay_children[0].source_offset, overlay_offset);
+        assert_eq!(analysis.overlay_children[0].source_size, zip.len() as u64);
     }
 
     #[test]

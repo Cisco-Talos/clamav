@@ -2674,7 +2674,7 @@ unsafe fn scan_parent_range(
     let Ok(size) = usize::try_from(size) else {
         return cl_error_t_CL_SUCCESS;
     };
-    if size == 0 {
+    if size == 0 || (offset == 0 && size >= unsafe { (*fmap).len }) {
         return cl_error_t_CL_SUCCESS;
     }
     let name = cstring_or_null(name);
