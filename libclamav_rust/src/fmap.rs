@@ -146,6 +146,7 @@ impl FMap {
 mod tests {
     use super::*;
     use std::{
+        cell::Cell,
         ffi::c_void,
         panic::{AssertUnwindSafe, catch_unwind},
     };
@@ -160,13 +161,15 @@ mod tests {
         if map.handle_is_fd || lock != 1 || offset != 1 || len != 2 {
             return std::ptr::null();
         }
-        map.paged += 1;
+        let pins = unsafe { &*map.handle.cast::<Cell<usize>>() };
+        pins.set(pins.get() + 1);
         unsafe { map.data.cast::<u8>().add(offset).cast() }
     }
 
     unsafe extern "C" fn unneed(map: *mut sys::cl_fmap_t, offset: usize, len: usize) {
         let map = unsafe { &mut *map };
-        map.paged -= 1;
+        let pins = unsafe { &*map.handle.cast::<Cell<usize>>() };
+        pins.set(pins.get() - 1);
         map.offset = offset;
         map.mtime = len as u64;
     }
@@ -174,8 +177,10 @@ mod tests {
     #[test]
     fn fmap_range_unpins_on_drop_and_unwind() {
         // All-zero fields are valid for the C layout. The callbacks touch only
-        // the fields initialized here and the zero-initialized counters.
+        // the fields initialized here and the associated pin count.
+        let pin_count = Cell::new(0usize);
         let mut raw: sys::cl_fmap_t = unsafe { std::mem::zeroed() };
+        raw.handle = std::ptr::from_ref(&pin_count).cast_mut().cast();
         raw.data = b"test".as_ptr().cast();
         raw.len = 4;
         raw.need = Some(need);
@@ -187,11 +192,11 @@ mod tests {
             let second = fmap.need_off(1, 2).unwrap();
             assert_eq!(&*first, b"es");
             assert_eq!(&*second, b"es");
-            assert_eq!(raw.paged, 2);
+            assert_eq!(pin_count.get(), 2);
             drop(first);
-            assert_eq!(raw.paged, 1);
+            assert_eq!(pin_count.get(), 1);
         }
-        assert_eq!(raw.paged, 0);
+        assert_eq!(pin_count.get(), 0);
         assert_eq!(raw.offset, 1);
         assert_eq!(raw.mtime, 2);
 
@@ -200,13 +205,13 @@ mod tests {
             panic!("exercise range cleanup");
         }));
         assert!(panic.is_err());
-        assert_eq!(raw.paged, 0);
+        assert_eq!(pin_count.get(), 0);
 
         raw.handle_is_fd = true;
         raw.offset = 0;
         assert!(fmap.need_off(1, 2).is_err());
         assert!(fmap.need_off(usize::MAX, 2).is_err());
-        assert_eq!(raw.paged, 0);
+        assert_eq!(pin_count.get(), 0);
         assert_eq!(raw.offset, 0);
     }
 }

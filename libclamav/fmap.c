@@ -83,7 +83,14 @@ pthread_mutex_t fmap_mutex = PTHREAD_MUTEX_INITIALIZER;
 #define MADV_DONTFORK 0
 #endif
 
-#define fmap_bitmap (m->bitmap)
+/* A handle-backed map owns this cache. Nested views share it with the owner. */
+struct fmap_page_cache {
+    size_t length;          /* Actual backing length, including the entire final page's valid bytes. */
+    uint64_t resident_pages;
+    uint64_t bitmap[];
+};
+
+#define fmap_bitmap (m->page_cache->bitmap)
 
 static inline uint64_t fmap_align_items(uint64_t sz, uint64_t al);
 static inline uint64_t fmap_align_to(uint64_t sz, uint64_t al);
@@ -381,9 +388,9 @@ static void unmap_handle(fmap_t *m)
             }
             m->data = NULL;
         }
-        if (NULL != m->bitmap) {
-            free(m->bitmap);
-            m->bitmap = NULL;
+        if (NULL != m->page_cache) {
+            free(m->page_cache);
+            m->page_cache = NULL;
         }
         if (NULL != m->name) {
             free(m->name);
@@ -400,7 +407,7 @@ cl_fmap_t *fmap_open_handle(void *handle, size_t offset, size_t len,
 {
     cl_error_t status = CL_EMEM;
     uint64_t pages;
-    size_t mapsz, bitmap_size;
+    size_t mapsz, page_cache_size;
     cl_fmap_t *m = NULL;
     int pgsz     = cli_getpagesize();
 
@@ -419,8 +426,13 @@ cl_fmap_t *fmap_open_handle(void *handle, size_t offset, size_t len,
 
     pages = fmap_align_items(len, pgsz);
 
-    bitmap_size = pages * sizeof(uint64_t);
-    mapsz       = pages * pgsz;
+    if (pages > (SIZE_MAX - sizeof(struct fmap_page_cache)) / sizeof(uint64_t) ||
+        pages > SIZE_MAX / (size_t)pgsz) {
+        cli_warnmsg("fmap: map dimensions overflow\n");
+        goto done;
+    }
+    page_cache_size = sizeof(struct fmap_page_cache) + pages * sizeof(uint64_t);
+    mapsz           = pages * pgsz;
 
     m = calloc(1, sizeof(fmap_t));
     if (!m) {
@@ -428,11 +440,12 @@ cl_fmap_t *fmap_open_handle(void *handle, size_t offset, size_t len,
         goto done;
     }
 
-    m->bitmap = cli_max_calloc(1, bitmap_size);
-    if (!m->bitmap) {
-        cli_warnmsg("fmap: map header allocation failed\n");
+    m->page_cache = cli_max_calloc(1, page_cache_size);
+    if (!m->page_cache) {
+        cli_warnmsg("fmap: page cache allocation failed\n");
         goto done;
     }
+    m->page_cache->length = len;
 
 #ifndef ANONYMOUS_MAP
     use_aging = 0;
@@ -470,7 +483,6 @@ cl_fmap_t *fmap_open_handle(void *handle, size_t offset, size_t len,
     m->real_len        = len;
     m->pages           = pages;
     m->pgsz            = pgsz;
-    m->paged           = 0;
     m->dont_cache_flag = false;
     m->unmap           = unmap_handle;
     m->need            = handle_need;
@@ -496,8 +508,9 @@ static void fmap_aging(fmap_t *m)
 {
 #ifdef ANONYMOUS_MAP
     if (!m->aging) return;
-    if (m->paged * m->pgsz > UNPAGE_THRSHLD_HI) { /* we alloc'd too much */
-        uint64_t i, avail = 0, freeme[2048], maxavail = MIN(sizeof(freeme) / sizeof(*freeme), m->paged - UNPAGE_THRSHLD_LO / m->pgsz) - 1;
+    const uint64_t resident_pages = m->page_cache->resident_pages;
+    if (resident_pages * m->pgsz > UNPAGE_THRSHLD_HI) { /* we alloc'd too much */
+        uint64_t i, avail = 0, freeme[2048], maxavail = MIN(sizeof(freeme) / sizeof(*freeme), resident_pages - UNPAGE_THRSHLD_LO / m->pgsz) - 1;
 
         for (i = 0; i < m->pages; i++) {
             uint64_t s = fmap_bitmap[i];
@@ -554,7 +567,7 @@ static void fmap_aging(fmap_t *m)
                     cli_dbgmsg("fmap_aging: kernel hates you\n");
                 fmap_unlock;
             }
-            m->paged -= avail;
+            m->page_cache->resident_pages -= avail;
         }
     }
 #else
@@ -680,15 +693,16 @@ static int fmap_readpage(fmap_t *m, uint64_t first_page, uint64_t count, uint64_
             pptr       = (char *)m->data + page * m->pgsz;
             first_page = page;
         }
-        if ((page == m->pages - 1) && (m->real_len % m->pgsz))
-            readsz += m->real_len % m->pgsz;
+        /* Other views reuse this page even when they extend past this view's end. */
+        if ((page == m->pages - 1) && (m->page_cache->length % m->pgsz))
+            readsz += m->page_cache->length % m->pgsz;
         else
             readsz += m->pgsz;
         if (lock) /* lock requested: set paged, lock page and set lock count to 1 */
             fmap_bitmap[page] = FM_MASK_PAGED | FM_MASK_LOCKED | 1;
         else /* no locking: set paged and set aging to max */
             fmap_bitmap[page] = FM_MASK_PAGED | FM_MASK_COUNT;
-        m->paged++;
+        m->page_cache->resident_pages++;
     }
     return 0;
 }

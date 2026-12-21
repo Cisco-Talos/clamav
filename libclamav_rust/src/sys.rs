@@ -374,6 +374,11 @@ pub struct cli_dconf {
     pub bytecode: u32,
     pub pcre: u32,
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct fmap_page_cache {
+    _unused: [u8; 0],
+}
 pub type fmap_t = cl_fmap_t;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -384,7 +389,6 @@ pub struct cl_fmap {
     pub mtime: u64,
     pub pages: u64,
     pub pgsz: u64,
-    pub paged: u64,
     pub aging: bool,
     #[doc = " Indicates if we should age off memory mapped pages"]
     pub dont_cache_flag: bool,
@@ -430,7 +434,7 @@ pub struct cl_fmap {
     pub will_need_hash: [bool; 3usize],
     pub have_hash: [bool; 3usize],
     pub hash: [[u8; 32usize]; 3usize],
-    pub bitmap: *mut u64,
+    pub page_cache: *mut fmap_page_cache,
     pub name: *mut ::std::os::raw::c_char,
     pub path: *mut ::std::os::raw::c_char,
 }

@@ -1150,6 +1150,47 @@ START_TEST(test_pe_resource_callback_stops_entire_lookup)
 }
 END_TEST
 
+static off_t pread_fmap_test_pattern(void *handle, void *buf, size_t count, off_t offset)
+{
+    UNUSEDPARAM(handle);
+    UNUSEDPARAM(offset);
+    memset(buf, 'x', count);
+    return (off_t)count;
+}
+
+START_TEST(test_fmap_duplicate_shares_backing_page_state)
+{
+    const size_t page_size = (size_t)cli_getpagesize();
+    fmap_t *map = cl_fmap_open_handle(NULL, 0, page_size + 32, pread_fmap_test_pattern, 0);
+    ck_assert_ptr_nonnull(map);
+    map->handle_is_fd = false;
+
+    fmap_t *child = fmap_duplicate(map, page_size, 16, NULL);
+    ck_assert_ptr_nonnull(child);
+    fmap_t *nested = fmap_duplicate(child, 7, 2, NULL);
+    ck_assert_ptr_nonnull(nested);
+
+    char byte = 0;
+    ck_assert_uint_eq(fmap_readn(nested, &byte, 0, 1), 1);
+    ck_assert_int_eq(byte, 'x');
+    ck_assert_ptr_eq(map->page_cache, child->page_cache);
+    ck_assert_ptr_eq(map->page_cache, nested->page_cache);
+    free_duplicate_fmap(nested);
+    free_duplicate_fmap(child);
+
+    /* The first read in the narrow view must have populated the complete
+     * backing page, including bytes exclusive to this sibling and the owner. */
+    fmap_t *sibling = fmap_duplicate(map, page_size + 16, 16, NULL);
+    ck_assert_ptr_nonnull(sibling);
+    ck_assert_uint_eq(fmap_readn(sibling, &byte, 15, 1), 1);
+    ck_assert_int_eq(byte, 'x');
+    free_duplicate_fmap(sibling);
+    ck_assert_uint_eq(fmap_readn(map, &byte, page_size + 31, 1), 1);
+    ck_assert_int_eq(byte, 'x');
+    cl_fmap_close(map);
+}
+END_TEST
+
 START_TEST(test_fmap_duplicate)
 {
     cl_fmap_t *map;
@@ -1676,8 +1717,11 @@ static Suite *test_cl_suite(void)
     Suite *s           = suite_create("cl_suite");
     TCase *tc_cl       = tcase_create("cl_api");
     TCase *tc_cl_scan  = tcase_create("cl_scan_api");
+    TCase *tc_fmap     = tcase_create("fmap backing");
     char *user_timeout = NULL;
     int expect         = expected_testfiles;
+    suite_add_tcase(s, tc_fmap);
+    tcase_add_test(tc_fmap, test_fmap_duplicate_shares_backing_page_state);
     suite_add_tcase(s, tc_cl);
     tcase_add_checked_fixture(tc_cl, cl_setup, cl_teardown);
     tcase_add_test(tc_cl, test_cl_free);
