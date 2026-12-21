@@ -582,6 +582,11 @@ int upx_inflatelzma(const char *src, uint32_t ssize, char *dst, uint32_t *dsize,
     struct CLI_LZMA l;
     uint32_t magic[] = {0xb16, 0xb1e, 0};
     unsigned char fake_lzmahdr[5];
+    unsigned char *input;
+    size_t input_size;
+
+    if (!upx_lzma_input(src, ssize, &input, &input_size))
+        return -1;
 
     memset(&l, 0, sizeof(l));
     cli_writeint32(fake_lzmahdr + 1, *dsize);
@@ -596,9 +601,9 @@ int upx_inflatelzma(const char *src, uint32_t ssize, char *dst, uint32_t *dsize,
     l.avail_in    = 5;
     if (cli_LzmaInit(&l, *dsize) != LZMA_RESULT_OK)
         return 0;
-    l.avail_in  = ssize;
+    l.avail_in  = input_size;
     l.avail_out = *dsize;
-    l.next_in   = (unsigned char *)src + 2;
+    l.next_in   = input;
     l.next_out  = (unsigned char *)dst;
 
     if (cli_LzmaDecode(&l) == LZMA_RESULT_DATA_ERROR) {

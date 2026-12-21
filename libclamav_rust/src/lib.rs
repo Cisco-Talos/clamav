@@ -24,6 +24,7 @@
 pub mod sys;
 
 pub mod alz;
+mod archive_scan;
 pub mod cdiff;
 pub mod codesign;
 pub mod css_image_extract;

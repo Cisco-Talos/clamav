@@ -4625,8 +4625,7 @@ done:
 
 cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
 {
-    cl_error_t status                = CL_SUCCESS;
-    cl_error_t deferred_format_error = CL_SUCCESS;
+    cl_error_t status = CL_SUCCESS;
     cl_error_t ret;
 
     cl_error_t cache_check_result      = CL_VIRUS;
@@ -5076,20 +5075,8 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
             break;
 
         case CL_TYPE_7Z:
-            if (SCAN_PARSE_ARCHIVE && (DCONF_ARCH & ARCH_CONF_7Z)) {
+            if (SCAN_PARSE_ARCHIVE && (DCONF_ARCH & ARCH_CONF_7Z))
                 ret = cli_7unz(ctx, 0);
-                if (CL_EFORMAT == ret) {
-                    /*
-                     * The former 7z SDK scanner logged malformed, CRC,
-                     * truncated, and decoder-memory errors and returned clean.
-                     * Preserve the Rust scanner's explicit format result, but
-                     * defer it so raw signature scanning still runs and any
-                     * malware detection or more serious scan error wins.
-                     */
-                    deferred_format_error = ret;
-                    ret                   = CL_SUCCESS;
-                }
-            }
             break;
 
         case CL_TYPE_POSIX_TAR:
@@ -5522,10 +5509,6 @@ done:
     if ((CL_VERDICT_TRUSTED == ctx->recursion_stack[ctx->recursion_level].verdict) &&
         (CL_VIRUS == status)) {
         status = CL_SUCCESS;
-    }
-
-    if ((CL_SUCCESS == status) && (CL_SUCCESS != deferred_format_error)) {
-        status = deferred_format_error;
     }
 
     cli_dbgmsg("cli_magic_scan: returning %d %s\n", status, __AT__);

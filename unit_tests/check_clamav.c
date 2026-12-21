@@ -32,6 +32,7 @@
 #include "fpu.h"
 #include "entconv.h"
 #include "actions.h"
+#include "upx.h"
 
 #include "checks.h"
 
@@ -1693,6 +1694,26 @@ START_TEST(test_sha2_256)
 }
 END_TEST
 
+START_TEST(test_upx_lzma_input)
+{
+    char source[4] = {0};
+    unsigned char *input;
+    size_t input_size;
+
+    ck_assert(!upx_lzma_input(source, 0, &input, &input_size));
+    ck_assert(!upx_lzma_input(source, 1, &input, &input_size));
+    ck_assert(!upx_lzma_input(source, 2, &input, &input_size));
+
+    ck_assert(upx_lzma_input(source, 3, &input, &input_size));
+    ck_assert(input == (unsigned char *)source + 2);
+    ck_assert_uint_eq(input_size, 1);
+
+    ck_assert(upx_lzma_input(source, sizeof(source), &input, &input_size));
+    ck_assert(input == (unsigned char *)source + 2);
+    ck_assert_uint_eq(input_size, sizeof(source) - 2);
+}
+END_TEST
+
 START_TEST(test_sanitize_path)
 {
     const char *unsanitized   = NULL;
@@ -2044,6 +2065,7 @@ static Suite *test_cli_suite(void)
 
     suite_add_tcase(s, tc_cli_assorted);
     tcase_add_test(tc_cli_assorted, test_sanitize_path);
+    tcase_add_test(tc_cli_assorted, test_upx_lzma_input);
     tcase_add_test(tc_cli_assorted, test_cli_codepage_to_utf8_jis);
     tcase_add_test(tc_cli_assorted, test_cli_codepage_to_utf8_utf16be_null_term);
     tcase_add_test(tc_cli_assorted, test_cli_codepage_to_utf8_utf16be_no_null_term);

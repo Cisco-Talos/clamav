@@ -6,112 +6,24 @@
  */
 
 use std::{
-    ffi::{c_char, c_int, c_void},
     io, mem,
     panic::{self, AssertUnwindSafe},
-    ptr,
 };
 
 use log::{debug, error, warn};
 use lzma_rust2::{Action, Status, XzStream};
 
 use crate::{
-    fmap::FMap,
+    archive_scan::ScanContext,
     sys::{
         cl_error_t, cl_error_t_CL_EFORMAT, cl_error_t_CL_EMAXFILES, cl_error_t_CL_EMAXSIZE,
-        cl_error_t_CL_EMEM, cl_error_t_CL_ERROR, cl_error_t_CL_EUNLINK, cl_error_t_CL_EWRITE,
-        cl_error_t_CL_SUCCESS, cli_ctx,
+        cl_error_t_CL_EMEM, cl_error_t_CL_ERROR, cl_error_t_CL_SUCCESS, cli_ctx,
     },
-    util::check_scan_limits,
 };
 
 const INPUT_CHUNK_SIZE: usize = 64 * 1024;
 const OUTPUT_CHUNK_SIZE: usize = 64 * 1024;
 const DECODER_MEMORY_LIMIT_KB: u32 = 128 * 1024;
-const LAYER_ATTRIBUTES_NONE: u32 = 0;
-
-unsafe extern "C" {
-    fn cli_gentempfd(dir: *const c_char, name: *mut *mut c_char, fd: *mut c_int) -> cl_error_t;
-    fn cli_magic_scan_desc(
-        desc: c_int,
-        filepath: *const c_char,
-        ctx: *mut cli_ctx,
-        name: *const c_char,
-        attributes: u32,
-    ) -> cl_error_t;
-    fn cli_unlink(pathname: *const c_char) -> cl_error_t;
-    fn cli_writen(fd: c_int, buffer: *const c_void, count: usize) -> usize;
-    fn free(ptr: *mut c_void);
-}
-
-unsafe fn close_fd(fd: c_int) {
-    unsafe { libc::close(fd) };
-}
-
-// `cli_gentempfd()` returns a C runtime descriptor on Windows. Keep that
-// descriptor as the sole owner: constructing a Rust `File` from its underlying
-// OS handle would close the handle without releasing the CRT descriptor slot.
-struct TempFile {
-    fd: c_int,
-    path: *mut c_char,
-    keep: bool,
-}
-
-impl TempFile {
-    unsafe fn create(ctx: *mut cli_ctx) -> Result<Self, cl_error_t> {
-        let mut path = ptr::null_mut();
-        let mut fd = -1;
-        let result = unsafe { cli_gentempfd((*ctx).this_layer_tmpdir, &mut path, &mut fd) };
-        if result != cl_error_t_CL_SUCCESS {
-            return Err(result);
-        }
-        Ok(Self {
-            fd,
-            path,
-            keep: unsafe { !(*ctx).engine.is_null() && (*(*ctx).engine).keeptmp != 0 },
-        })
-    }
-
-    fn write_all(&self, bytes: &[u8]) -> Result<(), cl_error_t> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let written = unsafe { cli_writen(self.fd, bytes.as_ptr().cast(), bytes.len()) };
-        if written == bytes.len() {
-            Ok(())
-        } else {
-            Err(cl_error_t_CL_EWRITE)
-        }
-    }
-
-    unsafe fn scan(&self, ctx: *mut cli_ctx) -> cl_error_t {
-        unsafe { cli_magic_scan_desc(self.fd, self.path, ctx, ptr::null(), LAYER_ATTRIBUTES_NONE) }
-    }
-
-    fn cleanup(&mut self) -> cl_error_t {
-        if self.fd >= 0 {
-            unsafe { close_fd(self.fd) };
-            self.fd = -1;
-        }
-        if self.path.is_null() {
-            return cl_error_t_CL_SUCCESS;
-        }
-        let result = if self.keep || unsafe { cli_unlink(self.path) } == cl_error_t_CL_SUCCESS {
-            cl_error_t_CL_SUCCESS
-        } else {
-            cl_error_t_CL_EUNLINK
-        };
-        unsafe { free(self.path.cast()) };
-        self.path = ptr::null_mut();
-        result
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        self.cleanup();
-    }
-}
 
 fn decoder_error(error: &io::Error) -> cl_error_t {
     if error.kind() == io::ErrorKind::OutOfMemory {
@@ -121,18 +33,9 @@ fn decoder_error(error: &io::Error) -> cl_error_t {
     }
 }
 
-unsafe fn scan_xz_impl(ctx: *mut cli_ctx) -> cl_error_t {
-    if ctx.is_null() {
-        return cl_error_t_CL_ERROR;
-    }
-    let fmap = match FMap::try_from(unsafe { (*ctx).fmap }) {
-        Ok(fmap) => fmap,
-        Err(error) => {
-            error!("cli_scanxz: invalid fmap: {error}");
-            return cl_error_t_CL_ERROR;
-        }
-    };
-    let mut tempfile = match unsafe { TempFile::create(ctx) } {
+fn scan_xz_impl(ctx: &ScanContext<'_>) -> cl_error_t {
+    let fmap = ctx.fmap();
+    let tempfile = match ctx.temp_file() {
         Ok(tempfile) => tempfile,
         Err(result) => {
             error!("cli_scanxz: cannot create temporary file");
@@ -191,7 +94,7 @@ unsafe fn scan_xz_impl(ctx: *mut cli_ctx) -> cl_error_t {
                 Some(size) => size,
                 None => break cl_error_t_CL_EMEM,
             };
-            let limit_result = unsafe { check_scan_limits("cli_scanxz", ctx, output_size, 0, 0) };
+            let limit_result = ctx.check_limits("cli_scanxz", output_size);
             if limit_result != cl_error_t_CL_SUCCESS {
                 warn!("cli_scanxz: scan limit reached; only scanning {output_size} bytes");
                 // Preserve archive-limit behavior: scan the bounded partial
@@ -227,8 +130,7 @@ unsafe fn scan_xz_impl(ctx: *mut cli_ctx) -> cl_error_t {
 
     // Scan useful output even when a later stream is malformed. This prevents a
     // corrupt tail from hiding content successfully decoded before the error.
-    let scan_result = unsafe { tempfile.scan(ctx) };
-    let cleanup_result = tempfile.cleanup();
+    let (scan_result, cleanup_result) = tempfile.scan(ctx, None);
     if scan_result != cl_error_t_CL_SUCCESS {
         scan_result
     } else if decode_result != cl_error_t_CL_SUCCESS {
@@ -242,12 +144,19 @@ unsafe fn scan_xz_impl(ctx: *mut cli_ctx) -> cl_error_t {
 ///
 /// # Safety
 ///
-/// `ctx` must either be null or point to a valid libclamav scan context.
+/// A non-null `ctx` must be valid for the entire scanner call, as required by
+/// `ScanContext::new`.
 #[no_mangle]
 pub unsafe extern "C" fn cli_scanxz(ctx: *mut cli_ctx) -> cl_error_t {
     // Nothing may unwind through this C ABI boundary, including temporary-file
     // cleanup or logging after the narrower decoder guard has run.
-    match panic::catch_unwind(AssertUnwindSafe(|| unsafe { scan_xz_impl(ctx) })) {
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        let Some(ctx) = (unsafe { ScanContext::new(ctx) }) else {
+            error!("cli_scanxz: invalid scan context or fmap");
+            return cl_error_t_CL_ERROR;
+        };
+        scan_xz_impl(&ctx)
+    })) {
         Ok(result) => result,
         Err(payload) => {
             let dropping = panic::catch_unwind(AssertUnwindSafe(|| drop(payload)));

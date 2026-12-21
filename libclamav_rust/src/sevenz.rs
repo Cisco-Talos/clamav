@@ -6,59 +6,38 @@
  */
 
 use std::{
-    ffi::{c_char, c_int, c_void, CString},
+    ffi::{CStr, CString},
     io::{self, Read, Seek, SeekFrom},
     mem,
     panic::{self, AssertUnwindSafe},
-    ptr,
 };
 
 use log::{debug, warn};
 use sevenz_rust2::{ArchiveReader, EntryDecision, Error as SevenZError, Password};
 
 use crate::{
+    archive_scan::{ScanContext, TempFile},
     fmap::FMap,
     sys::{
         cl_error_t, cl_error_t_CL_EFORMAT, cl_error_t_CL_EMAXFILES, cl_error_t_CL_EMAXSIZE,
-        cl_error_t_CL_ERROR, cl_error_t_CL_EUNLINK, cl_error_t_CL_EWRITE, cl_error_t_CL_SUCCESS,
-        cl_error_t_CL_VIRUS, cli_ctx,
+        cl_error_t_CL_ERROR, cl_error_t_CL_EWRITE, cl_error_t_CL_SUCCESS, cl_error_t_CL_VIRUS,
+        cli_ctx,
     },
-    util::{check_scan_limits, scan_archive_metadata},
 };
 
 const EXTRACTION_CHUNK_SIZE: usize = 64 * 1024;
 const DECODER_MEMORY_LIMIT_KB: usize = 128 * 1024;
 const HEURISTIC_ENCRYPTED_ARCHIVE: u32 = 0x40;
 const HEURISTIC_EXCEEDS_MAX: u32 = 0x4;
-const LAYER_ATTRIBUTES_NONE: u32 = 0;
 
-unsafe extern "C" {
-    fn cli_gentempfd(dir: *const c_char, name: *mut *mut c_char, fd: *mut c_int) -> cl_error_t;
-    fn cli_magic_scan_desc(
-        desc: c_int,
-        filepath: *const c_char,
-        ctx: *mut cli_ctx,
-        name: *const c_char,
-        attributes: u32,
-    ) -> cl_error_t;
-    fn cli_unlink(pathname: *const c_char) -> cl_error_t;
-    fn cli_writen(fd: c_int, buffer: *const c_void, count: usize) -> usize;
-    fn cli_append_potentially_unwanted(ctx: *mut cli_ctx, virname: *const c_char) -> cl_error_t;
-    fn free(ptr: *mut c_void);
-}
-
-unsafe fn close_fd(fd: c_int) {
-    unsafe { libc::close(fd) };
-}
-
-struct FMapReader {
-    fmap: FMap,
+struct FMapReader<'a> {
+    fmap: &'a FMap,
     base: usize,
     position: usize,
 }
 
-impl FMapReader {
-    fn new(fmap: FMap, base: usize) -> io::Result<Self> {
+impl<'a> FMapReader<'a> {
+    fn new(fmap: &'a FMap, base: usize) -> io::Result<Self> {
         if base > fmap.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -77,7 +56,7 @@ impl FMapReader {
     }
 }
 
-impl Read for FMapReader {
+impl Read for FMapReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let count = buf.len().min(self.len().saturating_sub(self.position));
         if count == 0 {
@@ -96,7 +75,7 @@ impl Read for FMapReader {
     }
 }
 
-impl Seek for FMapReader {
+impl Seek for FMapReader<'_> {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
         let len = i128::try_from(self.len()).map_err(|_| io::Error::other("7z size overflow"))?;
         let current =
@@ -117,104 +96,9 @@ impl Seek for FMapReader {
     }
 }
 
-// `cli_gentempfd()` returns a C runtime descriptor on Windows. Keep that
-// descriptor as the sole owner: constructing a Rust `File` from its underlying
-// OS handle would close the handle without releasing the CRT descriptor slot.
-struct TempFile {
-    fd: c_int,
-    path: *mut c_char,
-    keep: bool,
-}
-
-impl TempFile {
-    unsafe fn create(ctx: *mut cli_ctx) -> Result<Self, cl_error_t> {
-        let mut path = ptr::null_mut();
-        let mut fd = -1;
-        let result = unsafe { cli_gentempfd((*ctx).this_layer_tmpdir, &mut path, &mut fd) };
-        if result != cl_error_t_CL_SUCCESS {
-            return Err(result);
-        }
-        Ok(Self {
-            fd,
-            path,
-            keep: unsafe { !(*ctx).engine.is_null() && (*(*ctx).engine).keeptmp != 0 },
-        })
-    }
-
-    fn write_all(&self, bytes: &[u8]) -> Result<(), cl_error_t> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let written = unsafe { cli_writen(self.fd, bytes.as_ptr().cast(), bytes.len()) };
-        if written == bytes.len() {
-            Ok(())
-        } else {
-            Err(cl_error_t_CL_EWRITE)
-        }
-    }
-
-    unsafe fn scan(mut self, ctx: *mut cli_ctx, name: &CString) -> cl_error_t {
-        let result = unsafe {
-            cli_magic_scan_desc(
-                self.fd,
-                self.path,
-                ctx,
-                name.as_ptr(),
-                LAYER_ATTRIBUTES_NONE,
-            )
-        };
-        let cleanup = self.cleanup();
-        if result == cl_error_t_CL_SUCCESS {
-            cleanup
-        } else {
-            result
-        }
-    }
-
-    fn cleanup(&mut self) -> cl_error_t {
-        if self.fd >= 0 {
-            unsafe { close_fd(self.fd) };
-            self.fd = -1;
-        }
-        if self.path.is_null() {
-            return cl_error_t_CL_SUCCESS;
-        }
-        let result = if self.keep || unsafe { cli_unlink(self.path) } == cl_error_t_CL_SUCCESS {
-            cl_error_t_CL_SUCCESS
-        } else {
-            cl_error_t_CL_EUNLINK
-        };
-        unsafe { free(self.path.cast()) };
-        self.path = ptr::null_mut();
-        result
-    }
-}
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        self.cleanup();
-    }
-}
-
-unsafe fn encrypted_heuristic_enabled(ctx: *mut cli_ctx) -> bool {
-    unsafe {
-        !ctx.is_null()
-            && !(*ctx).options.is_null()
-            && ((*(*ctx).options).heuristic & HEURISTIC_ENCRYPTED_ARCHIVE) != 0
-    }
-}
-
-unsafe fn exceeds_max_heuristic_enabled(ctx: *mut cli_ctx) -> bool {
-    unsafe {
-        !ctx.is_null()
-            && !(*ctx).options.is_null()
-            && ((*(*ctx).options).heuristic & HEURISTIC_EXCEEDS_MAX) != 0
-    }
-}
-
-unsafe fn record_limit_result(ctx: *mut cli_ctx, limit: cl_error_t) -> cl_error_t {
+fn record_limit_result(ctx: &ScanContext<'_>, limit: cl_error_t) -> cl_error_t {
     if limit == cl_error_t_CL_EMAXSIZE || limit == cl_error_t_CL_EMAXFILES {
-        if unsafe { exceeds_max_heuristic_enabled(ctx) } {
+        if ctx.heuristic_enabled(HEURISTIC_EXCEEDS_MAX) {
             cl_error_t_CL_VIRUS
         } else {
             cl_error_t_CL_SUCCESS
@@ -235,12 +119,24 @@ fn merge_scan_result(current: cl_error_t, next: cl_error_t) -> cl_error_t {
     }
 }
 
-unsafe fn report_encrypted(ctx: *mut cli_ctx) -> cl_error_t {
-    if unsafe { encrypted_heuristic_enabled(ctx) } {
-        const NAME: &[u8] = b"Heuristics.Encrypted.7Zip\0";
-        unsafe { cli_append_potentially_unwanted(ctx, NAME.as_ptr().cast()) }
+fn report_encrypted(ctx: &ScanContext<'_>) -> cl_error_t {
+    if ctx.heuristic_enabled(HEURISTIC_ENCRYPTED_ARCHIVE) {
+        const NAME: &CStr = match CStr::from_bytes_with_nul(b"Heuristics.Encrypted.7Zip\0") {
+            Ok(name) => name,
+            Err(_) => panic!("invalid 7z heuristic name"),
+        };
+        ctx.append_heuristic(NAME)
     } else {
         cl_error_t_CL_SUCCESS
+    }
+}
+
+fn scan_entry(ctx: &ScanContext<'_>, temp: TempFile, name: &CStr) -> cl_error_t {
+    let (result, cleanup) = temp.scan(ctx, Some(name));
+    if result == cl_error_t_CL_SUCCESS {
+        cleanup
+    } else {
+        result
     }
 }
 
@@ -263,18 +159,8 @@ fn is_unsupported_error(error: &SevenZError) -> bool {
     )
 }
 
-unsafe fn scan_impl(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
-    if ctx.is_null() || unsafe { (*ctx).fmap.is_null() } {
-        return cl_error_t_CL_ERROR;
-    }
-    let fmap = match FMap::try_from(unsafe { (*ctx).fmap }) {
-        Ok(fmap) => fmap,
-        Err(error) => {
-            warn!("Unable to access 7z fmap: {error}");
-            return cl_error_t_CL_ERROR;
-        }
-    };
-    let source = match FMapReader::new(fmap, offset) {
+fn scan_impl(ctx: &ScanContext<'_>, offset: usize) -> cl_error_t {
+    let source = match FMapReader::new(ctx.fmap(), offset) {
         Ok(source) => source,
         Err(error) => {
             debug!("Invalid 7z source: {error}");
@@ -287,7 +173,7 @@ unsafe fn scan_impl(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
         DECODER_MEMORY_LIMIT_KB,
     ) {
         Ok(archive) => archive,
-        Err(error) if is_encrypted_error(&error) => return unsafe { report_encrypted(ctx) },
+        Err(error) if is_encrypted_error(&error) => return report_encrypted(ctx),
         Err(error) if is_unsupported_error(&error) => {
             debug!("Unsupported 7z archive: {error}");
             return cl_error_t_CL_SUCCESS;
@@ -314,30 +200,23 @@ unsafe fn scan_impl(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
             continue;
         }
 
-        let limit = unsafe { check_scan_limits("7unz", ctx, 0, 0, 0) };
+        let limit = ctx.check_limits("7unz", 0);
         if limit != cl_error_t_CL_SUCCESS {
-            return merge_scan_result(scan_result, unsafe { record_limit_result(ctx, limit) });
+            return merge_scan_result(scan_result, record_limit_result(ctx, limit));
         }
 
         let is_encrypted = archive.archive().is_file_encrypted(filepos);
-        if is_encrypted && unsafe { encrypted_heuristic_enabled(ctx) } {
-            return merge_scan_result(scan_result, unsafe { report_encrypted(ctx) });
+        if is_encrypted && ctx.heuristic_enabled(HEURISTIC_ENCRYPTED_ARCHIVE) {
+            return merge_scan_result(scan_result, report_encrypted(ctx));
         }
 
-        let metadata = unsafe {
-            scan_archive_metadata(
-                ctx,
-                &entry.name,
-                // Preserve the old 7z C scanner's signature-visible value.
-                // A folder's packed size cannot be attributed reliably to
-                // one member, especially for solid archives.
-                0,
-                usize::try_from(entry.size).unwrap_or(usize::MAX),
-                is_encrypted,
-                filepos,
-                if entry.has_crc { entry.crc as i32 } else { 0 },
-            )
-        };
+        let metadata = ctx.scan_metadata(
+            &entry.name,
+            usize::try_from(entry.size).unwrap_or(usize::MAX),
+            is_encrypted,
+            filepos,
+            if entry.has_crc { entry.crc as i32 } else { 0 },
+        );
         if metadata != cl_error_t_CL_SUCCESS {
             return merge_scan_result(scan_result, metadata);
         }
@@ -348,10 +227,9 @@ unsafe fn scan_impl(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
             return Ok(EntryDecision::Continue);
         }
 
-        let limit = unsafe { check_scan_limits("7unz", ctx, 0, 0, 0) };
+        let limit = ctx.check_limits("7unz", 0);
         if limit != cl_error_t_CL_SUCCESS {
-            scan_result =
-                merge_scan_result(scan_result, unsafe { record_limit_result(ctx, limit) });
+            scan_result = merge_scan_result(scan_result, record_limit_result(ctx, limit));
             return Ok(EntryDecision::Stop);
         }
 
@@ -370,7 +248,7 @@ unsafe fn scan_impl(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
                     // discard bytes the decoder already produced. Scan the
                     // bounded partial output before reporting the format error.
                     if let Some(temp) = temp.take() {
-                        let entry_result = unsafe { temp.scan(ctx, &name) };
+                        let entry_result = scan_entry(ctx, temp, &name);
                         scan_result = merge_scan_result(scan_result, entry_result);
                         if entry_result != cl_error_t_CL_SUCCESS {
                             return Ok(EntryDecision::Stop);
@@ -386,10 +264,9 @@ unsafe fn scan_impl(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
                 io::Error::new(io::ErrorKind::InvalidData, "7z extracted size overflow")
             })?;
             // Enforce limits using bytes actually produced, never entry.size.
-            let limit = unsafe { check_scan_limits("7unz", ctx, actual_size, 0, 0) };
+            let limit = ctx.check_limits("7unz", actual_size);
             if limit != cl_error_t_CL_SUCCESS {
-                scan_result =
-                    merge_scan_result(scan_result, unsafe { record_limit_result(ctx, limit) });
+                scan_result = merge_scan_result(scan_result, record_limit_result(ctx, limit));
                 // A size limit applies to the current compression block. Skip
                 // its remaining members, but let independent later blocks scan.
                 return Ok(if limit == cl_error_t_CL_EMAXSIZE {
@@ -399,7 +276,7 @@ unsafe fn scan_impl(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
                 });
             }
             if temp.is_none() {
-                temp = match unsafe { TempFile::create(ctx) } {
+                temp = match ctx.temp_file() {
                     Ok(temp) => Some(temp),
                     Err(error) => {
                         scan_result = merge_scan_result(scan_result, error);
@@ -418,7 +295,7 @@ unsafe fn scan_impl(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
         if let Some(temp) = temp {
             // Consume the temp file so each entry is scanned once; explicit
             // cleanup also lets us report unlink failures to the caller.
-            let entry_result = unsafe { temp.scan(ctx, &name) };
+            let entry_result = scan_entry(ctx, temp, &name);
             scan_result = merge_scan_result(scan_result, entry_result);
             if entry_result != cl_error_t_CL_SUCCESS {
                 return Ok(EntryDecision::Stop);
@@ -430,7 +307,7 @@ unsafe fn scan_impl(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
     match extraction {
         Ok(()) => scan_result,
         Err(error) if is_encrypted_error(&error) => {
-            merge_scan_result(scan_result, unsafe { report_encrypted(ctx) })
+            merge_scan_result(scan_result, report_encrypted(ctx))
         }
         Err(error) if is_unsupported_error(&error) => {
             debug!("Unsupported 7z compression method: {error}");
@@ -447,9 +324,21 @@ unsafe fn scan_impl(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
     }
 }
 
+/// Scan a 7z archive at the specified offset in the current layer.
+///
+/// # Safety
+///
+/// A non-null `ctx` must be valid for the entire scanner call, as required by
+/// `ScanContext::new`.
 #[no_mangle]
 pub unsafe extern "C" fn scan_7z(ctx: *mut cli_ctx, offset: usize) -> cl_error_t {
-    match panic::catch_unwind(AssertUnwindSafe(|| unsafe { scan_impl(ctx, offset) })) {
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        let Some(ctx) = (unsafe { ScanContext::new(ctx) }) else {
+            warn!("Unable to access 7z scan context or fmap");
+            return cl_error_t_CL_ERROR;
+        };
+        scan_impl(&ctx, offset)
+    })) {
         // Malformed archives are logged by scan_impl. Keep the established
         // archive-scanner policy of treating them as clean here so a malformed
         // nested archive cannot prevent its parent's later entries from being
@@ -468,5 +357,45 @@ pub unsafe extern "C" fn scan_7z(ctx: *mut cli_ctx, offset: usize) -> cl_error_t
             }
             cl_error_t_CL_ERROR
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn malformed_file_table_respects_metadata_memory_limit() {
+        // The header fits in 1 KiB, but its 32 declared entries do not. The
+        // filename property is truncated, so this is not a valid archive.
+        let mut header = [0; 64];
+        header[..5].copy_from_slice(&[0x01, 0x05, 32, 0x11, 60]);
+        let checksum = |bytes: &[u8]| {
+            let mut crc = flate2::Crc::new();
+            crc.update(bytes);
+            crc.sum().to_le_bytes()
+        };
+        let mut start = [0; 20];
+        start[8..16].copy_from_slice(&(header.len() as u64).to_le_bytes());
+        start[16..20].copy_from_slice(&checksum(&header));
+
+        let mut archive = Vec::from(*b"7z\xbc\xaf\x27\x1c\x00\x04");
+        archive.extend_from_slice(&checksum(&start));
+        archive.extend_from_slice(&start);
+        archive.extend_from_slice(&header);
+
+        let limited =
+            ArchiveReader::new_with_memory_limit(Cursor::new(&archive), Password::empty(), 1);
+        let error = limited.err();
+        assert!(
+            matches!(error, Some(SevenZError::MaxMemLimited { .. })),
+            "{error:?}"
+        );
+
+        let larger =
+            ArchiveReader::new_with_memory_limit(Cursor::new(&archive), Password::empty(), 64);
+        assert!(larger.is_err());
+        assert!(!matches!(larger, Err(SevenZError::MaxMemLimited { .. })));
     }
 }
