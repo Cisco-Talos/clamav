@@ -73,6 +73,7 @@ static int onas_ddd_watch_hierarchy(const char *pathname, size_t len, int fd, ui
 static int onas_ddd_unwatch(const char *pathname, int fan_fd, int in_fd);
 static int onas_ddd_unwatch_hierarchy(const char *pathname, size_t len, int fd, uint32_t type);
 static cl_error_t onas_ddd_exclude_regex(const char *pattern);
+static void *onas_ddd_setup_failed(void);
 
 static void onas_ddd_handle_in_moved_to(struct onas_context *ctx, const char *path, const char *child_path, const struct inotify_event *event, int wd, uint64_t in_mask);
 static void onas_ddd_handle_in_create(struct onas_context *ctx, const char *path, const char *child_path, const struct inotify_event *event, int wd, uint64_t in_mask);
@@ -429,6 +430,23 @@ done:
     return status;
 }
 
+/**
+ * @brief Logs that the DDD thread could not finish setting up, and stops clamonacc.
+ *
+ * The DDD thread adds every inotify watch and fanotify mark for OnAccessIncludePath and
+ * --watch-list only after this setup. If it returned early and clamonacc kept running, on-access
+ * scanning would silently do nothing, so stop clamonacc instead, as the thread already does when
+ * the kernel refuses its watches.
+ *
+ * @return NULL, for the thread to return
+ */
+static void *onas_ddd_setup_failed(void)
+{
+    logg(LOGG_ERROR, "ClamInotif: could not set up the directories to watch, so on-access scanning is not active; stopping clamonacc\n");
+    kill(getpid(), SIGTERM);
+    return NULL;
+}
+
 cl_error_t onas_enable_inotif_ddd(struct onas_context **ctx)
 {
 
@@ -509,13 +527,13 @@ void *onas_ddd_th(void *arg)
     onas_in_fd = inotify_init1(IN_NONBLOCK);
     if (onas_in_fd == -1) {
         logg(LOGG_ERROR, "ClamInotif: could not init inotify\n");
-        return NULL;
+        return onas_ddd_setup_failed();
     }
 
     ret = onas_ddd_init(0, ONAS_DEFAULT_HT_SIZE);
     if (ret) {
         logg(LOGG_ERROR, "ClamInotif: failed to initialize DDD system\n");
-        return NULL;
+        return onas_ddd_setup_failed();
     }
 
     logg(LOGG_DEBUG, "ClamInotif: dynamically determining directory hierarchy...\n");
@@ -523,7 +541,7 @@ void *onas_ddd_th(void *arg)
 
     if (!optget(ctx->opts, "watch-list")->enabled && !optget(ctx->clamdopts, "OnAccessIncludePath")->enabled) {
         logg(LOGG_ERROR, "ClamInotif: Please specify at least one path with OnAccessIncludePath\n");
-        return NULL;
+        return onas_ddd_setup_failed();
     }
 
     pt_tmpdir = optget(ctx->clamdopts, "TemporaryDirectory");
@@ -554,7 +572,7 @@ void *onas_ddd_th(void *arg)
             if (onas_ht_get(ddd_ht, pt->strarg, strlen(pt->strarg), NULL) != CL_SUCCESS) {
                 if (onas_ht_add_hierarchy(ddd_ht, pt->strarg)) {
                     logg(LOGG_ERROR, "ClamInotif: can't include '%s'\n", pt->strarg);
-                    return NULL;
+                    return onas_ddd_setup_failed();
                 } else {
                     logg(LOGG_INFO, "ClamInotif: watching '%s' (and all sub-directories)\n", pt->strarg);
                 }
@@ -572,7 +590,7 @@ void *onas_ddd_th(void *arg)
         include_list = onas_get_opt_list(pt->strarg, &num_indirs, &err);
         if (NULL == include_list) {
             logg(LOGG_ERROR, "ClamInotif: could not parse include list (%s)\n", cl_strerror(err));
-            return NULL;
+            return onas_ddd_setup_failed();
         }
 
         idx = 0;
@@ -595,7 +613,7 @@ void *onas_ddd_th(void *arg)
 
                 if (onas_ht_add_hierarchy(ddd_ht, include_list[idx])) {
                     logg(LOGG_ERROR, "ClamInotif: can't include '%s'\n", include_list[idx]);
-                    return NULL;
+                    return onas_ddd_setup_failed();
                 } else {
                     logg(LOGG_INFO, "ClamInotif: watching '%s' (and all sub-directories)\n", include_list[idx]);
                 }
@@ -609,7 +627,7 @@ void *onas_ddd_th(void *arg)
     if ((pt = optget(ctx->clamdopts, "OnAccessExcludePath"))->enabled) {
         while (pt) {
             if (CL_SUCCESS != onas_ddd_exclude_regex(pt->strarg)) {
-                return NULL;
+                return onas_ddd_setup_failed();
             }
             pt = (struct optstruct *)pt->nextarg;
         }
@@ -623,7 +641,7 @@ void *onas_ddd_th(void *arg)
         exclude_list = onas_get_opt_list(pt->strarg, &num_exdirs, &err);
         if (NULL == exclude_list) {
             logg(LOGG_ERROR, "ClamInotif: could not parse exclude list (%s)\n", cl_strerror(err));
-            return NULL;
+            return onas_ddd_setup_failed();
         }
 
         idx = 0;
@@ -631,7 +649,7 @@ void *onas_ddd_th(void *arg)
             if (onas_ht_get(ddd_ht, exclude_list[idx], strlen(exclude_list[idx]), NULL) == CL_SUCCESS) {
                 if (onas_ht_rm_hierarchy(ddd_ht, exclude_list[idx], strlen(exclude_list[idx]), 0)) {
                     logg(LOGG_ERROR, "ClamInotif: can't exclude '%s'\n", exclude_list[idx]);
-                    return NULL;
+                    return onas_ddd_setup_failed();
                 } else {
                     logg(LOGG_INFO, "ClamInotif: excluding '%s' (and all sub-directories)\n", exclude_list[idx]);
                 }
