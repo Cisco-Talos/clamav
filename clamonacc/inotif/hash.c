@@ -820,7 +820,9 @@ int onas_ht_rm_hierarchy(struct onas_ht *ht, const char *pathname, size_t len, i
             snprintf(child_path, size, "%s%s", hnode->pathname, curr->dirname);
         else
             snprintf(child_path, size, "%s/%s", hnode->pathname, curr->dirname);
-        onas_ht_rm_hierarchy(ht, child_path, size, level + 1);
+        /* Pass the path's length, not the buffer's size: the table hashes klen bytes of the key,
+         * so a length that counts the terminating NUL looks in the wrong bucket and finds nothing. */
+        onas_ht_rm_hierarchy(ht, child_path, strlen(child_path), level + 1);
         free(child_path);
     }
 
