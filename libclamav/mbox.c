@@ -2638,6 +2638,24 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
                             if (htmltextPart == -1)
                                 htmltextPart = 0;
                             rc = parseEmailBody(messages[htmltextPart], aText, mctx, recursion_level + 1);
+                            if (rc == VIRUS)
+                                infected = true;
+
+                            /*
+                             * Every part is content (#1890): scan the others
+                             * too, at this level as the mixed handler does.
+                             */
+                            for (i = 0; (i < multiparts) && !infected && (rc != MAXREC); i++) {
+                                if ((i == htmltextPart) || (messages[i] == NULL))
+                                    continue;
+                                mainMessage = do_multipart(mainMessage,
+                                                           messages, i, &rc, mctx,
+                                                           messageIn, &aText, recursion_level);
+                                if (rc == VIRUS)
+                                    infected = true;
+                                if (rc == OK_ATTACHMENTS_NOT_SAVED)
+                                    rc = OK;
+                            }
                         }
                         break;
                     default:
