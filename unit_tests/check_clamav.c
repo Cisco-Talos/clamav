@@ -936,6 +936,79 @@ static int get_test_file(int i, char *file, unsigned fsize, unsigned long *size)
     return fd;
 }
 
+/* ASPack stub tables hold shift counts read straight from the file (#1896, #1897).
+ * Each case patches clam-aspack.exe so a count is out of range; the unpacker must
+ * give up and the scan must still finish. Meaningful under -fsanitize=shift. */
+static const struct {
+    const char *name;
+    size_t offset; /* from the ASPack 2.12 stub base (entry point - 1) */
+    size_t len;
+    uint8_t value;
+} aspack_bad_tables[] = {
+    {"init multiplier >= 32", 0x70e, 1, 0xcb},
+    {"long-match width > 24", 0x6d6 + 0x1c, 28, 0x60},
+    {"distance width > 24", 0x6d6 + 0x38, 58, 0x1c},
+};
+
+START_TEST(test_aspack_out_of_range_shift_counts)
+{
+    char file[PATH_MAX];
+    const char *virname       = NULL;
+    unsigned long int scanned = 0;
+    struct cl_scan_options options;
+    cl_fmap_t *map;
+    cl_error_t ret;
+    FILE *f;
+    uint8_t *data;
+    long size;
+    uint32_t pe, ep_rva, ep = 0;
+    uint16_t nsect, optsz, k;
+
+    snprintf(file, sizeof(file), OBJDIR PATHSEP "input" PATHSEP "clamav_hdb_scanfiles" PATHSEP "clam-aspack.exe");
+    f = fopen(file, "rb");
+    ck_assert_msg(f != NULL, "open %s", file);
+    ck_assert(fseek(f, 0, SEEK_END) == 0);
+    size = ftell(f);
+    ck_assert(size > 0x40);
+    rewind(f);
+    data = malloc(size);
+    ck_assert(data != NULL);
+    ck_assert(fread(data, 1, size, f) == (size_t)size);
+    fclose(f);
+
+    /* Find the entry point's file offset. */
+    pe = cli_readint32(data + 0x3c);
+    ck_assert(pe + 0x100 < (uint32_t)size);
+    nsect  = cli_readint16(data + pe + 6);
+    optsz  = cli_readint16(data + pe + 20);
+    ep_rva = cli_readint32(data + pe + 24 + 16);
+    for (k = 0; k < nsect; k++) {
+        const uint8_t *sh = data + pe + 24 + optsz + 40 * k;
+        uint32_t vsz = cli_readint32(sh + 8), rva = cli_readint32(sh + 12);
+        uint32_t rsz = cli_readint32(sh + 16), raw = cli_readint32(sh + 20);
+        if (ep_rva >= rva && ep_rva < rva + (vsz > rsz ? vsz : rsz))
+            ep = raw + (ep_rva - rva);
+    }
+    ck_assert_msg(ep != 0, "entry point not found");
+    /* The test sample is ASPack 2.12: check its marker before patching. */
+    ck_assert(ep + 0x3b9 + 6 <= (uint32_t)size);
+    ck_assert(0 == memcmp(data + ep + 0x3b9, "\x68\x00\x00\x00\x00\xc3", 6));
+
+    ck_assert(ep - 1 + aspack_bad_tables[_i].offset + aspack_bad_tables[_i].len <= (uint32_t)size);
+    memset(data + ep - 1 + aspack_bad_tables[_i].offset, aspack_bad_tables[_i].value, aspack_bad_tables[_i].len);
+
+    memset(&options, 0, sizeof(options));
+    options.parse |= ~0;
+    map = cl_fmap_open_memory(data, size);
+    ck_assert(map != NULL);
+    ret = cl_scanmap_callback(map, "aspack-bad-table", &virname, &scanned, g_engine, &options, NULL);
+    ck_assert_msg(ret == CL_CLEAN || ret == CL_VIRUS, "%s: scan returned %s",
+                  aspack_bad_tables[_i].name, cl_strerror(ret));
+    cl_fmap_close(map);
+    free(data);
+}
+END_TEST
+
 #ifndef _WIN32
 static off_t pread_cb(void *handle, void *buf, size_t count, off_t offset)
 {
@@ -1647,6 +1720,8 @@ static Suite *test_cl_suite(void)
     tcase_add_loop_test(tc_cl_scan, test_cl_scanfile, 0, expect);
     tcase_add_loop_test(tc_cl_scan, test_cl_scanfile_allscan, 0, expect);
     tcase_add_test(tc_cl_scan, test_xar_incomplete_scan_is_not_clean_cached);
+    tcase_add_loop_test(tc_cl_scan, test_aspack_out_of_range_shift_counts, 0,
+                        sizeof(aspack_bad_tables) / sizeof(aspack_bad_tables[0]));
     tcase_add_loop_test(tc_cl_scan, test_cl_scandesc_callback, 0, expect);
     tcase_add_loop_test(tc_cl_scan, test_cl_scandesc_callback_allscan, 0, expect);
     tcase_add_loop_test(tc_cl_scan, test_cl_scanfile_callback, 0, expect);

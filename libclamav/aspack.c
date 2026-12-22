@@ -300,6 +300,8 @@ static int decrypt(struct ASPK *stream, uint8_t *stuff, uint32_t size, uint8_t *
             gen = getdec(stream, 1, &oob);
             if (oob || gen >= 0x56) return 0;
             hlp = stuff[gen + 0x1c];
+            /* Bit widths come from the stub and must fit the 24-bit window (#1896). */
+            if (hlp > 24) return 0;
             if (!readstream(stream)) return 0;
             backsize += stuff[gen] + (((stream->hash >> (8 - stream->bitpos)) & 0xffffff) >> (0x18 - hlp));
             stream->bitpos += hlp;
@@ -309,11 +311,13 @@ static int decrypt(struct ASPK *stream, uint8_t *stuff, uint32_t size, uint8_t *
         gen    = stuff[backbytes + 0x38];
 
         if (!stream->dict_ok || gen < 3) {
+            if (gen > 24) return 0;
             if (!readstream(stream)) return 0;
             useold += ((stream->hash >> (8 - stream->bitpos)) & 0xffffff) >> (24 - gen);
             stream->bitpos += gen;
         } else {
             gen -= 3;
+            if (gen > 24) return 0;
             if (!readstream(stream)) return 0;
             useold += ((((stream->hash >> (8 - stream->bitpos)) & 0xffffff) >> (24 - gen)) * 8);
             stream->bitpos += gen;
@@ -403,6 +407,16 @@ int unaspack(uint8_t *image, unsigned int size, struct cli_exe_section *sections
 
     blocks = image + ep + blocks_offset;
 
+    /* The stub's stream init multipliers are shift counts for 1 << n below.
+     * Reject a table that cannot be shifted into 32 bits (#1897). */
+    for (i = 0; i < 58; i++) {
+        if (ep + i + stream_init_multiplier_offset < size &&
+            image[ep + i + stream_init_multiplier_offset] >= 32) {
+            cli_dbgmsg("Aspack: invalid stream init multiplier\n");
+            return 0;
+        }
+    }
+
     if (!(wrkbuf = calloc(0x1800, sizeof(uint8_t)))) {
         cli_dbgmsg("Aspack: Unable to allocate dictionary\n");
         return 0;
@@ -419,7 +433,7 @@ int unaspack(uint8_t *image, unsigned int size, struct cli_exe_section *sections
     for (i = 0; i < 58; i++) {
         stream.init_array[i] = j;
         if (ep + i + stream_init_multiplier_offset < size) {
-            j += (1 << image[ep + i + stream_init_multiplier_offset]);
+            j += ((uint32_t)1 << image[ep + i + stream_init_multiplier_offset]);
         }
     }
 
