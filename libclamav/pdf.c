@@ -964,16 +964,18 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
         bytes_remaining--;
     }
 
-    if ((bytes_remaining > 0) && (*index == ' ')) {
+    /*
+     * If no Generation ID follows (e.g. "/Length 68 /Filter ..." or "/Length 68 >>"),
+     * the first value was the direct length.
+     */
+    if ((bytes_remaining > 1) && (*index == ' ') &&
+        (CL_SUCCESS == cli_strntol_wrap(index + 1, bytes_remaining - 1, 0, 10, &temp_long))) {
         unsigned long genid;
 
         index++;
         bytes_remaining--;
 
-        if (CL_SUCCESS != cli_strntol_wrap(index, bytes_remaining, 0, 10, &temp_long)) {
-            cli_dbgmsg("find_length: failed to parse object genid\n");
-            return 0;
-        } else if (temp_long < 0) {
+        if (temp_long < 0) {
             cli_dbgmsg("find_length: Encountered invalid negative object genid (%ld).\n", temp_long);
             return 0;
         }
@@ -1571,7 +1573,7 @@ cl_error_t pdf_extract_obj(struct pdf_struct *pdf, struct pdf_obj *obj, uint32_t
              * Calculate the length using the stream size, and trimming
              * off any newline/carriage returns from the end of the stream.
              */
-            const char *q = start + obj->stream_size;
+            const char *q = obj->stream + obj->stream_size;
             length        = obj->stream_size;
             q--;
 
