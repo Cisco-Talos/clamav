@@ -326,7 +326,7 @@ impl<'a> UnlinkOp<'a> {
 
         if !db_name
             .chars()
-            .all(|x: char| x.is_alphanumeric() || x == '.' || x == '_')
+            .all(|x: char| x.is_ascii_alphanumeric() || x == '.' || x == '_')
         {
             // DB Name contains invalid characters.
             return Err(InputError::InvalidDBNameForbiddenCharacters(
@@ -761,7 +761,7 @@ fn cmd_open(ctx: &mut Context, db_name: Option<&[u8]>) -> Result<(), InputError>
 
     if !db_name
         .chars()
-        .all(|x: char| x.is_alphanumeric() || x == '.' || x == '_')
+        .all(|x: char| x.is_ascii_alphanumeric() || x == '.' || x == '_')
     {
         // DB Name contains invalid characters.
         return Err(InputError::InvalidDBNameForbiddenCharacters(
@@ -1440,6 +1440,40 @@ mod tests {
                 Err(InputError::MissingParameter(cmd, "parameters")) if cmd == command
             ));
         }
+    }
+
+    #[test]
+    fn open_rejects_non_ascii_db_name() {
+        let mut ctx = Context::default();
+
+        assert!(matches!(
+            process_line(&mut ctx, "OPEN 7777777\u{0477}J2\n".as_bytes()),
+            Err(InputError::InvalidDBNameForbiddenCharacters(_))
+        ));
+        assert!(ctx.open_db.is_none());
+    }
+
+    #[test]
+    fn open_accepts_ascii_db_name() {
+        let mut ctx = Context::default();
+
+        assert!(process_line(&mut ctx, b"OPEN daily_1.ldb\n").is_ok());
+        assert_eq!(ctx.open_db.as_deref(), Some("daily_1.ldb"));
+    }
+
+    #[test]
+    fn unlink_rejects_non_ascii_db_name() {
+        assert!(matches!(
+            UnlinkOp::new("\u{06ac}a.hdb".as_bytes()),
+            Err(InputError::InvalidDBNameForbiddenCharacters(_))
+        ));
+    }
+
+    #[test]
+    fn unlink_accepts_ascii_db_name() {
+        let unlink_op = UnlinkOp::new(b"daily_1.ldb").expect("Should've worked!");
+
+        assert_eq!(unlink_op.db_name, "daily_1.ldb");
     }
 
     /// Helper function to set up a test folder and initialize a pseudo-db file with specified data.
