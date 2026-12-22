@@ -169,8 +169,9 @@ int onas_fan_eloop(struct onas_context **ctx)
     } while ((ret == -1 && errno == EINTR));
 
     time_t start = time(NULL) - 30;
-    while (((bread = read((*ctx)->fan_fd, buf, sizeof(buf))) > 0) || (errno == EOVERFLOW || errno == EMFILE || errno == EACCES)) {
-        switch (errno) {
+    while (((bread = read((*ctx)->fan_fd, buf, sizeof(buf))) > 0) ||
+           (bread < 0 && (errno == EOVERFLOW || errno == EMFILE || errno == EACCES))) {
+        switch (bread < 0 ? errno : 0) {
             case EOVERFLOW:
                 if (time(NULL) - start >= 30) {
                     logg(LOGG_DEBUG, "ClamFanotif: internal error (failed to read data) ... %s\n", strerror(errno));
@@ -207,20 +208,19 @@ int onas_fan_eloop(struct onas_context **ctx)
             scan = 1;
             if (fmd->fd >= 0) {
                 char *fname       = NULL;
-                cl_error_t status = onas_fan_resolve_path(fmd->fd, &fname);
+                cl_error_t status = cli_get_filepath_from_filedesc(fmd->fd, &fname);
 
                 if (CL_SUCCESS != status) {
-                    int path_errno = errno;
+                    int close_result = close(fmd->fd);
 
-                    close(fmd->fd);
-                    logg(LOGG_ERROR, "ClamFanotif: failed to resolve pathname for file descriptor %d: %s\n", fmd->fd, cl_strerror(status));
-                    if (CL_EOPEN == status && EBADF == path_errno) {
-                        logg(LOGG_INFO, "ClamWorker: fd already closed ... recovering ...\n");
+                    /* An already-closed fd can be missing from /proc/self/fd. */
+                    if (CL_EOPEN == status && -1 == close_result && EBADF == errno) {
+                        logg(LOGG_INFO, "ClamFanotif: fd already closed ... recovering ...\n");
                         fmd = FAN_EVENT_NEXT(fmd, bread);
                         continue;
-                    } else {
-                        return 2;
                     }
+                    logg(LOGG_ERROR, "ClamFanotif: failed to resolve pathname for file descriptor %d: %s\n", fmd->fd, cl_strerror(status));
+                    return 2;
                 }
 
                 if ((check = onas_fan_checkowner(fmd->pid, (*ctx)->clamdopts))) {
@@ -277,6 +277,7 @@ int onas_fan_eloop(struct onas_context **ctx)
                         return 2;
                     }
                 } else {
+                    free(fname);
                     if (fmd->mask & FAN_ALL_PERM_EVENTS) {
                         struct fanotify_response res;
 
@@ -285,22 +286,19 @@ int onas_fan_eloop(struct onas_context **ctx)
 
                         if (-1 == write((*ctx)->fan_fd, &res, sizeof(res))) {
                             close(fmd->fd);
-                            free(fname);
                             logg(LOGG_ERROR, "ClamFanotif: error occurred while excluding event\n");
                             return 2;
                         }
                     }
 
                     if (-1 == close(fmd->fd)) {
+                        int close_errno = errno;
+
                         logg(LOGG_ERROR, "ClamFanotif: error occurred while closing metadata fd, %d\n", fmd->fd);
-                        if (errno == EBADF) {
-                            logg(LOGG_INFO, "ClamFanotif: fd already closed ... recovering ...\n");
-                        } else {
-                            free(fname);
+                        if (EBADF != close_errno)
                             return 2;
-                        }
+                        logg(LOGG_INFO, "ClamFanotif: fd already closed ... recovering ...\n");
                     }
-                    free(fname);
                 }
             }
             fmd = FAN_EVENT_NEXT(fmd, bread);
