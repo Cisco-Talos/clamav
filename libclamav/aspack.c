@@ -309,14 +309,15 @@ static int decrypt(struct ASPK *stream, uint8_t *stuff, uint32_t size, uint8_t *
 
         useold = stream->init_array[backbytes];
         gen    = stuff[backbytes + 0x38];
-        if (gen > 24) return 0;
 
         if (!stream->dict_ok || gen < 3) {
+            if (gen > 24) return 0;
             if (!readstream(stream)) return 0;
             useold += ((stream->hash >> (8 - stream->bitpos)) & 0xffffff) >> (24 - gen);
             stream->bitpos += gen;
         } else {
             gen -= 3;
+            if (gen > 24) return 0;
             if (!readstream(stream)) return 0;
             useold += ((((stream->hash >> (8 - stream->bitpos)) & 0xffffff) >> (24 - gen)) * 8);
             stream->bitpos += gen;
