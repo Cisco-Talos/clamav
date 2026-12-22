@@ -760,6 +760,14 @@ cl_error_t cl_engine_set_num(struct cl_engine *engine, enum cl_engine_field fiel
             if (num == CL_BYTECODE_MODE_TEST)
                 cli_infomsg(NULL, "bytecode engine in test mode\n");
             break;
+        case CL_ENGINE_BM_SEED_BITMAP:
+            if (engine->dboptions & CL_DB_COMPILED)
+                return CL_EARG;
+            if (num)
+                engine->engine_options |= ENGINE_OPTIONS_BM_SEED_BITMAP;
+            else
+                engine->engine_options &= ~ENGINE_OPTIONS_BM_SEED_BITMAP;
+            break;
         case CL_ENGINE_DISABLE_CACHE:
             if (num) {
                 engine->engine_options |= ENGINE_OPTIONS_DISABLE_CACHE;
@@ -888,6 +896,8 @@ long long cl_engine_get_num(const struct cl_engine *engine, enum cl_engine_field
             return engine->bytecode_timeout;
         case CL_ENGINE_BYTECODE_MODE:
             return engine->bytecode_mode;
+        case CL_ENGINE_BM_SEED_BITMAP:
+            return !!(engine->engine_options & ENGINE_OPTIONS_BM_SEED_BITMAP);
         case CL_ENGINE_DISABLE_CACHE:
             return engine->engine_options & ENGINE_OPTIONS_DISABLE_CACHE;
         case CL_ENGINE_CACHE_SIZE:

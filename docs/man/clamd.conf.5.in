@@ -628,6 +628,12 @@ Alert on raw DMG image files containing partition intersections.
 .br
 Default: no
 .TP
+\fBBMSeedBitmap\fR
+Use a 2 MiB bitmap per engine to skip three-byte sequences absent from generic Boyer-Moore patterns.
+Performance depends on the database and CPU. If allocation fails, scanning continues without the bitmap.
+.br
+Default: no
+.TP
 \fBDisableCache\fR
 This option allows you to disable the caching feature of the engine.
 .br

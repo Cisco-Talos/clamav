@@ -6126,6 +6126,8 @@ cl_error_t cl_engine_compile(struct cl_engine *engine)
 
     for (i = 0; i < CLI_MTARGETS; i++) {
         if ((root = engine->root[i])) {
+            if (engine->engine_options & ENGINE_OPTIONS_BM_SEED_BITMAP)
+                cli_bm_prepare_exact_seeds(root);
             if ((ret = cli_ac_buildtrie(root)))
                 return ret;
             TASK_COMPLETE();

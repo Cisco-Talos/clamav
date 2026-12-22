@@ -130,6 +130,11 @@ cl_error_t cli_bm_addpatt(struct cli_matcher *root, struct cli_bm_patt *pattern,
             pattern->offset_min = root->bm_patterns;
     }
 
+    /* A late insertion invalidates any previously compiled filter. */
+    if (root->bm_exact_seeds) {
+        free(root->bm_exact_seeds);
+        root->bm_exact_seeds = NULL;
+    }
     root->bm_patterns++;
     return CL_SUCCESS;
 }
@@ -213,10 +218,44 @@ void cli_bm_freeoff(struct cli_bm_off *data)
     data->offtab = NULL;
 }
 
+static inline uint32_t bm_exact_seed(const unsigned char *bytes)
+{
+    return ((uint32_t)bytes[0] << 16) | ((uint32_t)bytes[1] << 8) | bytes[2];
+}
+
+void cli_bm_prepare_exact_seeds(struct cli_matcher *root)
+{
+    unsigned int slot;
+    uint8_t *seeds;
+
+    /* Only the generic, unit-shift scan visits every three-byte window. */
+    if (root->type != TARGET_GENERIC || root->bm_offmode || !root->bm_patterns ||
+        !root->bm_suffix || root->bm_exact_seeds || BM_MIN_LENGTH != BM_BLOCK_SIZE || BM_BLOCK_SIZE != 3)
+        return;
+
+    /* One bit per possible three-byte seed. Allocation failure leaves the
+     * original hash lookup intact. Use the final load-balanced patterns. */
+    seeds = cli_max_calloc(1u << 21, 1);
+    if (!seeds)
+        return;
+    for (slot = 0; slot <= HASH(255, 255, 255); ++slot) {
+        const struct cli_bm_patt *patt;
+        for (patt = root->bm_suffix[slot]; patt; patt = patt->next) {
+            uint32_t seed = bm_exact_seed(patt->pattern);
+            seeds[seed >> 3] |= (uint8_t)(1u << (seed & 7u));
+        }
+    }
+    root->bm_exact_seeds = seeds;
+    cli_dbgmsg("Boyer-Moore seed bitmap built for %u generic patterns\n", root->bm_patterns);
+}
+
 void cli_bm_free(struct cli_matcher *root)
 {
     struct cli_bm_patt *patt, *prev;
     uint16_t i, size = HASH(255, 255, 255) + 1;
+
+    free(root->bm_exact_seeds);
+    root->bm_exact_seeds = NULL;
 
     if (root->bm_shift)
         MPOOL_FREE(root->mempool, root->bm_shift);
@@ -274,7 +313,15 @@ cl_error_t cli_bm_scanbuff(const unsigned char *buffer, uint32_t length, const c
             return CL_CLEAN;
         i += offdata->offtab[offdata->pos] - offset;
     }
+    const uint8_t *seeds = offdata ? NULL : root->bm_exact_seeds;
     for (; i < length - BM_BLOCK_SIZE + 1;) {
+        if (seeds) {
+            uint32_t seed = bm_exact_seed(buffer + i);
+            if (!(seeds[seed >> 3] & (1u << (seed & 7u)))) {
+                ++i;
+                continue;
+            }
+        }
         idx   = HASH(buffer[i], buffer[i + 1], buffer[i + 2]);
         shift = root->bm_shift[idx];
 

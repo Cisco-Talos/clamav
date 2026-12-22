@@ -280,6 +280,12 @@ Maximum recursive calls to the PCRE match function (default: 2000).
 \fB\-\-pcre-max-filesize=#n\fR
 Maximum size file to perform PCRE subsig matching (default: 100 MB).
 .TP
+\fB\-\-bm\-seed\-bitmap[=yes/no]\fR
+Use a 2 MiB bitmap per engine to skip three-byte sequences absent from generic Boyer-Moore patterns.
+Performance depends on the database and CPU. If allocation fails, scanning continues without the bitmap.
+.br
+Default: no
+.TP
 \fB\-\-disable\-cache\fR
 Disable caching and cache checks for hash sums of scanned files.
 .TP

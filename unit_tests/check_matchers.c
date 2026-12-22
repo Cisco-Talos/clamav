@@ -514,6 +514,58 @@ START_TEST(test_ac_scanbuff_allscan_ex)
 }
 END_TEST
 
+START_TEST(test_bm_seed_bitmap_option)
+{
+    struct cl_engine *engine = cl_engine_new();
+    struct cl_settings *settings;
+    int err = 0;
+
+    ck_assert_ptr_nonnull(engine);
+    ck_assert_int_eq(cl_engine_get_num(engine, CL_ENGINE_BM_SEED_BITMAP, &err), 0);
+    ck_assert_int_eq(err, CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_BM_SEED_BITMAP, 1), CL_SUCCESS);
+    settings = cl_engine_settings_copy(engine);
+    ck_assert_ptr_nonnull(settings);
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_BM_SEED_BITMAP, 0), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_get_num(engine, CL_ENGINE_BM_SEED_BITMAP, &err), 0);
+    ck_assert_int_eq(cl_engine_settings_apply(engine, settings), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_get_num(engine, CL_ENGINE_BM_SEED_BITMAP, &err), 1);
+    cl_engine_settings_free(settings);
+    cl_engine_free(engine);
+}
+END_TEST
+
+START_TEST(test_bm_exact_seeds)
+{
+    struct cli_matcher *root = ctx.engine->root[TARGET_GENERIC];
+    const char *name = NULL;
+    const unsigned char hit[] = {0, 0xde, 0xad, 0xbe, 0xef};
+    const unsigned char late[] = {0xff, 0xff, 0xff, 0x01};
+
+    ck_assert_int_eq(cli_bm_init(root), CL_SUCCESS);
+    cli_bm_prepare_exact_seeds(root);
+    ck_assert_ptr_null(root->bm_exact_seeds);
+
+    /* Shared initial bytes force the second pattern to use a later seed. */
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "First", "deadbe00", 0, 0, 0, "*", NULL, 0), CL_SUCCESS);
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "Second", "deadbeef", 0, 0, 0, "*", NULL, 0), CL_SUCCESS);
+    cli_bm_prepare_exact_seeds(root);
+    ck_assert_ptr_nonnull(root->bm_exact_seeds);
+    ck_assert_int_eq(cli_bm_scanbuff(hit, sizeof(hit) - 1, &name, NULL, root, 0, NULL, NULL, NULL), CL_CLEAN);
+    ck_assert_int_eq(cli_bm_scanbuff(hit, sizeof(hit), &name, NULL, root, 0, NULL, NULL, NULL), CL_VIRUS);
+    ck_assert_int_eq(strncmp(name, "Second", 6), 0);
+
+    /* A late pattern must remain visible before and after rebuilding. */
+    ck_assert_int_eq(cli_add_content_match_pattern(root, "Late", "ffffff01", 0, 0, 0, "*", NULL, 0), CL_SUCCESS);
+    ck_assert_ptr_null(root->bm_exact_seeds);
+    ck_assert_int_eq(cli_bm_scanbuff(late, sizeof(late), &name, NULL, root, 0, NULL, NULL, NULL), CL_VIRUS);
+    cli_bm_prepare_exact_seeds(root);
+    ck_assert_ptr_nonnull(root->bm_exact_seeds);
+    ck_assert_int_eq(cli_bm_scanbuff(late, sizeof(late), &name, NULL, root, 0, NULL, NULL, NULL), CL_VIRUS);
+    ck_assert_int_eq(strncmp(name, "Late", 4), 0);
+}
+END_TEST
+
 START_TEST(test_bm_scanbuff)
 {
     struct cli_matcher *root;
@@ -705,6 +757,8 @@ Suite *test_matchers_suite(void)
     tcase_add_test(tc_matchers, test_ac_repeated_prefix_does_not_shift_to_repeated_window);
     tcase_add_test(tc_matchers, test_ac_scanbuff_ex);
     tcase_add_test(tc_matchers, test_bm_scanbuff);
+    tcase_add_test(tc_matchers, test_bm_seed_bitmap_option);
+    tcase_add_test(tc_matchers, test_bm_exact_seeds);
     tcase_add_test(tc_matchers, test_pcre_scanbuff);
     tcase_add_test(tc_matchers, test_ac_scanbuff_allscan);
     tcase_add_test(tc_matchers, test_ac_scanbuff_allscan_ex);

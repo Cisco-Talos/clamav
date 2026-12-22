@@ -485,6 +485,8 @@ int main(int argc, char **argv)
 
         if ((opt = optget(opts, "cache-size"))->enabled)
             cl_engine_set_num(engine, CL_ENGINE_CACHE_SIZE, opt->numarg);
+        if (optget(opts, "bm-seed-bitmap")->enabled)
+            cl_engine_set_num(engine, CL_ENGINE_BM_SEED_BITMAP, 1);
         if (optget(opts, "disable-cache")->enabled)
             cl_engine_set_num(engine, CL_ENGINE_DISABLE_CACHE, 1);
 

@@ -136,6 +136,9 @@ typedef void *fuzzyhashmap_t;
 
 struct cli_matcher {
     unsigned int type;
+    /* Use existing alignment space on 64-bit builds. Pooled pattern
+     * addresses break ties in the AC matcher. */
+    uint32_t linked_bcs;
 
     /* Extended Boyer-Moore */
     uint8_t *bm_shift;
@@ -173,8 +176,7 @@ struct cli_matcher {
     /* Fuzzy Image Hash */
     fuzzyhashmap_t fuzzy_hashmap;
 
-    /* Bytecode Tracker */
-    uint32_t linked_bcs;
+    uint8_t *bm_exact_seeds;
 
     /*Store pointers to malloced trans values so that they can be more easily freed*/
     struct cli_ac_node ***trans_array;
