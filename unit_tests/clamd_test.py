@@ -1086,5 +1086,9 @@ class TC(testcase.TestCase):
         assert reply_after_timeout(b'nINSTREAM\n') == b'COMMAND READ TIMED OUT\n'
         # IDSESSION waiting for its next command.
         assert reply_after_timeout(b'zIDSESSION\0') == b'COMMAND READ TIMED OUT\0'
+        if operating_system != 'windows':
+            # FILDES waiting for its file descriptor.
+            assert reply_after_timeout(b'nFILDES\n') == b'COMMAND READ TIMED OUT\n'
+            assert reply_after_timeout(b'zFILDES\0') == b'COMMAND READ TIMED OUT\0'
         # No complete command yet, so the framing is unknown.
         assert reply_after_timeout(b'') == b'COMMAND READ TIMED OUT\n'

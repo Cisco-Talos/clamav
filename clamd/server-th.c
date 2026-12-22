@@ -703,6 +703,8 @@ static const char *parse_dispatch_cmd(client_conn_t *conn, struct fd_buf *buf, s
                 /* put term back */
                 buf->buffer[pos + cmdlen] = term;
                 cmdlen                    = 0;
+                /* keep the framing for a reply sent while waiting */
+                buf->term = term;
                 logg(LOGG_DEBUG_NV, "RECVTH: mode -> MODE_WAITANCILL\n");
                 break;
             }
