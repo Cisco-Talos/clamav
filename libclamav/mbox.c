@@ -2590,6 +2590,8 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
                     case ENCRYPTED:
                         /* MUAs without encryption plugins can display as multipart/mixed,
                          * just scan it*/
+                    case SIGNED:
+                    case PARALLEL:
                     case MIXED:
                     case APPLEDOUBLE: /* not really supported */
                         /*
@@ -2622,23 +2624,6 @@ parseEmailBody(message *messageIn, text *textIn, mbox_ctx *mctx, unsigned int re
                         }
 
                         /* rc = parseEmailBody(NULL, NULL, mctx, recursion_level + 1); */
-                        break;
-                    case SIGNED:
-                    case PARALLEL:
-                        /*
-                         * If we're here it could be because we have a
-                         * multipart/mixed message, consisting of a
-                         * message followed by an attachment. That
-                         * message itself is a multipart/alternative
-                         * message and we need to dig out the plain
-                         * text part of that alternative
-                         */
-                        if (messages) {
-                            htmltextPart = getTextPart(messages, multiparts);
-                            if (htmltextPart == -1)
-                                htmltextPart = 0;
-                            rc = parseEmailBody(messages[htmltextPart], aText, mctx, recursion_level + 1);
-                        }
                         break;
                     default:
                         cli_dbgmsg("Unexpected mime sub type\n");

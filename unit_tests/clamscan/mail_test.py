@@ -2,6 +2,7 @@
 
 """Run clamscan mail parser tests."""
 
+import base64
 import sys
 
 sys.path.append('../unit_tests')
@@ -50,6 +51,40 @@ class TC(testcase.TestCase):
 
         lines.append(line.rstrip())
         return b'\n'.join(lines)
+
+    def test_multipart_signed_and_parallel_scan_every_part(self):
+        self.step_name('Test scanning every part of signed and parallel messages')
+
+        payload = base64.encodebytes(
+            (TC.path_build / 'unit_tests' / 'input' / 'clamav_hdb_scanfiles' / 'clam.exe').read_bytes()
+        )
+        text_part = b'Content-Type: text/html; charset=utf-8\n\n<p>hello</p>\n'
+        attachment = (b'Content-Type: application/octet-stream; name="clam.exe"\n'
+                      b'Content-Transfer-Encoding: base64\n\n' + payload)
+
+        for subtype in ('signed', 'parallel'):
+            for order, parts in (('first', (attachment, text_part)),
+                                 ('last', (text_part, attachment))):
+                filename = 'clam.mail-multipart-{}-{}.eml'.format(subtype, order)
+                testfile = TC.path_tmp / filename
+                testfile.write_bytes(
+                    b'From: sender@example.com\nMIME-Version: 1.0\n'
+                    + b'Content-Type: multipart/' + subtype.encode() + b'; boundary="b"\n\n'
+                    + b''.join(b'--b\n' + part for part in parts) + b'--b--\n'
+                )
+                command = '{valgrind} {valgrind_args} {clamscan} --no-summary -d {path_db} {testfile}'.format(
+                    valgrind=TC.valgrind,
+                    valgrind_args=TC.valgrind_args,
+                    clamscan=TC.clamscan,
+                    path_db=TC.path_build / 'unit_tests' / 'input' / 'clamav.hdb',
+                    testfile=testfile,
+                )
+                output = self.execute_command(command)
+                assert output.ec == 1
+                self.verify_output(
+                    output.out,
+                    expected=[filename + ': ClamAV-Test-File.UNOFFICIAL FOUND'],
+                )
 
     def test_content_disposition_unquoted_escaped_semicolon(self):
         self.step_name('Test escaped semicolon in an unquoted attachment filename')
