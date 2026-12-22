@@ -158,9 +158,7 @@ int onas_fan_eloop(struct onas_context **ctx)
     char buf[4096];
     ssize_t bread;
     struct fanotify_event_metadata *fmd;
-    char proc_fd_fname[1024];
-    char fname[1024];
-    int len, check;
+    int check;
 
     FD_ZERO(&rfds);
     FD_SET((*ctx)->fan_fd, &rfds);
@@ -171,8 +169,9 @@ int onas_fan_eloop(struct onas_context **ctx)
     } while ((ret == -1 && errno == EINTR));
 
     time_t start = time(NULL) - 30;
-    while (((bread = read((*ctx)->fan_fd, buf, sizeof(buf))) > 0) || (errno == EOVERFLOW || errno == EMFILE || errno == EACCES)) {
-        switch (errno) {
+    while (((bread = read((*ctx)->fan_fd, buf, sizeof(buf))) > 0) ||
+           (bread < 0 && (errno == EOVERFLOW || errno == EMFILE || errno == EACCES))) {
+        switch (bread < 0 ? errno : 0) {
             case EOVERFLOW:
                 if (time(NULL) - start >= 30) {
                     logg(LOGG_DEBUG, "ClamFanotif: internal error (failed to read data) ... %s\n", strerror(errno));
@@ -208,21 +207,21 @@ int onas_fan_eloop(struct onas_context **ctx)
             }
             scan = 1;
             if (fmd->fd >= 0) {
-                sprintf(proc_fd_fname, "/proc/self/fd/%d", fmd->fd);
-                errno = 0;
-                len   = readlink(proc_fd_fname, fname, sizeof(fname) - 1);
-                if (len == -1) {
-                    close(fmd->fd);
-                    logg(LOGG_ERROR, "ClamFanotif: internal error (readlink() failed), %d, %s\n", fmd->fd, strerror(errno));
-                    if (errno == EBADF) {
-                        logg(LOGG_INFO, "ClamWorker: fd already closed ... recovering ...\n");
+                char *fname       = NULL;
+                cl_error_t status = cli_get_filepath_from_filedesc(fmd->fd, &fname);
+
+                if (CL_SUCCESS != status) {
+                    int close_result = close(fmd->fd);
+
+                    /* An already-closed fd can be missing from /proc/self/fd. */
+                    if (CL_EOPEN == status && -1 == close_result && EBADF == errno) {
+                        logg(LOGG_INFO, "ClamFanotif: fd already closed ... recovering ...\n");
                         fmd = FAN_EVENT_NEXT(fmd, bread);
                         continue;
-                    } else {
-                        return 2;
                     }
+                    logg(LOGG_ERROR, "ClamFanotif: failed to resolve pathname for file descriptor %d: %s\n", fmd->fd, cl_strerror(status));
+                    return 2;
                 }
-                fname[len] = '\0';
 
                 if ((check = onas_fan_checkowner(fmd->pid, (*ctx)->clamdopts))) {
                     scan = 0;
@@ -237,6 +236,7 @@ int onas_fan_eloop(struct onas_context **ctx)
                     event_data = calloc(1, sizeof(struct onas_scan_event));
                     if (NULL == event_data) {
                         close(fmd->fd);
+                        free(fname);
                         logg(LOGG_ERROR, "ClamFanotif: could not allocate memory for event data struct\n");
                         return 2;
                     }
@@ -250,19 +250,13 @@ int onas_fan_eloop(struct onas_context **ctx)
                     event_data->fmd = malloc(sizeof(struct fanotify_event_metadata));
                     if (NULL == event_data->fmd) {
                         close(fmd->fd);
+                        free(fname);
                         free(event_data);
                         logg(LOGG_ERROR, "ClamFanotif: could not allocate memory for event data struct fmd\n");
                         return 2;
                     }
                     memcpy(event_data->fmd, fmd, sizeof(struct fanotify_event_metadata));
-                    event_data->pathname = cli_safer_strdup(fname);
-                    if (NULL == event_data->pathname) {
-                        close(fmd->fd);
-                        free(event_data->fmd);
-                        free(event_data);
-                        logg(LOGG_ERROR, "ClamFanotif: could not allocate memory for event data struct pathname\n");
-                        return 2;
-                    }
+                    event_data->pathname = fname;
 
                     logg(LOGG_DEBUG, "ClamFanotif: attempting to feed consumer queue\n");
                     /* feed consumer queue */
@@ -283,6 +277,7 @@ int onas_fan_eloop(struct onas_context **ctx)
                         return 2;
                     }
                 } else {
+                    free(fname);
                     if (fmd->mask & FAN_ALL_PERM_EVENTS) {
                         struct fanotify_response res;
 
@@ -297,12 +292,12 @@ int onas_fan_eloop(struct onas_context **ctx)
                     }
 
                     if (-1 == close(fmd->fd)) {
+                        int close_errno = errno;
+
                         logg(LOGG_ERROR, "ClamFanotif: error occurred while closing metadata fd, %d\n", fmd->fd);
-                        if (errno == EBADF) {
-                            logg(LOGG_INFO, "ClamFanotif: fd already closed ... recovering ...\n");
-                        } else {
+                        if (EBADF != close_errno)
                             return 2;
-                        }
+                        logg(LOGG_INFO, "ClamFanotif: fd already closed ... recovering ...\n");
                     }
                 }
             }

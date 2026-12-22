@@ -30,6 +30,13 @@
 // libclamav
 #include "clamav.h"
 #include "others.h"
+#ifdef TEST_CLAMONACC_FANOTIFY
+#include <pthread.h>
+#include "../clamonacc/fanotif/fanotif.h"
+#include "../clamonacc/misc/utils.h"
+#include "../clamonacc/scan/onas_queue.h"
+#include "../clamonacc/scan/thread.h"
+#endif
 #include "matcher.h"
 #include "version.h"
 #include "dsig.h"
@@ -110,6 +117,138 @@ START_TEST(test_cl_debug)
     (void)cli_set_debug_flag(old_status);
 }
 END_TEST
+
+#ifdef TEST_CLAMONACC_FANOTIFY
+/* Drive the real event loop with a pipe and capture its queue submission. */
+pthread_t ddd_pid;
+static struct onas_scan_event *queued_fanotify_event;
+
+int onas_fan_checkowner(int pid, const struct optstruct *opts)
+{
+    UNUSEDPARAM(pid);
+    UNUSEDPARAM(opts);
+    return CHK_CLEAN;
+}
+
+cl_error_t onas_map_context_info_to_event_data(struct onas_context *ctx, struct onas_scan_event **event_data)
+{
+    (*event_data)->fan_fd = ctx->fan_fd;
+    return CL_SUCCESS;
+}
+
+cl_error_t onas_queue_event(struct onas_scan_event *event_data)
+{
+    ck_assert_ptr_null(queued_fanotify_event);
+    queued_fanotify_event = event_data;
+    return CL_SUCCESS;
+}
+
+static void assert_fanotify_queued_path(const char *expected_path, bool include_closed_fd, int initial_errno)
+{
+    struct fanotify_event_metadata events[2] = {{0}};
+    struct onas_context context              = {0};
+    struct onas_context *ctx                 = &context;
+    struct onas_scan_event *event;
+    size_t count = 1;
+    int pipe_fds[2];
+    int fd = open(expected_path, O_CREAT | O_RDONLY, 0600);
+    int result;
+
+    ck_assert_msg(fd >= 0, "open failed for fanotify event: %s", strerror(errno));
+    ck_assert_int_eq(pipe(pipe_fds), 0);
+    context.fan_fd = pipe_fds[0];
+
+    events[0].event_len    = FAN_EVENT_METADATA_LEN;
+    events[0].vers         = FANOTIFY_METADATA_VERSION;
+    events[0].metadata_len = FAN_EVENT_METADATA_LEN;
+    events[0].mask         = FAN_OPEN;
+    events[0].fd           = fd;
+    if (include_closed_fd) {
+        int closed_fd = dup(fd);
+        ck_assert_int_ge(closed_fd, 0);
+        ck_assert_int_eq(close(closed_fd), 0);
+        events[1]    = events[0];
+        events[0].fd = closed_fd;
+        count++;
+    }
+
+    ck_assert_int_eq(write(pipe_fds[1], events, count * sizeof(events[0])), count * sizeof(events[0]));
+    ck_assert_int_eq(close(pipe_fds[1]), 0);
+
+    errno  = initial_errno;
+    result = onas_fan_eloop(&ctx);
+    close(pipe_fds[0]);
+    close(fd);
+
+    event                 = queued_fanotify_event;
+    queued_fanotify_event = NULL;
+    ck_assert_int_ne(result, 2);
+    ck_assert_ptr_nonnull(event);
+    ck_assert_ptr_nonnull(event->fmd);
+    ck_assert_int_eq(event->fmd->fd, fd);
+    ck_assert_str_eq(event->pathname, expected_path);
+    free(event->pathname);
+    free(event->fmd);
+    free(event);
+}
+
+START_TEST(test_onas_fanotify_long_path)
+{
+    char component[121];
+    char *expected_path = cli_safer_strdup(tmpdir);
+    unsigned int i;
+
+    ck_assert_ptr_nonnull(expected_path);
+    memset(component, 'a', sizeof(component) - 1);
+    component[sizeof(component) - 1] = '\0';
+
+    for (i = 0; i < 10; i++) {
+        size_t path_len = strlen(expected_path);
+        size_t new_len  = path_len + 1 + strlen(component) + 1;
+        char *new_path  = realloc(expected_path, new_len);
+
+        ck_assert_ptr_nonnull(new_path);
+        expected_path = new_path;
+        snprintf(expected_path + path_len, new_len - path_len, "/%s", component);
+        ck_assert_msg(0 == mkdir(expected_path, 0700), "mkdir failed for long path component: %s", strerror(errno));
+    }
+
+    {
+        size_t path_len = strlen(expected_path);
+        size_t new_len  = path_len + sizeof("/test-file");
+        char *new_path  = realloc(expected_path, new_len);
+
+        ck_assert_ptr_nonnull(new_path);
+        expected_path = new_path;
+        snprintf(expected_path + path_len, new_len - path_len, "/test-file");
+    }
+
+    ck_assert_msg(strlen(expected_path) > 1024, "test path is not long enough");
+    assert_fanotify_queued_path(expected_path, false, 0);
+    free(expected_path);
+}
+END_TEST
+
+START_TEST(test_onas_fanotify_closed_fd)
+{
+    char path[PATH_MAX];
+    int length = snprintf(path, sizeof(path), "%s/after-closed-fd", tmpdir);
+    ck_assert_int_gt(length, 0);
+    ck_assert_int_lt(length, sizeof(path));
+    assert_fanotify_queued_path(path, true, 0);
+}
+END_TEST
+
+START_TEST(test_onas_fanotify_stale_errno)
+{
+    char path[PATH_MAX];
+    int length = snprintf(path, sizeof(path), "%s/after-stale-errno", tmpdir);
+    ck_assert_int_gt(length, 0);
+    ck_assert_int_lt(length, sizeof(path));
+    assert_fanotify_queued_path(path, false, EACCES);
+}
+END_TEST
+#endif
 
 #ifndef _WIN32
 /* extern const char *cl_retdbdir(void); */
@@ -1615,6 +1754,14 @@ static Suite *test_cl_suite(void)
     tcase_add_test(tc_cl, test_cl_free);
     tcase_add_test(tc_cl, test_cl_build);
     tcase_add_test(tc_cl, test_cl_debug);
+#ifdef TEST_CLAMONACC_FANOTIFY
+    TCase *tc_fanotify = tcase_create("fanotify");
+    suite_add_tcase(s, tc_fanotify);
+    tcase_add_checked_fixture(tc_fanotify, cl_setup, cl_teardown);
+    tcase_add_test(tc_fanotify, test_onas_fanotify_long_path);
+    tcase_add_test(tc_fanotify, test_onas_fanotify_closed_fd);
+    tcase_add_test(tc_fanotify, test_onas_fanotify_stale_errno);
+#endif
 #ifndef _WIN32
     tcase_add_test(tc_cl, test_cl_retdbdir);
 #endif

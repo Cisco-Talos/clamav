@@ -139,6 +139,13 @@ if(LLVM_FOUND)
 endif()
 target_include_directories(check_clamav PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/libclamav ${CMAKE_BINARY_DIR})
 target_compile_definitions(check_clamav PUBLIC OBJDIR="${OBJDIR}" SRCDIR="${SRCDIR}")
+if(TARGET clamonacc AND HAVE_SYS_FANOTIFY_H)
+    target_sources(check_clamav PRIVATE ../clamonacc/fanotif/fanotif.c)
+    target_include_directories(check_clamav PRIVATE
+        ${CMAKE_SOURCE_DIR}/clamd
+        ${CMAKE_SOURCE_DIR}/clamonacc)
+    target_compile_definitions(check_clamav PRIVATE TEST_CLAMONACC_FANOTIFY)
+endif()
 ADD_CUSTOM_COMMAND(TARGET check_clamav POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/input/clamav.hdb ${CMAKE_CURRENT_BINARY_DIR}/input/.)
 
