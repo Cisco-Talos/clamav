@@ -1024,3 +1024,67 @@ class TC(testcase.TestCase):
         expected_results = ['{}: OK'.format(testpath.name) for testpath in testpaths]
         expected_results.append('Infected files: 0')
         self.verify_output(output.out, expected=expected_results)
+
+    def test_clamd_13_read_timeout_reply_framing(self):
+        self.step_name('Test that a read timeout reply uses the framing of the command that started it')
+
+        config = '''
+            Foreground yes
+            PidFile {pid}
+            DatabaseDirectory {dbdir}
+            LogFileMaxSize 0
+            LogTime yes
+            LogClean yes
+            LogVerbose yes
+            ExitOnOOM yes
+            CommandReadTimeout 1
+            ReadTimeout 1
+            '''.format(pid=TC.clamd_pid, dbdir=TC.path_db)
+        if operating_system == 'windows':
+            # Only have TCP socket option for Windows.
+            config += '''
+                TCPSocket {socket}
+                TCPAddr localhost
+                '''.format(socket=TC.clamd_port_num)
+        else:
+            config += '''
+                LocalSocket {localsocket}
+                '''.format(localsocket=TC.clamd_socket)
+
+        clamd_config = TC.path_tmp / 'clamd-test.conf'
+        clamd_config.write_text(config)
+
+        shutil.copy(
+            str(TC.path_build / 'unit_tests' / 'input' / 'clamav.hdb'),
+            str(TC.path_db),
+        )
+
+        self.start_clamd(clamd_config=clamd_config)
+
+        poll = self.proc.poll()
+        assert poll == None  # subprocess is alive if poll() returns None
+
+        def reply_after_timeout(command):
+            if operating_system == 'windows':
+                sock = socket.create_connection(('localhost', TC.clamd_port_num))
+            else:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.connect(str(TC.clamd_socket))
+            with sock:
+                sock.settimeout(30)
+                sock.sendall(command)
+                # Send nothing more: clamd times out and closes the connection.
+                reply = b''
+                while True:
+                    data = sock.recv(1024)
+                    if not data:
+                        return reply
+                    reply += data
+
+        # INSTREAM waiting for its first chunk.
+        assert reply_after_timeout(b'zINSTREAM\0') == b'COMMAND READ TIMED OUT\0'
+        assert reply_after_timeout(b'nINSTREAM\n') == b'COMMAND READ TIMED OUT\n'
+        # IDSESSION waiting for its next command.
+        assert reply_after_timeout(b'zIDSESSION\0') == b'COMMAND READ TIMED OUT\0'
+        # No complete command yet, so the framing is unknown.
+        assert reply_after_timeout(b'') == b'COMMAND READ TIMED OUT\n'

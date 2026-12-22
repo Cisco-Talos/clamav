@@ -1637,7 +1637,10 @@ int recvloop(int *socketds, unsigned nsockets, struct cl_engine *engine, unsigne
 
             if (buf->fd != -1 && buf->got_newdata == -2) {
                 logg(LOGG_DEBUG_NV, "Client read timed out\n");
-                mdprintf(buf->fd, "COMMAND READ TIMED OUT\n");
+                /* Once a command has set the framing (e.g. zINSTREAM, or an
+                 * IDSESSION), terminate the reply the same way. */
+                mdprintf(buf->fd, "COMMAND READ TIMED OUT%c",
+                         (buf->mode != MODE_COMMAND || buf->group) ? buf->term : '\n');
                 error = 1;
             }
 
