@@ -2312,28 +2312,33 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
     while ((q < enddict - 1) && (blockopens > 0)) {
         /* find next close */
         nextclose = memchr(q, '>', enddict - q);
-        if (nextclose && (nextclose[1] == '>')) {
-            /* check for nested open */
-            while ((nextopen = memchr(q - 1, '<', nextclose - q + 1)) != NULL) {
-                if (nextopen[1] == '<') {
-                    /* nested open */
-                    blockopens++;
-                    q = nextopen + 2;
-                } else {
-                    /* unmatched < before next close */
-                    q = nextopen + 2;
-                }
-            }
-            /* close block */
-            blockopens--;
-            q = nextclose + 2;
-        } else if (nextclose) {
-            /* found one > but not two */
-            q = nextclose + 2;
-        } else {
+        if (!nextclose) {
             /* next closing not found */
             break;
         }
+
+        /*
+         * Check for nested open before the next close.
+         * This must be done even if the next close is a single '>' (e.g. the end
+         * of a hex string), or a nested dictionary opened before it is missed.
+         */
+        while ((nextopen = memchr(q - 1, '<', nextclose - q + 1)) != NULL) {
+            if (nextopen[1] == '<') {
+                /* nested open */
+                blockopens++;
+                q = nextopen + 2;
+            } else {
+                /* unmatched < before next close */
+                q = nextopen + 2;
+            }
+        }
+
+        if (nextclose[1] == '>') {
+            /* close block */
+            blockopens--;
+        }
+        /* else: found one > but not two */
+        q = nextclose + 2;
     }
 
     /* Was end of dictionary found? */
