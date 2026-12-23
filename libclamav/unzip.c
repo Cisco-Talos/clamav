@@ -1305,6 +1305,7 @@ cl_error_t index_local_file_headers_within_bounds(
     const char *window               = NULL;
     size_t window_offset             = 0;
     size_t window_starts             = 0;
+    size_t search_offset;
     uint32_t total_file_count        = file_count;
     struct zip_record *zip_catalogue = NULL;
     bool exceeded_max_files          = false;
@@ -1346,7 +1347,7 @@ cl_error_t index_local_file_headers_within_bounds(
     /* Look for the magic in windows, with three extra bytes for a marker
      * starting just before the window boundary. Pin only the current window
      * so calls that parse a candidate cannot evict bytes still being searched. */
-    for (size_t search_offset = start_offset; search_offset < limit;) {
+    for (search_offset = start_offset; search_offset < limit;) {
         if (NULL == window || search_offset - window_offset >= window_starts) {
             if (NULL != window) {
                 fmap_unneed_off(map, window_offset, window_starts + 3);
