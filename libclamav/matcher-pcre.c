@@ -579,6 +579,12 @@ cl_error_t cli_pcre_scanbuf(const unsigned char *buffer, uint32_t length, const 
             continue;
         }
 
+        if (pm->lsigid[0] && pm->lsigid[1] >= root->ac_lsigs) {
+            cli_errmsg("cli_pcre_scanbuf: invalid logical signature id %u\n", pm->lsigid[1]);
+            ret = CL_EMALFDB;
+            break;
+        }
+
         /* evaluate trigger */
         if (pm->lsigid[0]) {
             pm_dbgmsg("cli_pcre_scanbuf: checking %s; running regex /%s/\n", pm->trigger, pd->expression);
