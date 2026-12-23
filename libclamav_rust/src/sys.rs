@@ -1110,6 +1110,7 @@ pub type fuzzyhashmap_t = *mut ::std::os::raw::c_void;
 #[derive(Debug, Copy, Clone)]
 pub struct cli_matcher {
     pub type_: ::std::os::raw::c_uint,
+    pub linked_bcs: u32,
     pub bm_shift: *mut u8,
     pub bm_suffix: *mut *mut cli_bm_patt,
     pub bm_pattab: *mut *mut cli_bm_patt,
@@ -1146,7 +1147,7 @@ pub struct cli_matcher {
     pub bcomp_metas: u32,
     pub bcomp_metatable: *mut *mut cli_bcomp_meta,
     pub fuzzy_hashmap: fuzzyhashmap_t,
-    pub linked_bcs: u32,
+    pub bm_exact_seeds: *mut u8,
     pub trans_array: *mut *mut *mut cli_ac_node,
     pub trans_cnt: usize,
     pub trans_capacity: usize,

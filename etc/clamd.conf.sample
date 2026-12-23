@@ -347,6 +347,11 @@ Example
 # Default: no
 #DisableCache yes
 
+# Use a 2 MiB bitmap per engine to prefilter generic Boyer-Moore patterns.
+# Performance depends on the signature database and CPU.
+# Default: no
+#BMSeedBitmap yes
+
 # This option allows you to set the number of entries the cache can store.
 # The value should be a square number or will be rounded up to the nearest
 # square number.

@@ -58,6 +58,21 @@ class TC(testcase.TestCase):
         super(TC, self).tearDown()
         self.verify_valgrind_log()
 
+    def test_bm_seed_bitmap(self):
+        self.step_name('Check generic Boyer-Moore prefilter and alert order')
+        db = TC.path_tmp / 'seeds.ndb'
+        db.write_text('Seed.One:0:*:4142434445464748\nSeed.Two:0:*:414243494a4b4c4d\n')
+        sample = TC.path_tmp / 'seeds.txt'
+        sample.write_bytes(b'test text ABCDEFGH ABCIJKLM end of test\n')
+        for option in ('', '--bm-seed-bitmap=no', '--bm-seed-bitmap=yes'):
+            command = f'{TC.valgrind} {TC.valgrind_args} {TC.clamscan} --debug --allmatch {option} -d "{db}" "{sample}"'
+            output = self.execute_command(command)
+            assert output.ec == 1
+            built = 'Boyer-Moore seed bitmap built' in output.err
+            assert built == (option == '--bm-seed-bitmap=yes')
+            hits = [line.rsplit(': ', 1)[-1] for line in output.out.splitlines() if line.endswith(' FOUND')]
+            assert hits == ['Seed.One.UNOFFICIAL FOUND', 'Seed.Two.UNOFFICIAL FOUND']
+
     def test_many_sigs(self):
         self.step_name('Test that each type of sig alerts in all-match mode')
 

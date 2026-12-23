@@ -186,6 +186,7 @@ CLAMAV_PRIVATE {
     cli_ac_chklsig;
     cli_sigopts_handler;
     cli_bm_init;
+    cli_bm_prepare_exact_seeds;
     cli_bm_scanbuff;
     cli_bm_free;
     cli_initroots;
