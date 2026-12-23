@@ -58,7 +58,7 @@
 #define ZIP_MAGIC_CENTRAL_DIRECTORY_RECORD_BEGIN    (0x02014b50)
 #define ZIP_MAGIC_CENTRAL_DIRECTORY_RECORD_END      (0x06054b50)
 #define ZIP_MAGIC_LOCAL_FILE_HEADER                 (0x04034b50)
-#define ZIP_MAGIC_FILE_BEGIN_SPLIT_OR_SPANNED       (0x08074b50)
+#define ZIP_MAGIC_DATA_DESCRIPTOR                   (0x08074b50)
 // clang-format on
 
 // Non-malicious zips in enterprise critical JAR-ZIPs have been observed with a 1-byte overlap.
@@ -84,6 +84,90 @@ struct zip_record {
     int encrypted;
     char *original_filename;
 };
+
+struct zip_entry_sizes {
+    uint32_t compressed;
+    uint32_t uncompressed;
+    bool zip64;
+};
+
+/**
+ * @brief Resolve ZIP64 values that the 32-bit ZIP catalogue can represent.
+ *
+ * PKWARE APPNOTE section 4.5.3 stores replacements for sentinel values in
+ * order: uncompressed size, compressed size, local header offset, disk.
+ * A local ZIP64 extra field reserves space for both sizes.
+ * https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT
+ *
+ * @param map                 ZIP input
+ * @param offset              Offset of the extra fields
+ * @param length              Total length of the extra fields
+ * @param[in,out] sizes       Member sizes from the fixed header
+ * @param[in,out] local_offset Central directory's local offset, or NULL for a local header
+ * @return true if all required replacements fit, false for invalid or unsupported values
+ */
+static bool read_zip64_entry(fmap_t *map, size_t offset, size_t length,
+                             struct zip_entry_sizes *sizes, uint32_t *local_offset)
+{
+    const bool need_usize  = sizes->uncompressed == UINT32_MAX;
+    const bool need_csize  = sizes->compressed == UINT32_MAX;
+    const bool need_offset = NULL != local_offset && *local_offset == UINT32_MAX;
+    sizes->zip64           = need_usize || need_csize;
+    if (!sizes->zip64 && !need_offset) {
+        return true;
+    }
+
+    if (length < 4) {
+        return false;
+    }
+    const uint8_t *extra = fmap_need_off_once(map, offset, length);
+    if (NULL == extra) {
+        return false;
+    }
+
+    while (length >= 4) {
+        uint16_t id = (uint16_t)cli_readint16(extra);
+        size_t size = (uint16_t)cli_readint16(extra + 2);
+        extra += 4;
+        length -= 4;
+        if (size > length) {
+            return false;
+        }
+        if (id == 0x0001) {
+            const bool local      = NULL == local_offset;
+            const size_t required = 8 * ((need_usize || local) + (need_csize || local) + need_offset);
+            if (size < required) {
+                return false;
+            }
+
+            uint64_t uncompressed  = sizes->uncompressed;
+            uint64_t compressed    = sizes->compressed;
+            uint64_t header_offset = 0;
+            if (need_usize) {
+                uncompressed = (uint64_t)cli_readint64(extra);
+            }
+            if (need_csize) {
+                compressed = (uint64_t)cli_readint64(extra + (need_usize || local ? 8 : 0));
+            }
+            if (need_offset) {
+                header_offset = (uint64_t)cli_readint64(extra + required - 8);
+            }
+            if (uncompressed > UINT32_MAX || compressed > UINT32_MAX || header_offset > UINT32_MAX) {
+                return false;
+            }
+            sizes->uncompressed = (uint32_t)uncompressed;
+            sizes->compressed   = (uint32_t)compressed;
+            if (need_offset) {
+                *local_offset = (uint32_t)header_offset;
+            }
+            return true;
+        }
+        extra += size;
+        length -= size;
+    }
+
+    return false;
+}
 
 /**
  * @brief Move a zip record and its owned resources to another record.
@@ -607,7 +691,7 @@ static inline cl_error_t zdecrypt(
  * @param loff                          offset of the local file header
  * @param[in,out] num_files_unzipped    current number of files that have been unzipped
  * @param file_count                    current number of files that have been discovered
- * @param central_header                pointer to central directory header
+ * @param central_sizes                 resolved central-directory sizes, if available
  * @param tmpd                          temp directory path name
  * @param detect_encrypted              bool: if encrypted files should raise heuristic alert
  * @param zcb                           callback function to invoke after extraction (default: scan)
@@ -620,7 +704,7 @@ static cl_error_t parse_local_file_header(
     uint32_t loff,
     size_t *num_files_unzipped,
     size_t file_count,
-    const uint8_t *central_header,
+    const struct zip_entry_sizes *central_sizes,
     char *tmpd,
     int detect_encrypted,
     zip_cb zcb,
@@ -632,7 +716,8 @@ static cl_error_t parse_local_file_header(
     const uint8_t *local_header = NULL;
     char name[256]              = {0};
     char *original_filename     = NULL;
-    uint32_t csize = 0, usize = 0;
+    struct zip_entry_sizes sizes;
+    size_t descriptor_size = 0;
 
     uint32_t name_size = 0;
     const char *src    = NULL;
@@ -679,13 +764,23 @@ static cl_error_t parse_local_file_header(
     zip += LOCAL_HEADER_flen;
     bytes_remaining -= LOCAL_HEADER_flen;
 
+    sizes = (struct zip_entry_sizes){
+        .compressed   = LOCAL_HEADER_csize,
+        .uncompressed = LOCAL_HEADER_usize,
+    };
+    if (!read_zip64_entry(ctx->fmap, fmap_ptr2off(ctx->fmap, zip), LOCAL_HEADER_elen, &sizes, NULL)) {
+        cli_dbgmsg("cli_unzip: local header - invalid or unsupported ZIP64 extra field\n");
+        status = CL_EPARSE;
+        goto done;
+    }
+
     /* Print ZMD container metadata signature and try matching the metadata AFTER we have all the metadata. */
     cli_dbgmsg("cli_unzip: local header - ZMDNAME:%d:%s:%u:%u:%x:%u:%zu:%u\n",
-               ((LOCAL_HEADER_flags & F_ENCR) != 0), name, LOCAL_HEADER_usize, LOCAL_HEADER_csize, LOCAL_HEADER_crc32, LOCAL_HEADER_method, file_count, ctx->recursion_level);
+               ((LOCAL_HEADER_flags & F_ENCR) != 0), name, sizes.uncompressed, sizes.compressed, LOCAL_HEADER_crc32, LOCAL_HEADER_method, file_count, ctx->recursion_level);
     /* ZMDfmt virname:encrypted(0-1):filename(exact|*):usize(exact|*):csize(exact|*):crc32(exact|*):method(exact|*):fileno(exact|*):maxdepth(exact|*) */
 
     /* Scan file header metadata. */
-    ret = cli_matchmeta(ctx, name, LOCAL_HEADER_csize, LOCAL_HEADER_usize, (LOCAL_HEADER_flags & F_ENCR) != 0, file_count, LOCAL_HEADER_crc32);
+    ret = cli_matchmeta(ctx, name, sizes.compressed, sizes.uncompressed, (LOCAL_HEADER_flags & F_ENCR) != 0, file_count, LOCAL_HEADER_crc32);
     if (ret != CL_SUCCESS) {
         status = ret;
         goto done;
@@ -709,16 +804,14 @@ static cl_error_t parse_local_file_header(
 
     if (LOCAL_HEADER_flags & F_USEDD) {
         cli_dbgmsg("cli_unzip: local header - has data desc\n");
-        if (!central_header) {
+        if (!central_sizes) {
             status = CL_EPARSE;
             goto done;
         }
 
-        usize = CENTRAL_HEADER_usize;
-        csize = CENTRAL_HEADER_csize;
-    } else {
-        usize = LOCAL_HEADER_usize;
-        csize = LOCAL_HEADER_csize;
+        sizes.compressed   = central_sizes->compressed;
+        sizes.uncompressed = central_sizes->uncompressed;
+        descriptor_size    = sizes.zip64 || central_sizes->zip64 ? 20 : 12;
     }
 
     if (bytes_remaining <= LOCAL_HEADER_elen) {
@@ -730,10 +823,29 @@ static cl_error_t parse_local_file_header(
     zip += LOCAL_HEADER_elen;
     bytes_remaining -= LOCAL_HEADER_elen;
 
-    if (bytes_remaining < csize) {
+    if (bytes_remaining < sizes.compressed) {
         cli_dbgmsg("cli_unzip: local header - stream out of file\n");
         status = CL_EPARSE;
         goto done;
+    }
+
+    if (descriptor_size) {
+        const uint8_t *descriptor;
+        size_t descriptor_available = bytes_remaining - sizes.compressed;
+        if (descriptor_available < descriptor_size ||
+            !(descriptor = fmap_need_ptr_once(ctx->fmap, zip + sizes.compressed, 4))) {
+            cli_dbgmsg("cli_unzip: local header - data desc out of file\n");
+            status = CL_EPARSE;
+            goto done;
+        }
+        if ((uint32_t)cli_readint32(descriptor) == ZIP_MAGIC_DATA_DESCRIPTOR) {
+            if (descriptor_available - descriptor_size < 4) {
+                cli_dbgmsg("cli_unzip: local header - signed data desc out of file\n");
+                status = CL_EPARSE;
+                goto done;
+            }
+            descriptor_size += 4;
+        }
     }
 
     if (NULL != record) {
@@ -745,8 +857,8 @@ static cl_error_t parse_local_file_header(
         }
         record->local_header_offset = loff;
         record->local_header_size   = zip - local_header;
-        record->compressed_size     = csize;
-        record->uncompressed_size   = usize;
+        record->compressed_size     = sizes.compressed;
+        record->uncompressed_size   = sizes.uncompressed;
         record->method              = LOCAL_HEADER_method;
         record->flags               = LOCAL_HEADER_flags;
         record->encrypted           = (LOCAL_HEADER_flags & F_ENCR) ? 1 : 0;
@@ -756,10 +868,10 @@ static cl_error_t parse_local_file_header(
         /*
          * Unzip or decompress & then unzip.
          */
-        if (!csize) { /* FIXME: what's used for method0 files? csize or usize? Nothing in the specs, needs testing */
+        if (!sizes.compressed) { /* FIXME: what's used for method0 files? csize or usize? Nothing in the specs, needs testing */
             cli_dbgmsg("cli_unzip: local header - skipping empty file\n");
         } else {
-            zip = fmap_need_ptr_once(ctx->fmap, zip, csize);
+            zip = fmap_need_ptr_once(ctx->fmap, zip, sizes.compressed);
             if (NULL == zip) {
                 cli_dbgmsg("cli_unzip: local header - data out of file\n");
                 status = CL_EPARSE;
@@ -767,14 +879,14 @@ static cl_error_t parse_local_file_header(
             }
 
             if (LOCAL_HEADER_flags & F_ENCR) {
-                ret = zdecrypt(zip, csize, usize, local_header, num_files_unzipped, ctx, tmpd, zcb, original_filename);
+                ret = zdecrypt(zip, sizes.compressed, sizes.uncompressed, local_header, num_files_unzipped, ctx, tmpd, zcb, original_filename);
                 if (ret != CL_SUCCESS) {
                     cli_dbgmsg("cli_unzip: local header - zdecrypt failed with %d\n", ret);
                     status = ret;
                     goto done;
                 }
             } else {
-                ret = unz(zip, csize, usize, LOCAL_HEADER_method, LOCAL_HEADER_flags, num_files_unzipped,
+                ret = unz(zip, sizes.compressed, sizes.uncompressed, LOCAL_HEADER_method, LOCAL_HEADER_flags, num_files_unzipped,
                           ctx, tmpd, zcb, original_filename, false);
                 if (ret != CL_SUCCESS) {
                     cli_dbgmsg("cli_unzip: local header - unz failed with %d\n", ret);
@@ -785,47 +897,9 @@ static cl_error_t parse_local_file_header(
         }
     }
 
-    zip += csize;
-    bytes_remaining -= csize;
-
-    if (LOCAL_HEADER_flags & F_USEDD) {
-        if (bytes_remaining < 12) {
-            cli_dbgmsg("cli_unzip: local header - data desc out of file\n");
-            status = CL_EPARSE;
-            goto done;
-        }
-        bytes_remaining -= 12;
-
-        /*
-         * Get the next 4 bytes to check if ZIP is split or spanned.
-         *
-         * 8.5.3 Spanned/Split archives created using PKZIP for Windows
-         * (V2.50 or greater), PKZIP Command Line (V2.50 or greater),
-         * or PKZIP Explorer will include a special spanning
-         * signature as the first 4 bytes of the first segment of
-         * the archive.  This signature (0x08074b50) will be
-         * followed immediately by the local header signature for
-         * the first file in the archive.
-         */
-        zip = fmap_need_ptr_once(ctx->fmap, zip, 4);
-        if (NULL == zip) {
-            cli_dbgmsg("cli_unzip: local header - data desc out of file\n");
-            status = CL_EPARSE;
-            goto done;
-        }
-
-        if (cli_readint32(zip) == ZIP_MAGIC_FILE_BEGIN_SPLIT_OR_SPANNED) {
-            cli_dbgmsg("cli_unzip: local header - split/spanned archive detected\n");
-            /* skip the split/spanned signature */
-            zip += 4;
-            bytes_remaining -= 4;
-        }
-        zip += 12;
-    }
-
     /* Success */
     if (file_record_size) {
-        *file_record_size = zip - local_header;
+        *file_record_size = (size_t)(zip - local_header) + sizes.compressed + descriptor_size;
     }
     status = CL_SUCCESS;
 
@@ -855,7 +929,7 @@ cl_error_t cli_unzip_single_header_check(
         offset,
         NULL,  /* num_files_unzipped */
         0,     /* file_count */
-        NULL,  /* central_header */
+        NULL,  /* central_sizes */
         NULL,  /* tmpd */
         false, /* detect_encrypted */
         NULL,  /* zcb */
@@ -915,6 +989,8 @@ static cl_error_t parse_central_directory_file_header(
 
     const uint8_t *central_header = NULL;
     size_t index;
+    struct zip_entry_sizes sizes;
+    uint32_t local_offset;
 
     *file_record_size = 0;
 
@@ -941,7 +1017,7 @@ static cl_error_t parse_central_directory_file_header(
     cli_dbgmsg("cli_unzip: central header - flags %x - method %x - csize %x - usize %x - flen %x - elen %x - clen %x - disk %x - off %x\n",
                CENTRAL_HEADER_flags, CENTRAL_HEADER_method, CENTRAL_HEADER_csize, CENTRAL_HEADER_usize, CENTRAL_HEADER_flen, CENTRAL_HEADER_extra_len, CENTRAL_HEADER_comment_len, CENTRAL_HEADER_disk_num, CENTRAL_HEADER_off);
 
-    if (ctx->fmap->len <= index + CENTRAL_HEADER_flen) {
+    if (ctx->fmap->len - index < CENTRAL_HEADER_flen) {
         cli_dbgmsg("cli_unzip: central header - fname out of file\n");
         status = CL_EPARSE;
         goto done;
@@ -956,22 +1032,29 @@ static cl_error_t parse_central_directory_file_header(
     }
     index += CENTRAL_HEADER_flen;
 
-    /* requests do not supply a ctx; also prevent multiple scans */
-    ret = cli_matchmeta(ctx, name, CENTRAL_HEADER_csize, CENTRAL_HEADER_usize, (CENTRAL_HEADER_flags & F_ENCR) != 0, file_count, CENTRAL_HEADER_crc32);
-    if (CL_VIRUS == ret) {
-        // Set file record size to 0 to indicate this is the last file record
-        status = CL_VIRUS;
-        goto done;
+    sizes = (struct zip_entry_sizes){
+        .compressed   = CENTRAL_HEADER_csize,
+        .uncompressed = CENTRAL_HEADER_usize,
+    };
+    local_offset = CENTRAL_HEADER_off;
+    const bool resolved_sizes = read_zip64_entry(ctx->fmap, index, CENTRAL_HEADER_extra_len, &sizes, &local_offset);
+
+    if (resolved_sizes) {
+        ret = cli_matchmeta(ctx, name, sizes.compressed, sizes.uncompressed, (CENTRAL_HEADER_flags & F_ENCR) != 0, file_count, CENTRAL_HEADER_crc32);
+        if (CL_VIRUS == ret) {
+            status = CL_VIRUS;
+            goto done;
+        }
     }
 
-    if (ctx->fmap->len <= index + CENTRAL_HEADER_extra_len) {
+    if (ctx->fmap->len - index < CENTRAL_HEADER_extra_len) {
         cli_dbgmsg("cli_unzip: central header - extra out of file\n");
         status = CL_EPARSE;
         goto done;
     }
     index += CENTRAL_HEADER_extra_len;
 
-    if (ctx->fmap->len < index + CENTRAL_HEADER_comment_len) {
+    if (ctx->fmap->len - index < CENTRAL_HEADER_comment_len) {
         cli_dbgmsg("cli_unzip: central header - comment out of file\n");
         status = CL_EPARSE;
         goto done;
@@ -980,16 +1063,22 @@ static cl_error_t parse_central_directory_file_header(
 
     *file_record_size = index - central_file_header_offset;
 
+    if (!resolved_sizes) {
+        cli_dbgmsg("cli_unzip: central header - invalid or unsupported ZIP64 extra field\n");
+        status = CL_EPARSE;
+        goto done;
+    }
+
     if (!requests) {
         // Parse the local file header.
         // We'll verify enough bytes available for a local file header when we parse it.
 
         status = parse_local_file_header(
             ctx,
-            CENTRAL_HEADER_off,
+            local_offset,
             num_files_unzipped,
             file_count,
-            central_header,
+            &sizes,
             tmpd,
             1, /* detect_encrypted */
             zip_scan_cb,
@@ -1006,7 +1095,7 @@ static cl_error_t parse_central_directory_file_header(
             if (!strncmp(requests->names[i], name, len)) {
                 requests->match = 1;
                 requests->found = i;
-                requests->loff  = CENTRAL_HEADER_off;
+                requests->loff  = local_offset;
             }
         }
 
@@ -1079,6 +1168,7 @@ cl_error_t index_the_central_directory(
 
     struct zip_record *zip_catalogue = NULL;
     size_t records_count             = 0;
+    size_t headers_seen              = 0;
     struct zip_record *curr_record   = NULL;
     struct zip_record *prev_record   = NULL;
     uint32_t num_overlapping_files   = 0;
@@ -1110,7 +1200,7 @@ cl_error_t index_the_central_directory(
             ctx,
             record_offset,
             NULL, // num_files_unzipped not required
-            records_count + 1,
+            headers_seen + 1,
             NULL, // tmpd not required
             NULL,
             &(zip_catalogue[records_count]),
@@ -1127,8 +1217,10 @@ cl_error_t index_the_central_directory(
             break;
         }
 
-        // Found a record.
-        records_count++;
+        headers_seen++;
+        if (ret == CL_SUCCESS) {
+            records_count++;
+        }
 
         // Increment the record offset by the size of the record for the next iteration.
         record_offset += record_size;
@@ -1140,7 +1232,7 @@ cl_error_t index_the_central_directory(
         }
 
         /* stop checking file entries if we'll exceed maxfiles */
-        if (ctx->engine->maxfiles && records_count >= ctx->engine->maxfiles) {
+        if (ctx->engine->maxfiles && headers_seen >= ctx->engine->maxfiles) {
             cli_dbgmsg("cli_unzip: Files limit reached (max: %u)\n", ctx->engine->maxfiles);
             cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxFiles");
             exceeded_max_files = true; // Set a bool so we can return the correct status code later.
@@ -2012,7 +2104,7 @@ cl_error_t unzip_single_internal(cli_ctx *ctx, size_t local_header_offset, zip_c
         local_header_offset,
         &num_files_unzipped,
         0,    /* file_count */
-        NULL, /* central_header*/
+        NULL, /* central_sizes */
         NULL, /* tmpd */
         0,    /* detect_encrypted */
         zcb,
@@ -2111,7 +2203,7 @@ cl_error_t unzip_search(cli_ctx *ctx, struct zip_requests *requests)
 
             // Increment to the next central file header.
             central_file_header_offset += file_record_size;
-        } while ((ret == CL_SUCCESS) && (file_record_size > 0));
+        } while ((ret == CL_SUCCESS || ret == CL_EPARSE) && file_record_size > 0);
     } else {
         cli_dbgmsg("unzip_search: Cannot locate central directory. unzip_search failed.\n");
         status = CL_EPARSE;
