@@ -262,6 +262,34 @@ class TC(testcase.TestCase):
             ],
         )
 
+    def test_pe_section_hash_diagnostics_are_opt_in(self):
+        self.step_name('Generate PE section hash diagnostics without an MDB signature database')
+
+        section = b'PE section hash diagnostic fixture'.ljust(0x200, b'\0')
+        sample = self.path_tmp / 'pe-section-diagnostic.exe'
+        sample.write_bytes(minimal_pe32(section))
+        entry = f'MDB: {len(section)}:{hashlib.md5(section).hexdigest()}'
+        command = (
+            '{valgrind} {valgrind_args} {clamscan} '
+            '--debug {gen_mdb} --cvdcertsdir={certs} -d {path_db} {sample}'
+        ).format(
+            valgrind=TC.valgrind,
+            valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan,
+            certs=TC.path_source / 'certs',
+            path_db=TC.path_build / 'unit_tests' / 'input' / 'clamav.hdb',
+            sample=sample,
+            gen_mdb='{gen_mdb}',
+        )
+
+        output = self.execute_command(command.format(gen_mdb=''))
+        assert output.ec == 0
+        self.verify_output(output.err, unexpected=[entry])
+
+        output = self.execute_command(command.format(gen_mdb='--gen-mdb'))
+        assert output.ec == 0
+        self.verify_output(output.err, expected=[entry])
+
     def test_pe_unpacking_ignores_a_section_entirely_past_eof(self):
         self.step_name('An absent final section does not suppress WWPack extraction')
         fixture = TC.path_build / 'unit_tests' / 'input' / 'clamav_hdb_scanfiles' / 'clam-wwpack.exe'

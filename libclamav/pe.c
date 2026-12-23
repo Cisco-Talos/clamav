@@ -504,7 +504,8 @@ cl_error_t cli_scanpe_clamav_services_from_rust(
 {
     cl_error_t ret;
     unsigned int i;
-    int toval = 0;
+    int toval               = 0;
+    const bool generate_mdb = cli_debug_flag && cli_always_gen_section_hash;
 
     if (!ctx || !pedata)
         return CL_ENULLARG;
@@ -513,8 +514,9 @@ cl_error_t cli_scanpe_clamav_services_from_rust(
         return CL_ETIMEOUT;
 
     for (i = 0; i < nsections; i++) {
-        if (sections && sections[i].rsz && (DCONF & PE_CONF_MD5SECT) && ctx->engine->hm_mdb) {
-            ret = scan_pe_section_hash_rust(ctx, ctx->fmap, &sections[i]);
+        if (sections && sections[i].rsz && (DCONF & PE_CONF_MD5SECT) &&
+            (ctx->engine->hm_mdb || generate_mdb)) {
+            ret = scan_pe_section_hash_rust(ctx, ctx->fmap, &sections[i], generate_mdb);
             if (ret != CL_SUCCESS) {
                 if (ret != CL_VIRUS)
                     cli_errmsg("cli_scanpe: scan_pe_section_hash_rust failed: %s!\n", cl_strerror(ret));

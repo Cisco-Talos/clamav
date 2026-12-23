@@ -29,6 +29,7 @@ use crate::{
         EMBEDDED_PROBE_BUDGET_EXHAUSTED,
     },
     format_parsers::executable::{
+        common::hex_lower,
         elf::{self, ElfAnalysisOptions},
         macho::{self, MachoAnalysisOptions},
         pe::{self, PeAnalysisOptions},
@@ -2047,7 +2048,7 @@ fn read_u32_from_slice(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(array))
 }
 
-/// Scan one PE section against ClamAV MDB section-hash signatures.
+/// Scan a PE section against MDB signatures and emit requested hash diagnostics.
 ///
 /// # Safety
 ///
@@ -2058,6 +2059,7 @@ pub unsafe extern "C" fn scan_pe_section_hash_rust(
     ctx: *mut cli_ctx,
     map: *mut cl_fmap_t,
     section: *const c_void,
+    generate_mdb: bool,
 ) -> cl_error_t {
     let Some(ctx_ref) = (unsafe { ctx.as_ref() }) else {
         return cl_error_t_CL_EARG;
@@ -2066,7 +2068,7 @@ pub unsafe extern "C" fn scan_pe_section_hash_rust(
         return cl_error_t_CL_EARG;
     };
     let matcher = engine.hm_mdb;
-    if matcher.is_null() {
+    if matcher.is_null() && !generate_mdb {
         return cl_error_t_CL_SUCCESS;
     }
     let Some(section) = (unsafe { section.cast::<CliExeSection>().as_ref() }) else {
@@ -2095,12 +2097,24 @@ pub unsafe extern "C" fn scan_pe_section_hash_rust(
     };
 
     for hash_type in CLI_HASH_MD5..CLI_HASH_AVAIL_TYPES {
-        let found_size = unsafe { cli_hm_have_size(matcher, hash_type, section.rsz) };
-        let found_wild = unsafe { cli_hm_have_wild(matcher, hash_type) };
-        if !found_size && !found_wild {
+        let found_size =
+            !matcher.is_null() && unsafe { cli_hm_have_size(matcher, hash_type, section.rsz) };
+        let found_wild = !matcher.is_null() && unsafe { cli_hm_have_wild(matcher, hash_type) };
+        let should_match = found_size || found_wild;
+        let report_digest = generate_mdb && hash_type == CLI_HASH_MD5;
+        if !should_match && !report_digest {
             continue;
         }
+
         let digest = digest_for_hash_type(hash_type, &section_bytes);
+        if report_digest {
+            let label = if should_match { "MDB hashset" } else { "MDB" };
+            debug!("{label}: {}:{}", section.rsz, hex_lower(&digest));
+        }
+        if !should_match {
+            continue;
+        }
+
         let ret = unsafe {
             scan_hash_digest(
                 ctx,
