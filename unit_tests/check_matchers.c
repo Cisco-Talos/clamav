@@ -530,6 +530,16 @@ START_TEST(test_bm_seed_bitmap_option)
     ck_assert_int_eq(cl_engine_get_num(engine, CL_ENGINE_BM_SEED_BITMAP, &err), 0);
     ck_assert_int_eq(cl_engine_settings_apply(engine, settings), CL_SUCCESS);
     ck_assert_int_eq(cl_engine_get_num(engine, CL_ENGINE_BM_SEED_BITMAP, &err), 1);
+    /* A reload applies settings to a fresh engine. An already compiled
+     * engine must reject a conflicting bitmap setting before any updates. */
+    engine->dboptions |= CL_DB_COMPILED;
+    ck_assert_int_eq(cl_engine_settings_apply(engine, settings), CL_SUCCESS);
+    ck_assert_int_eq(cl_engine_set_num(engine, CL_ENGINE_BM_SEED_BITMAP, 0), CL_EARG);
+    cl_engine_settings_free(settings);
+    settings = cl_engine_settings_copy(ctx.engine);
+    ck_assert_ptr_nonnull(settings);
+    ck_assert_int_eq(cl_engine_settings_apply(engine, settings), CL_EARG);
+    ck_assert_int_eq(cl_engine_get_num(engine, CL_ENGINE_BM_SEED_BITMAP, &err), 1);
     cl_engine_settings_free(settings);
     cl_engine_free(engine);
 }

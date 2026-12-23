@@ -65,9 +65,11 @@ class TC(testcase.TestCase):
         sample = TC.path_tmp / 'seeds.txt'
         sample.write_bytes(b'test text ABCDEFGH ABCIJKLM end of test\n')
         for option in ('', '--bm-seed-bitmap=no', '--bm-seed-bitmap=yes'):
-            command = f'{TC.valgrind} {TC.valgrind_args} {TC.clamscan} --allmatch {option} -d "{db}" "{sample}"'
+            command = f'{TC.valgrind} {TC.valgrind_args} {TC.clamscan} --debug --allmatch {option} -d "{db}" "{sample}"'
             output = self.execute_command(command)
             assert output.ec == 1
+            built = 'Boyer-Moore seed bitmap built' in output.err
+            assert built == (option == '--bm-seed-bitmap=yes')
             hits = [line.rsplit(': ', 1)[-1] for line in output.out.splitlines() if line.endswith(' FOUND')]
             assert hits == ['Seed.One.UNOFFICIAL FOUND', 'Seed.Two.UNOFFICIAL FOUND']
 

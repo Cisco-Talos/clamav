@@ -1057,6 +1057,12 @@ struct cl_settings *cl_engine_settings_copy(const struct cl_engine *engine)
 
 cl_error_t cl_engine_settings_apply(struct cl_engine *engine, const struct cl_settings *settings)
 {
+    /* The seed bitmap is built at compile time. Reject a conflicting
+     * snapshot before applying any of its other settings. */
+    if ((engine->dboptions & CL_DB_COMPILED) &&
+        ((engine->engine_options ^ settings->engine_options) & ENGINE_OPTIONS_BM_SEED_BITMAP))
+        return CL_EARG;
+
     engine->ac_only             = settings->ac_only;
     engine->ac_mindepth         = settings->ac_mindepth;
     engine->ac_maxdepth         = settings->ac_maxdepth;

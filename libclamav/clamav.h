@@ -432,6 +432,7 @@ extern struct cl_settings *cl_engine_settings_copy(const struct cl_engine *engin
  * @param settings      The settings.
  * @return cl_error_t   CL_SUCCESS if successful.
  * @return cl_error_t   CL_EMEM if a memory allocation error occurred.
+ * @return cl_error_t   CL_EARG if the bitmap setting differs on an already compiled engine.
  */
 extern cl_error_t cl_engine_settings_apply(struct cl_engine *engine, const struct cl_settings *settings);
 
