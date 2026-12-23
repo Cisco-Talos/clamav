@@ -52,11 +52,7 @@ const MAGIC_2D_PE64: &[u32] = &[0x161, 0x169];
 const MAGIC_2E_PE64: &[u32] = &[0x17a, 0x182];
 const MAGIC_LZMA_PE64: &[u32] = &[0xae1, 0xae9];
 
-const X86_LZMA1_FIRST: &[u8] = &[0x56, 0x83, 0xc3, 0x04, 0x53, 0x50, 0xc7, 0x03];
-const X86_LZMA2: &[u8] = &[
-    0x56, 0x83, 0xc3, 0x04, 0x53, 0x50, 0xc7, 0x03, 0x03, 0x00, 0x02, 0x00, 0x90, 0x90, 0x90, 0x90,
-    0x90, 0x55, 0x57, 0x56,
-];
+const X86_LZMA_DECODER_SETUP: &[u8] = &[0x56, 0x83, 0xc3, 0x04, 0x53, 0x50, 0xc7, 0x03];
 
 const X64_SOURCE_LOAD: &[u8] = &[0x53, 0x56, 0x57, 0x55, 0x48, 0x8d, 0x35];
 const X64_NRV_HEAD: &[u8] = &[0x31, 0xdb, 0x31, 0xc9, 0x48, 0x83, 0xcd, 0xff];
@@ -91,7 +87,6 @@ enum StubKind {
     Unknown,
     Nrv(NrvVariant),
     Nrv2dOr2e,
-    Lzma,
 }
 
 pub(crate) fn unpack_pe(
@@ -182,7 +177,7 @@ fn unpack_pe32_raw(
     if let Some((properties, strict_size)) = x86_lzma_properties(dest_size, ep_sample)
         && let Some(input) =
             x86_lzma_input(source, upx1_rva, ep_rva, image_base, ep_sample, properties)
-        && let Some(result) = try_lzma(input, strict_size.min(dest_size), properties)
+        && let Some(result) = try_lzma(input, strict_size, properties)
     {
         return Ok(RawUpxUnpacked {
             dend: result.len(),
@@ -261,6 +256,16 @@ fn unpack_pe64_raw(
     dest_size: usize,
     ep_sample: &[u8],
 ) -> Result<RawUpxUnpacked, &'static str> {
+    if let Some(strict_size) = x64_lzma_size(dest_size, ep_sample)
+        && let Some(properties) = framed_lzma_properties(source)
+        && let Some(result) = try_lzma(source, strict_size, properties)
+    {
+        return Ok(RawUpxUnpacked {
+            dend: result.len(),
+            bytes: result,
+            magic: MAGIC_LZMA_PE64,
+        });
+    }
     match x64_stub_kind(ep_sample) {
         StubKind::Nrv(variant) => {
             if let Some(result) = try_nrv(
@@ -283,21 +288,6 @@ fn unpack_pe64_raw(
             ] {
                 if let Some(result) = try_nrv(source, dest_size, 0, 0, 0, variant, 0, magic) {
                     return Ok(result);
-                }
-            }
-        }
-        StubKind::Lzma => {
-            if let Some(properties) = framed_lzma_properties(source) {
-                let strict_size = read_u32_le(ep_sample, 0x14)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .filter(|value| *value != 0 && *value <= dest_size)
-                    .unwrap_or(dest_size);
-                if let Some(result) = try_lzma(source, strict_size, properties) {
-                    return Ok(RawUpxUnpacked {
-                        dend: result.len(),
-                        bytes: result,
-                        magic: MAGIC_LZMA_PE64,
-                    });
                 }
             }
         }
@@ -456,59 +446,42 @@ fn packed_stream_from_rva(
         .filter(|stream| !stream.is_empty())
 }
 
+/// Read the decoded length from the argument setup of the i386 UPX LZMA decoder.
+/// The two immediate pushes have different roles. Match their instructions
+/// together so bytes inside either operand cannot masquerade as another push.
+/// See UPX's `src/stub/src/arch/i386/lzma_d.S`.
 fn x86_lzma_properties(dest_size: usize, ep_sample: &[u8]) -> Option<(u32, usize)> {
-    let scan_limit = if ep_sample.len() >= 0x70 + X86_LZMA2.len() {
-        0x70
-    } else {
-        0
-    };
-    if scan_limit == 0 {
-        return None;
-    }
-    for offset in 0x20usize..scan_limit {
-        let end = offset.checked_add(X86_LZMA2.len())?;
-        if ep_sample
-            .get(offset..end)
-            .is_some_and(|slice| slice == X86_LZMA2)
+    (0x20usize..0x70).find_map(|offset| {
+        let setup = ep_sample.get(offset - 16..offset + 12)?;
+        if setup[..2] != [0x53, 0x68]
+            || setup[6..12] != [0x57, 0x83, 0xc3, 0x04, 0x53, 0x68]
+            || setup[16..24] != *X86_LZMA_DECODER_SETUP
         {
-            return Some((
-                0x20003,
-                nearby_push_size(ep_sample, offset).unwrap_or(dest_size),
-            ));
+            return None;
         }
-    }
-    for offset in 0x20usize..scan_limit {
-        let end = offset.checked_add(X86_LZMA1_FIRST.len())?;
-        if ep_sample
-            .get(offset..end)
-            .is_some_and(|slice| slice == X86_LZMA1_FIRST)
-        {
-            let properties = read_u32_le(ep_sample, offset.checked_add(8)?)?;
-            return Some((
-                properties,
-                nearby_push_size(ep_sample, offset).unwrap_or(dest_size),
-            ));
-        }
-    }
-    None
+        let size = bounded_lzma_size(setup, 2, dest_size)?;
+        let properties = read_u32_le(setup, 24)?;
+        Some((properties, size))
+    })
 }
 
-fn nearby_push_size(ep_sample: &[u8], offset: usize) -> Option<usize> {
-    let mut values = Vec::with_capacity(2);
-    let mut cursor = offset.saturating_sub(1);
-    while cursor >= 0x10 && values.len() < 2 {
-        if ep_sample[cursor] == 0x68
-            && let Some(value) = read_u32_le(ep_sample, cursor.checked_add(1)?)
-                .and_then(|value| usize::try_from(value).ok())
-        {
-            values.push(value);
-        }
-        if cursor == 0 {
-            break;
-        }
-        cursor -= 1;
-    }
-    values.into_iter().max()
+/// AMD64 passes the decoded length via a `mov eax, imm32` before decoder setup.
+/// It may follow a prologue. See UPX's `src/stub/src/amd64-win64.pe.S`.
+fn x64_lzma_size(dest_size: usize, ep_sample: &[u8]) -> Option<usize> {
+    ep_sample[..ep_sample.len().min(0x70)]
+        .windows(5 + X64_LZMA.len())
+        .find_map(|setup| {
+            if setup[0] != 0xb8 || setup[5..] != *X64_LZMA {
+                return None;
+            }
+            bounded_lzma_size(setup, 1, dest_size)
+        })
+}
+
+fn bounded_lzma_size(stub: &[u8], offset: usize, dest_size: usize) -> Option<usize> {
+    usize::try_from(read_u32_le(stub, offset)?)
+        .ok()
+        .filter(|&size| (1..=dest_size).contains(&size))
 }
 
 fn x64_stub_kind(ep_sample: &[u8]) -> StubKind {
@@ -538,12 +511,6 @@ fn x64_stub_kind(ep_sample: &[u8]) -> StubKind {
                 _ => StubKind::Nrv2dOr2e,
             };
         }
-    }
-    if ep_sample
-        .get(0x18..0x18 + X64_LZMA.len())
-        .is_some_and(|slice| slice == X64_LZMA)
-    {
-        return StubKind::Lzma;
     }
     StubKind::Unknown
 }
@@ -1563,16 +1530,22 @@ mod tests {
         let mut stub = [0x90; 0x90];
         stub[..2].copy_from_slice(&[0x60, 0xbe]);
         stub[2..6].copy_from_slice(&stream_va.to_le_bytes());
-        stub[0x20] = 0x68;
+        // push ebx, push decoded size, push edi, add ebx, 4, push ebx,
+        // push compressed size, push esi, add ebx, 4, push ebx, push eax,
+        // mov [ebx], LZMA properties.
+        stub[0x1f..0x21].copy_from_slice(&[0x53, 0x68]);
         stub[0x21..0x25].copy_from_slice(&output_size.to_le_bytes());
-        stub[0x2f..0x2f + X86_LZMA2.len()].copy_from_slice(X86_LZMA2);
+        stub[0x25..0x2f].copy_from_slice(&[0x57, 0x83, 0xc3, 0x04, 0x53, 0x68, 0x20, 0, 0, 0]);
+        stub[0x2f..0x3b]
+            .copy_from_slice(&[0x56, 0x83, 0xc3, 0x04, 0x53, 0x50, 0xc7, 0x03, 3, 0, 2, 0]);
         stub
     }
 
     #[test]
     fn pe32_lzma_decodes_at_the_stream_offset_declared_by_the_stub() {
-        let payload = b"synthetic x86 UPX LZMA payload";
-        let stream = upx_lzma_source(payload);
+        // The decoded length itself contains the byte for a push opcode.
+        let payload = [b'A'; 0x168];
+        let stream = upx_lzma_source(&payload);
         let image_base = 0x0040_0000;
         let upx1_rva = 0x2000;
         for offset in [0, 13, 21] {
@@ -1649,20 +1622,31 @@ mod tests {
         let payload = b"synthetic x64 UPX LZMA payload";
         let stream = upx_lzma_source(payload);
         let upx1_rva = 0x3000;
-        for offset in [0, 13, 21, 29] {
+        for (offset, prologue) in [(0, 0), (13, 0), (21, 8), (29, 8)] {
             let mut section = vec![0xff; offset];
             section.extend_from_slice(&stream);
             let ep_rva = upx1_rva + u32::try_from(section.len()).unwrap();
-            let mut stub = pe64_source_stub(ep_rva, upx1_rva + u32::try_from(offset).unwrap());
+            let mut stub = pe64_source_stub(
+                ep_rva + u32::try_from(prologue).unwrap(),
+                upx1_rva + u32::try_from(offset).unwrap(),
+            );
+            stub[0x13] = 0xb8;
             stub[0x14..0x18].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
             stub[0x18..0x18 + X64_LZMA.len()].copy_from_slice(X64_LZMA);
-            section.extend_from_slice(&stub);
+            let mut entry = vec![0x90; prologue];
+            entry.extend_from_slice(&stub);
+            section.extend_from_slice(&entry);
 
-            let input = x64_packed_input(&section, upx1_rva, ep_rva, &stub).expect("packed stream");
+            let input =
+                x64_packed_input(&section, upx1_rva, ep_rva, &entry).expect("packed stream");
             assert_eq!(input, stream);
-            let decoded = unpack_pe64_raw(input, 0x1000, &stub).expect("LZMA stream");
+            let decoded = unpack_pe64_raw(input, 0x1000, &entry).expect("LZMA stream");
             assert_eq!(decoded.magic, MAGIC_LZMA_PE64);
             assert_eq!(decoded.bytes, payload, "offset {offset}");
+            assert_eq!(x64_lzma_size(payload.len() - 1, &entry), None);
+
+            entry[prologue + 0x13] = 0x90;
+            assert_eq!(x64_lzma_size(0x1000, &entry), None);
         }
     }
 
@@ -1681,17 +1665,18 @@ mod tests {
     }
 
     #[test]
-    fn pe32_lzma_detection_accepts_modern_stub_without_second_legacy_marker() {
-        let mut ep_sample = vec![0x90; 0x90];
-        ep_sample[0x20] = 0x68;
-        ep_sample[0x21..0x25].copy_from_slice(&0x4000u32.to_le_bytes());
-        ep_sample[0x2f..0x2f + X86_LZMA1_FIRST.len()].copy_from_slice(X86_LZMA1_FIRST);
-        ep_sample[0x2f + 8..0x2f + 12].copy_from_slice(&0x20003u32.to_le_bytes());
+    fn pe32_lzma_reads_the_declared_size_from_complete_decoder_arguments() {
+        let stub = pe32_lzma_stub(0x0040_2000, 0x168);
+        assert_eq!(x86_lzma_properties(0x1000, &stub), Some((0x20003, 0x168)));
+        assert_eq!(x86_lzma_properties(0x167, &stub), None);
+        assert_eq!(x86_lzma_properties(0x1000, &stub[..0x3a]), None);
 
-        assert_eq!(
-            x86_lzma_properties(0x8000, &ep_sample),
-            Some((0x20003, 0x4000))
-        );
+        let zero_size = pe32_lzma_stub(0x0040_2000, 0);
+        assert_eq!(x86_lzma_properties(0x1000, &zero_size), None);
+
+        let mut invalid_setup = stub;
+        invalid_setup[0x20] = 0x90;
+        assert_eq!(x86_lzma_properties(0x1000, &invalid_setup), None);
     }
 
     #[test]
