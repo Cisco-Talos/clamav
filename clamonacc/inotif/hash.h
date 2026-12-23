@@ -23,6 +23,10 @@
 
 #if defined(HAVE_SYS_FANOTIFY_H)
 
+#include <sys/types.h>
+#include <stdbool.h>
+#include <stdint.h>
+
 #define ONAS_FANWATCH 0x1
 #define ONAS_INWATCH 0x2
 #define ONAS_STOPWATCH 0x3
@@ -58,6 +62,7 @@ struct onas_ht {
     /* Must be a sufficiently high power of two--will not grow. */
     uint32_t size;
     uint32_t nbckts;
+    uint64_t traversal_generation;
 };
 
 /* Directory node struct for lists */
@@ -79,6 +84,7 @@ struct onas_hnode {
     /* Parent info */
     int prnt_pathlen;
     char *prnt_pathname;
+    uint64_t created_generation;
 
     /* Child head and tail are empty sentinels */
     struct onas_lnode *childhead;
@@ -86,6 +92,16 @@ struct onas_hnode {
 
     /* Inotify watch descriptor */
     int wd;
+    struct onas_hnode *wd_prev;
+    struct onas_hnode *wd_next;
+
+    /* Identity observed when the inotify descriptor was installed. */
+    dev_t in_dev;
+    ino_t in_ino;
+
+    /* Identity of the inode marked by fanotify, for race-safe teardown. */
+    dev_t fan_dev;
+    ino_t fan_ino;
 
     /* Watched stuffs */
     uint32_t watched;
@@ -97,7 +113,16 @@ int onas_ht_insert(struct onas_ht *ht, struct onas_element *elem);
 int onas_ht_remove(struct onas_ht *ht, const char *key, size_t klen, struct onas_element **elem);
 int onas_ht_get(struct onas_ht *ht, const char *key, size_t klen, struct onas_element **elem);
 int onas_ht_rm_hierarchy(struct onas_ht *ht, const char *pathname, size_t len, int level);
+/** Detach an indexed hierarchy from all indexed parent spellings without freeing it. */
+cl_error_t onas_ht_detach_hierarchy(struct onas_ht *ht, const char *pathname, size_t len);
 int onas_ht_add_hierarchy(struct onas_ht *ht, const char *pathname);
+/** Called before runtime pruning removes an indexed subtree that may still have watches. */
+typedef cl_error_t (*onas_ht_before_remove_cb)(const char *pathname, void *context);
+int onas_ht_add_hierarchy_with_removal_callback(struct onas_ht *ht, const char *pathname,
+                                                onas_ht_before_remove_cb before_remove, void *context);
+int onas_ht_add_hierarchy_preserving_includes(struct onas_ht *ht, const char *pathname,
+                                              bool (*preserve_symlink)(const char *pathname));
+int onas_ht_add_hierarchy_skip_existing(struct onas_ht *ht, const char *pathname);
 int onas_ht_add_child(struct onas_ht *ht, const char *prntpath, size_t prntlen, const char *childpath, size_t childlen);
 int onas_ht_rm_child(struct onas_ht *ht, const char *prntpath, size_t prntlen, const char *childpath, size_t childlen);
 
