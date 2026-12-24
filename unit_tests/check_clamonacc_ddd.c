@@ -116,10 +116,16 @@ out:
 
 int main(void)
 {
-    char root[] = "/tmp/clamav-onacc-ddd-XXXXXX";
+    char root[256];
+    const char *tmpdir = getenv("TMPDIR");
     int ret     = 1;
     int d;
 
+    if (NULL == tmpdir || '\0' == tmpdir[0]) tmpdir = "/tmp";
+    if (snprintf(root, sizeof(root), "%s/clamav-onacc-ddd-XXXXXX", tmpdir) >= (int)sizeof(root)) {
+        fprintf(stderr, "FAIL: temporary directory path is too long\n");
+        return 1;
+    }
     if (NULL == mkdtemp(root)) {
         perror("mkdtemp");
         return 1;
