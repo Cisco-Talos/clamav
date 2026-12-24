@@ -1298,7 +1298,14 @@ cl_error_t index_local_file_headers_within_bounds(
 
     size_t index = 0;
 
-    uint32_t search_offset           = 0;
+    const size_t window_capacity     = 64 * 1024;
+    const size_t limit               = map->len < SIZEOF_LOCAL_HEADER
+                                           ? 0
+                                           : MIN((size_t)end_offset, map->len - (SIZEOF_LOCAL_HEADER - 1));
+    const char *window               = NULL;
+    size_t window_offset             = 0;
+    size_t window_starts             = 0;
+    size_t search_offset;
     uint32_t total_file_count        = file_count;
     struct zip_record *zip_catalogue = NULL;
     bool exceeded_max_files          = false;
@@ -1337,79 +1344,101 @@ cl_error_t index_local_file_headers_within_bounds(
         goto done;
     }
 
-    /*
-     * Search for local file headers between the start and end offsets. Append found file headers to zip_catalogue
-     */
-    for (search_offset = start_offset; search_offset < end_offset; search_offset++) {
-        const char *local_file_header = fmap_need_off_once(map, search_offset, SIZEOF_LOCAL_HEADER);
-        if (NULL == local_file_header) {
-            break; // Reached the end of the file.
-        }
-
-        if (cli_readint32(local_file_header) == ZIP_MAGIC_LOCAL_FILE_HEADER) {
-            uint32_t local_file_header_offset = search_offset;
-            size_t file_record_size           = 0;
-            size_t record_capacity            = *num_record_blocks * ZIP_RECORDS_CHECK_BLOCKSIZE;
-
-            if (record_capacity <= index) {
-                size_t new_record_blocks = (index / ZIP_RECORDS_CHECK_BLOCKSIZE) + 1;
-
-                // Filled the available zip record blocks. Allocate more space before writing the next record.
-                cli_dbgmsg("cli_unzip: Filled zip record blocks. Allocating more space for zip records...\n");
-
-                CLI_MAX_REALLOC_OR_GOTO_DONE(
-                    zip_catalogue,
-                    sizeof(struct zip_record) * ZIP_RECORDS_CHECK_BLOCKSIZE * new_record_blocks,
-                    status = CL_EMEM);
-
-                /* zero out the memory for the new records */
-                memset(&(zip_catalogue[record_capacity]), 0,
-                       sizeof(struct zip_record) * (ZIP_RECORDS_CHECK_BLOCKSIZE * new_record_blocks - record_capacity));
-                *num_record_blocks = new_record_blocks;
+    /* Look for the magic in windows, with three extra bytes for a marker
+     * starting just before the window boundary. Pin only the current window
+     * so calls that parse a candidate cannot evict bytes still being searched. */
+    for (search_offset = start_offset; search_offset < limit;) {
+        if (NULL == window || search_offset - window_offset >= window_starts) {
+            if (NULL != window) {
+                fmap_unneed_off(map, window_offset, window_starts + 3);
+                window = NULL;
             }
-
-            ret = parse_local_file_header(
-                ctx,
-                local_file_header_offset,
-                NULL,                    /* num_files_unzipped */
-                total_file_count + 1,    /* file_count */
-                NULL,                    /* central_header */
-                NULL,                    /* tmpd */
-                1,                       /* detect_encrypted */
-                NULL,                    /* zcb */
-                &(zip_catalogue[index]), /* record */
-                &file_record_size);      /* file_record_size */
-
-            if (file_record_size != 0 && CL_EPARSE != ret) {
-                // Found a record.
-                cli_dbgmsg("cli_unzip: Found a record\n");
-                index++;
-                total_file_count++;
-
-                // increment search_offset by the size of the found local file header + file data
-                // but decrement by 1 to account for the increment at the end of the loop
-                search_offset += file_record_size - 1;
-            }
-
-            if (ret == CL_VIRUS) {
-                status = CL_VIRUS;
-                goto done;
-            }
-
             if (cli_checktimelimit(ctx) != CL_SUCCESS) {
-                cli_dbgmsg("cli_unzip: Time limit reached (max: %u)\n", ctx->engine->maxscantime);
                 status = CL_ETIMEOUT;
                 goto done;
             }
-
-            /* stop checking file entries if we'll exceed maxfiles */
-            if (ctx->engine->maxfiles && total_file_count >= ctx->engine->maxfiles) {
-                cli_dbgmsg("cli_unzip: Files limit reached (max: %u)\n", ctx->engine->maxfiles);
-                cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxFiles");
-                exceeded_max_files = true; // Set a bool so we can return the correct status code later.
-                                           // We still need to scan the files we found while reviewing the file records up to this limit.
-                break;
+            window_offset = search_offset;
+            window_starts = MIN(window_capacity, limit - search_offset);
+            window        = fmap_need_off(map, window_offset, window_starts + 3);
+            if (NULL == window) {
+                status = CL_EREAD;
+                goto done;
             }
+        }
+
+        const char *end       = window + window_starts;
+        const char *candidate = window + (search_offset - window_offset);
+        while ((candidate = memchr(candidate, 'P', (size_t)(end - candidate))) != NULL &&
+               cli_readint32(candidate) != ZIP_MAGIC_LOCAL_FILE_HEADER) {
+            candidate++;
+        }
+        if (NULL == candidate) {
+            search_offset = window_offset + window_starts;
+            continue;
+        }
+        search_offset = window_offset + (size_t)(candidate - window);
+
+        size_t file_record_size = 0;
+        size_t record_capacity  = *num_record_blocks * ZIP_RECORDS_CHECK_BLOCKSIZE;
+
+        if (record_capacity <= index) {
+            size_t new_record_blocks = (index / ZIP_RECORDS_CHECK_BLOCKSIZE) + 1;
+
+            // Filled the available zip record blocks. Allocate more space before writing the next record.
+            cli_dbgmsg("cli_unzip: Filled zip record blocks. Allocating more space for zip records...\n");
+
+            CLI_MAX_REALLOC_OR_GOTO_DONE(
+                zip_catalogue,
+                sizeof(struct zip_record) * ZIP_RECORDS_CHECK_BLOCKSIZE * new_record_blocks,
+                status = CL_EMEM);
+
+            /* zero out the memory for the new records */
+            memset(&(zip_catalogue[record_capacity]), 0,
+                   sizeof(struct zip_record) * (ZIP_RECORDS_CHECK_BLOCKSIZE * new_record_blocks - record_capacity));
+            *num_record_blocks = new_record_blocks;
+        }
+
+        ret = parse_local_file_header(
+            ctx,
+            (uint32_t)search_offset,
+            NULL,                    /* num_files_unzipped */
+            total_file_count + 1,    /* file_count */
+            NULL,                    /* central_header */
+            NULL,                    /* tmpd */
+            1,                       /* detect_encrypted */
+            NULL,                    /* zcb */
+            &(zip_catalogue[index]), /* record */
+            &file_record_size);      /* file_record_size */
+
+        if (file_record_size != 0 && CL_EPARSE != ret) {
+            // Found a record.
+            cli_dbgmsg("cli_unzip: Found a record\n");
+            index++;
+            total_file_count++;
+
+            search_offset += MIN(file_record_size, limit - search_offset);
+        } else {
+            search_offset++;
+        }
+
+        if (ret == CL_VIRUS) {
+            status = CL_VIRUS;
+            goto done;
+        }
+
+        if (cli_checktimelimit(ctx) != CL_SUCCESS) {
+            cli_dbgmsg("cli_unzip: Time limit reached (max: %u)\n", ctx->engine->maxscantime);
+            status = CL_ETIMEOUT;
+            goto done;
+        }
+
+        /* stop checking file entries if we'll exceed maxfiles */
+        if (ctx->engine->maxfiles && total_file_count >= ctx->engine->maxfiles) {
+            cli_dbgmsg("cli_unzip: Files limit reached (max: %u)\n", ctx->engine->maxfiles);
+            cli_append_potentially_unwanted_if_heur_exceedsmax(ctx, "Heuristics.Limits.Exceeded.MaxFiles");
+            exceeded_max_files = true; // Set a bool so we can return the correct status code later.
+                                       // We still need to scan the files we found while reviewing the file records up to this limit.
+            break;
         }
     }
 
@@ -1418,6 +1447,9 @@ cl_error_t index_local_file_headers_within_bounds(
     status          = CL_SUCCESS;
 
 done:
+    if (NULL != window) {
+        fmap_unneed_off(map, window_offset, window_starts + 3);
+    }
     if (CL_SUCCESS != status) {
         if (NULL != zip_catalogue) {
             size_t i;
@@ -1428,8 +1460,8 @@ done:
                 }
             }
             free(zip_catalogue);
-            zip_catalogue   = NULL;
-            *temp_catalogue = NULL; // zip_catalogue and *temp_catalogue have the same value. Set temp_catalogue to NULL to ensure no use after free
+            zip_catalogue      = NULL;
+            *temp_catalogue    = NULL; // zip_catalogue and *temp_catalogue have the same value. Set temp_catalogue to NULL to ensure no use after free
             *num_record_blocks = 0;
         }
 
@@ -1514,6 +1546,7 @@ cl_error_t index_local_file_headers(
         &local_file_headers_count,
         &local_file_headers_blocks);
     if (CL_SUCCESS != ret) {
+        status = ret;
         goto done;
     }
 

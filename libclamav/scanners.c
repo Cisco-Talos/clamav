@@ -4079,20 +4079,13 @@ static cl_error_t scanraw(cli_ctx *ctx, cli_file_t type, uint8_t typercg, cli_fi
                         case CL_TYPE_MSEXE:
                             if (SCAN_PARSE_PE && ctx->dconf->pe &&
                                 (type == CL_TYPE_MSEXE || type == CL_TYPE_ZIP || type == CL_TYPE_MSOLE2)) {
-                                struct cli_exe_info peinfo;
-
                                 if ((uint64_t)(ctx->fmap->len - fpt->offset) > ctx->engine->maxembeddedpe) {
                                     cli_dbgmsg("scanraw: MaxEmbeddedPE exceeded\n");
                                     break;
                                 }
 
-                                cli_exe_info_init(&peinfo, fpt->offset);
-
                                 // Header validity check to prevent false positives from being scanned.
-                                ret = cli_peheader(ctx, &peinfo, CLI_PEHEADER_OPT_NONE);
-
-                                // peinfo memory may have been allocated and must be freed even if it failed.
-                                cli_exe_info_destroy(&peinfo);
+                                ret = check_pe_header_at_rust(ctx, fpt->offset);
 
                                 if (CL_SUCCESS != ret) {
                                     cli_dbgmsg("Header check for MSEXE detection failed, probably not actually an embedded PE file.\n");
@@ -4401,6 +4394,45 @@ done:
         ffierror_free(fuzzy_hash_calc_error);
     }
     return status;
+}
+
+static cl_error_t scan_executable_bytecode_unpacker(cli_ctx *ctx, unsigned int hook)
+{
+    struct cli_bc_ctx *bc_ctx = cli_bytecode_context_alloc();
+    char *tempfile = NULL;
+    int ndesc = -1;
+    cl_error_t ret;
+
+    if (!bc_ctx)
+        return CL_EMEM;
+
+    cli_bytecode_context_setctx(bc_ctx, ctx);
+    ret = cli_bytecode_runhook(ctx, ctx->engine, bc_ctx, hook, ctx->fmap);
+    if (ret == CL_SUCCESS)
+        ndesc = cli_bytecode_context_getresult_file(bc_ctx, &tempfile);
+    cli_bytecode_context_destroy(bc_ctx);
+
+    if (ndesc != -1) {
+        if (tempfile) {
+            lseek(ndesc, 0, SEEK_SET);
+            ret = cli_magic_scan_desc(ndesc, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
+        }
+        close(ndesc);
+    }
+    if (tempfile) {
+        if (!ctx->engine->keeptmp)
+            (void)cli_unlink(tempfile);
+        free(tempfile);
+    }
+
+    return ret;
+}
+
+cl_error_t cli_report_broken_executable(cli_ctx *ctx, bool pe)
+{
+    if (SCAN_HEURISTIC_BROKEN && (!pe || !ctx->corrupted_input))
+        return cli_append_potentially_unwanted(ctx, "Heuristics.Broken.Executable");
+    return CL_SUCCESS;
 }
 
 /**
@@ -5463,14 +5495,14 @@ cl_error_t cli_magic_scan(cli_ctx *ctx, cli_file_t type)
 
         case CL_TYPE_ELF:
             perf_nested_start(ctx, PERFT_ELF, PERFT_SCAN);
-            ret = cli_unpackelf(ctx);
+            ret = scan_executable_bytecode_unpacker(ctx, BC_ELF_UNPACKER);
             perf_nested_stop(ctx, PERFT_ELF, PERFT_SCAN);
             break;
 
         case CL_TYPE_MACHO:
         case CL_TYPE_MACHO_UNIBIN:
             perf_nested_start(ctx, PERFT_MACHO, PERFT_SCAN);
-            ret = cli_unpackmacho(ctx);
+            ret = scan_executable_bytecode_unpacker(ctx, BC_MACHO_UNPACKER);
             perf_nested_stop(ctx, PERFT_MACHO, PERFT_SCAN);
             break;
 

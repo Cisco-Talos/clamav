@@ -6,6 +6,7 @@ Run clamscan ZIP tests.
 
 import re
 import sys
+from io import BytesIO
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -101,3 +102,36 @@ class TC(testcase.TestCase):
                     output.out,
                     expected=['Heuristics.Limits.Exceeded.MaxFileSize FOUND'],
                 )
+
+    def test_unlisted_local_header_crosses_search_window(self):
+        self.step_name('Find a local ZIP entry absent from the central directory')
+
+        payload = b'Harmless unlisted ZIP member for window boundary regression'
+        member = BytesIO()
+        with ZipFile(member, 'w', ZIP_DEFLATED) as archive:
+            archive.writestr('unlisted.txt', payload)
+            local_record_end = member.tell()
+
+        testfile = TC.path_tmp / 'zip-window-boundary.zip'
+        with ZipFile(testfile, 'w', ZIP_DEFLATED) as archive:
+            archive.writestr('first.txt', b'first regular member')
+            # The unlisted member starts at the last byte of a 64 KiB search
+            # window. Leave it out of the central directory written by ZipFile.
+            archive.fp.write(b'Q' * (64 * 1024 - 1))
+            archive.fp.write(member.getvalue()[:local_record_end])
+            archive.start_dir = archive.fp.tell()
+            archive.writestr('last.txt', b'last regular member')
+
+        db = TC.path_tmp / 'zip-window-boundary.ndb'
+        db.write_text('Test.ZipUnlistedWindow:0:*:' + payload.hex() + '\n')
+        command = '{valgrind} {valgrind_args} {clamscan} -d {db} {testfile}'.format(
+            valgrind=TC.valgrind,
+            valgrind_args=TC.valgrind_args,
+            clamscan=TC.clamscan,
+            db=db,
+            testfile=testfile,
+        )
+
+        output = self.execute_command(command)
+        assert output.ec == 1
+        self.verify_output(output.out, expected=['Test.ZipUnlistedWindow.UNOFFICIAL FOUND'])
