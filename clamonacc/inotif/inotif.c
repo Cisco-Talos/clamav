@@ -407,7 +407,10 @@ static int onas_ddd_unwatch_hierarchy(const char *pathname, size_t len, int fd, 
         else
             snprintf(child_path, size, "%s/%s", hnode->pathname, curr->dirname);
 
-        int child_status = onas_ddd_unwatch_hierarchy(child_path, strlen(child_path), fd, mask, type);
+        int child_status = CL_SUCCESS;
+        /* FTS can list a child that disappears before it is indexed. */
+        if (CL_SUCCESS == onas_ht_get(ddd_ht, child_path, strlen(child_path), NULL))
+            child_status = onas_ddd_unwatch_hierarchy(child_path, strlen(child_path), fd, mask, type);
         free(child_path);
         if (CL_SUCCESS != child_status) return child_status;
     }
@@ -882,8 +885,7 @@ static void onas_ddd_handle_in_delete(struct onas_context *ctx,
                                       const char *path, const char *child_path, const struct inotify_event *event, int wd)
 {
 
-    struct stat s;
-    if (stat(child_path, &s) == 0 && S_ISREG(s.st_mode)) return;
+    /* The event describes the removed entry, not whatever now occupies its path. */
     if (!(event->mask & IN_ISDIR)) return;
 
     logg(LOGG_DEBUG, "ClamInotif: DELETE - removing %s from %s with wd:%d\n", child_path, path, wd);
@@ -901,8 +903,7 @@ static void onas_ddd_handle_in_moved_from(struct onas_context *ctx,
                                           const char *path, const char *child_path, const struct inotify_event *event, int wd)
 {
 
-    struct stat s;
-    if (stat(child_path, &s) == 0 && S_ISREG(s.st_mode)) return;
+    /* The event describes the moved entry, not whatever now occupies its path. */
     if (!(event->mask & IN_ISDIR)) return;
 
     logg(LOGG_DEBUG, "ClamInotif: MOVED_FROM - removing %s from %s with wd:%d\n", child_path, path, wd);
