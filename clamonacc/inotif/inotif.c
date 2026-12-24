@@ -499,13 +499,13 @@ done:
  * scanning would silently do nothing, so stop clamonacc instead, as the thread already does when
  * the kernel refuses its watches.
  *
- * @return NULL, for the thread to return
+ * @note This runs in the DDD thread. Returning would leave clamonacc running
+ * without its configured on-access coverage.
  */
 static void *onas_ddd_setup_failed(void)
 {
-    logg(LOGG_ERROR, "ClamInotif: could not set up the directories to watch, so on-access scanning is not active; stopping clamonacc\n");
-    kill(getpid(), SIGTERM);
-    return NULL;
+    logg(LOGG_ERROR, "ClamInotif: could not set up the directories to watch; on-access scanning is not active\n");
+    exit(EXIT_FAILURE);
 }
 
 cl_error_t onas_enable_inotif_ddd(struct onas_context **ctx)
@@ -566,6 +566,7 @@ void *onas_ddd_th(void *arg)
     char **exclude_list = NULL;
     int num_exdirs, num_indirs;
     cl_error_t err;
+    bool watches_installed = false;
 
     /* ignore all signals */
     sigfillset(&sigset);
@@ -744,17 +745,17 @@ void *onas_ddd_th(void *arg)
                         if (errno == EINVAL && optget(ctx->clamdopts, "OnAccessPrevention")->enabled) {
                             logg(LOGG_DEBUG, "ClamInotif: when using the OnAccessPrevention option, please ensure your kernel\n\t\t\twas compiled with CONFIG_FANOTIFY_ACCESS_PERMISSIONS set to Y\n");
 
-                            kill(getpid(), SIGTERM);
                         }
                         if (errno == ENOSPC) {
 
                             logg(LOGG_DEBUG, "ClamInotif: you likely do not have enough inotify watchpoints available ... run the follow command to increase available watchpoints and try again ...\n");
                             logg(LOGG_DEBUG, "\t $ echo fs.inotify.max_user_watches=524288 | sudo tee -a /etc/sysctl.conf && sudo sysctl -p\n");
 
-                            kill(getpid(), SIGTERM);
                         }
                     }
+                    return onas_ddd_setup_failed();
                 }
+                watches_installed = true;
             }
             pt = (struct optstruct *)pt->nextarg;
         }
@@ -775,20 +776,25 @@ void *onas_ddd_th(void *arg)
                         if (errno == EINVAL && optget(ctx->clamdopts, "OnAccessPrevention")->enabled) {
                             logg(LOGG_DEBUG, "ClamInotif: when using the OnAccessPrevention option, please ensure your kernel\n\t\t\twas compiled with CONFIG_FANOTIFY_ACCESS_PERMISSIONS set to Y\n");
 
-                            kill(getpid(), SIGTERM);
                         }
                         if (errno == ENOSPC) {
 
                             logg(LOGG_DEBUG, "ClamInotif: you likely do not have enough inotify watchpoints available ... run the follow command to increase available watchpoints and try again ...\n");
                             logg(LOGG_DEBUG, "\t $ echo fs.inotify.max_user_watches=524288 | sudo tee -a /etc/sysctl.conf && sudo sysctl -p\n");
 
-                            kill(getpid(), SIGTERM);
                         }
                     }
+                    return onas_ddd_setup_failed();
                 }
+                watches_installed = true;
             }
             idx++;
         }
+    }
+
+    if (!watches_installed) {
+        logg(LOGG_ERROR, "ClamInotif: no included directories remain to watch\n");
+        return onas_ddd_setup_failed();
     }
 
     if (optget(ctx->clamdopts, "OnAccessExtraScanning")->enabled) {
