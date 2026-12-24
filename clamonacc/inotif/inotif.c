@@ -954,6 +954,14 @@ static void onas_ddd_handle_in_moved_to(struct onas_context *ctx,
 {
 
     struct stat s;
+    /* Renaming over an empty directory need not produce IN_DELETE for the
+     * destination. Retire its old watches before indexing the moved-in inode. */
+    if ((event->mask & IN_ISDIR) && CL_SUCCESS == onas_ht_get(ddd_ht, child_path, strlen(child_path), NULL) &&
+        (CL_SUCCESS != onas_ddd_unwatch(child_path, ctx->fan_fd, ctx->fan_mask, onas_in_fd) ||
+         CL_SUCCESS != onas_ht_rm_hierarchy(ddd_ht, child_path, strlen(child_path), 0))) {
+        logg(LOGG_ERROR, "ClamInotif: could not stop watching replaced directory %s\n", child_path);
+        exit(EXIT_FAILURE);
+    }
     if (optget(ctx->clamdopts, "OnAccessExtraScanning")->enabled) {
         if (stat(child_path, &s) == 0 && S_ISREG(s.st_mode)) {
             onas_ddd_handle_extra_scanning(ctx, child_path, ONAS_SCTH_B_FILE);

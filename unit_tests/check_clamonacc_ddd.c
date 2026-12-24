@@ -138,6 +138,29 @@ out:
     return ret;
 }
 
+/* A rename-over destination is removed and then indexed again. The parent
+ * link and descendant entries must reflect only the replacement hierarchy. */
+static int check_replace_child(void)
+{
+    struct onas_ht *ht = NULL;
+    int ret            = 1;
+
+    if (onas_ht_init(&ht, ONAS_DEFAULT_HT_SIZE) || onas_ht_add_hierarchy(ht, dirs[ROOT]) ||
+        CL_SUCCESS != onas_ht_rm_hierarchy(ht, dirs[EXCLUDED], strlen(dirs[EXCLUDED]), 0) ||
+        onas_ht_add_hierarchy(ht, dirs[EXCLUDED])) goto out;
+    if (!has_child(ht, ROOT, "excluded") || !present(ht, SUB) || !present(ht, DEEPER) ||
+        CL_SUCCESS != onas_ht_rm_hierarchy(ht, dirs[EXCLUDED], strlen(dirs[EXCLUDED]), 0) ||
+        has_child(ht, ROOT, "excluded") || present(ht, EXCLUDED) || present(ht, SUB) ||
+        present(ht, DEEPER)) {
+        fprintf(stderr, "FAIL: replacement directory left inconsistent hierarchy links\n");
+        goto out;
+    }
+    ret = 0;
+out:
+    onas_free_ht(ht);
+    return ret;
+}
+
 int main(void)
 {
     char root[256];
@@ -171,6 +194,7 @@ int main(void)
     ret = check_rm_subtree();
     ret |= check_rm_top();
     ret |= check_rm_unlinked_child();
+    ret |= check_replace_child();
     if (0 == ret) printf("PASS: clamonacc DDD hierarchy removal\n");
 
 out:
