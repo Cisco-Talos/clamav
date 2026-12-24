@@ -70,8 +70,8 @@ static int onas_ddd_grow_wdlt(size_t wd);
 
 static int onas_ddd_watch(const char *pathname, int fan_fd, uint64_t fan_mask, int in_fd, uint64_t in_mask);
 static int onas_ddd_watch_hierarchy(const char *pathname, size_t len, int fd, uint64_t mask, uint32_t type);
-static int onas_ddd_unwatch(const char *pathname, int fan_fd, int in_fd);
-static int onas_ddd_unwatch_hierarchy(const char *pathname, size_t len, int fd, uint32_t type);
+static int onas_ddd_unwatch(const char *pathname, int fan_fd, uint64_t fan_mask, int in_fd);
+static int onas_ddd_unwatch_hierarchy(const char *pathname, size_t len, int fd, uint64_t mask, uint32_t type);
 static cl_error_t onas_ddd_exclude_regex(const char *pattern);
 static void *onas_ddd_setup_failed(void);
 
@@ -85,7 +85,7 @@ static void onas_ddd_exit(void *arg);
 
 /* TODO: Unglobalize these. */
 static struct onas_ht *ddd_ht;
-static char **wdlt;
+static struct onas_hnode **wdlt;
 static size_t wdlt_len;
 static int onas_in_fd;
 extern pthread_t ddd_pid;
@@ -118,7 +118,7 @@ static int onas_ddd_init_wdlt(uint64_t nwatches)
  */
 static int onas_ddd_grow_wdlt(size_t wd)
 {
-    char **ptr = NULL;
+    struct onas_hnode **ptr = NULL;
     size_t new_len = wdlt_len;
 
     while (wd >= new_len) {
@@ -228,16 +228,32 @@ static int onas_ddd_watch_hierarchy(const char *pathname, size_t len, int fd, ui
             return CL_EMEM;
         }
 
-        /* Link the hash node to the watch descriptor lookup table */
-        hnode->wd = wd;
-        wdlt[wd]  = hnode->pathname;
-
-        hnode->watched |= ONAS_INWATCH;
+        if (hnode->watched & ONAS_INWATCH) {
+            /* The same indexed root may be reached through two include paths. */
+            if (hnode->wd != wd) return CL_EARG;
+        } else {
+            /* Distinct pathnames can receive the same descriptor when they
+             * refer to one inode. Keep all nodes linked until they are freed. */
+            hnode->wd      = wd;
+            hnode->wd_prev = NULL;
+            hnode->wd_next = wdlt[wd];
+            if (wdlt[wd]) wdlt[wd]->wd_prev = hnode;
+            wdlt[wd] = hnode;
+            hnode->watched |= ONAS_INWATCH;
+        }
     } else if (type & ONAS_FAN) {
-        if (fanotify_mark(fd, FAN_MARK_ADD, mask, AT_FDCWD, hnode->pathname) < 0) {
+        struct stat marked_stat;
+        int marked_fd = open(hnode->pathname, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (marked_fd < 0) return CL_EARG;
+        if (fstat(marked_fd, &marked_stat) < 0 ||
+            fanotify_mark(fd, FAN_MARK_ADD, mask, marked_fd, NULL) < 0) {
             logg(LOGG_ERROR, "ClamInotif: error when marking %s to be watched by fanotify\n", hnode->pathname);
+            close(marked_fd);
             return CL_EARG;
         }
+        close(marked_fd);
+        hnode->fan_dev = marked_stat.st_dev;
+        hnode->fan_ino = marked_stat.st_ino;
         hnode->watched |= ONAS_FANWATCH;
     } else {
         logg(LOGG_ERROR, "ClamInotif: when adding watch for %s, neither fanotify or inotify were specified\n", pathname);
@@ -264,6 +280,7 @@ static int onas_ddd_watch_hierarchy(const char *pathname, size_t len, int fd, ui
 
         if (onas_ddd_watch_hierarchy(child_path, strlen(child_path), fd, mask, type)) {
             logg(LOGG_ERROR, "ClamInotif: issue when adding watch for %s\n", child_path);
+            free(child_path);
             return CL_EARG;
         }
         free(child_path);
@@ -275,17 +292,18 @@ static int onas_ddd_watch_hierarchy(const char *pathname, size_t len, int fd, ui
 /**
  * @brief convenience function for removing both inotify and fanotify watchpoints for a single path in one go
  */
-static int onas_ddd_unwatch(const char *pathname, int fan_fd, int in_fd)
+static int onas_ddd_unwatch(const char *pathname, int fan_fd, uint64_t fan_mask, int in_fd)
 {
     if (!pathname || fan_fd <= 0 || in_fd <= 0) return CL_ENULLARG;
 
     int ret    = CL_SUCCESS;
     size_t len = strlen(pathname);
 
-    ret = onas_ddd_unwatch_hierarchy(pathname, len, in_fd, ONAS_IN);
+    /* Consult the alias list before removing the fanotify mark. */
+    ret = onas_ddd_unwatch_hierarchy(pathname, len, fan_fd, fan_mask, ONAS_FAN);
     if (ret) return ret;
 
-    ret = onas_ddd_unwatch_hierarchy(pathname, len, fan_fd, ONAS_FAN);
+    ret = onas_ddd_unwatch_hierarchy(pathname, len, in_fd, 0, ONAS_IN);
     if (ret) return ret;
 
     return CL_SUCCESS;
@@ -299,7 +317,7 @@ static int onas_ddd_unwatch(const char *pathname, int fan_fd, int in_fd)
  * @param fd        the fanotify or inotify file descriptor
  * @param type      specifies whether or not to remove inotify or fanotify watchpoints and the type of fd passed
  */
-static int onas_ddd_unwatch_hierarchy(const char *pathname, size_t len, int fd, uint32_t type)
+static int onas_ddd_unwatch_hierarchy(const char *pathname, size_t len, int fd, uint64_t mask, uint32_t type)
 {
 
     if (!pathname || fd <= 0 || !type) return CL_ENULLARG;
@@ -315,18 +333,61 @@ static int onas_ddd_unwatch_hierarchy(const char *pathname, size_t len, int fd, 
     hnode = elem->data;
 
     if (type & ONAS_IN) {
-        wd = hnode->wd;
+        if (hnode->watched & ONAS_INWATCH) {
+            wd = hnode->wd;
+            if (wd < 0 || (size_t)wd >= wdlt_len ||
+                (hnode->wd_prev ? hnode->wd_prev->wd_next != hnode : wdlt[wd] != hnode) ||
+                (hnode->wd_next && hnode->wd_next->wd_prev != hnode)) return CL_EARG;
 
-        if (!inotify_rm_watch(fd, wd) && errno != ENOENT) return CL_EARG;
-
-        /* Unlink the hash node from the watch descriptor lookup table */
-        hnode->wd = 0;
-        wdlt[wd]  = NULL;
-
-        hnode->watched = ONAS_STOPWATCH;
+            /* The kernel watch is shared by every alias for this inode. */
+            if (!hnode->wd_prev && !hnode->wd_next &&
+                inotify_rm_watch(fd, wd) < 0 && errno != EINVAL && errno != ENOENT) return CL_EARG;
+            if (hnode->wd_prev)
+                hnode->wd_prev->wd_next = hnode->wd_next;
+            else
+                wdlt[wd] = hnode->wd_next;
+            if (hnode->wd_next) hnode->wd_next->wd_prev = hnode->wd_prev;
+            hnode->wd      = -1;
+            hnode->wd_prev = NULL;
+            hnode->wd_next = NULL;
+            hnode->watched &= ~ONAS_INWATCH;
+        }
     } else if (type & ONAS_FAN) {
-        if (fanotify_mark(fd, FAN_MARK_REMOVE, 0, AT_FDCWD, hnode->pathname) < 0) return CL_EARG;
-        hnode->watched = ONAS_STOPWATCH;
+        if (hnode->watched & ONAS_FANWATCH) {
+            struct onas_hnode *alias;
+            struct stat current_stat;
+            bool shared = false;
+            int marked_fd;
+
+            if ((hnode->watched & ONAS_INWATCH) && hnode->wd >= 0 && (size_t)hnode->wd < wdlt_len) {
+                for (alias = wdlt[hnode->wd]; alias; alias = alias->wd_next) {
+                    if (alias != hnode && (alias->watched & ONAS_FANWATCH) &&
+                        alias->fan_dev == hnode->fan_dev && alias->fan_ino == hnode->fan_ino) {
+                        shared = true;
+                        break;
+                    }
+                }
+            }
+            if (!shared) {
+                /* A moved or replaced pathname must not remove a mark from
+                 * the replacement inode. A vanished inode loses its mark
+                 * when the kernel finally disposes of it. */
+                marked_fd = open(hnode->pathname, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (marked_fd >= 0) {
+                    if (fstat(marked_fd, &current_stat) < 0) {
+                        close(marked_fd);
+                        return CL_EARG;
+                    }
+                    if (current_stat.st_dev == hnode->fan_dev && current_stat.st_ino == hnode->fan_ino &&
+                        fanotify_mark(fd, FAN_MARK_REMOVE, mask, marked_fd, NULL) < 0 && errno != EINVAL) {
+                        close(marked_fd);
+                        return CL_EARG;
+                    }
+                    close(marked_fd);
+                }
+            }
+            hnode->watched &= ~ONAS_FANWATCH;
+        }
     } else {
         return CL_EARG;
     }
@@ -346,8 +407,9 @@ static int onas_ddd_unwatch_hierarchy(const char *pathname, size_t len, int fd, 
         else
             snprintf(child_path, size, "%s/%s", hnode->pathname, curr->dirname);
 
-        onas_ddd_unwatch_hierarchy(child_path, strlen(child_path), fd, type);
+        int child_status = onas_ddd_unwatch_hierarchy(child_path, strlen(child_path), fd, mask, type);
         free(child_path);
+        if (CL_SUCCESS != child_status) return child_status;
     }
 
     return CL_SUCCESS;
@@ -755,7 +817,7 @@ void *onas_ddd_th(void *arg)
                 event = (const struct inotify_event *)p;
                 wd    = event->wd;
                 if (wd >= 0 && (size_t)wd < wdlt_len)
-                    path = wdlt[wd];
+                    path = wdlt[wd] ? wdlt[wd]->pathname : NULL;
                 else
                     path = NULL;
                 child = event->name;
@@ -823,8 +885,12 @@ static void onas_ddd_handle_in_delete(struct onas_context *ctx,
     if (!(event->mask & IN_ISDIR)) return;
 
     logg(LOGG_DEBUG, "ClamInotif: DELETE - removing %s from %s with wd:%d\n", child_path, path, wd);
-    onas_ddd_unwatch(child_path, ctx->fan_fd, onas_in_fd);
-    onas_ht_rm_hierarchy(ddd_ht, child_path, strlen(child_path), 0);
+    if (CL_SUCCESS == onas_ht_get(ddd_ht, child_path, strlen(child_path), NULL) &&
+        (CL_SUCCESS != onas_ddd_unwatch(child_path, ctx->fan_fd, ctx->fan_mask, onas_in_fd) ||
+         CL_SUCCESS != onas_ht_rm_hierarchy(ddd_ht, child_path, strlen(child_path), 0))) {
+        logg(LOGG_ERROR, "ClamInotif: could not stop watching deleted directory %s\n", child_path);
+        exit(EXIT_FAILURE);
+    }
 
     return;
 }
@@ -838,8 +904,12 @@ static void onas_ddd_handle_in_moved_from(struct onas_context *ctx,
     if (!(event->mask & IN_ISDIR)) return;
 
     logg(LOGG_DEBUG, "ClamInotif: MOVED_FROM - removing %s from %s with wd:%d\n", child_path, path, wd);
-    onas_ddd_unwatch(child_path, ctx->fan_fd, onas_in_fd);
-    onas_ht_rm_hierarchy(ddd_ht, child_path, strlen(child_path), 0);
+    if (CL_SUCCESS == onas_ht_get(ddd_ht, child_path, strlen(child_path), NULL) &&
+        (CL_SUCCESS != onas_ddd_unwatch(child_path, ctx->fan_fd, ctx->fan_mask, onas_in_fd) ||
+         CL_SUCCESS != onas_ht_rm_hierarchy(ddd_ht, child_path, strlen(child_path), 0))) {
+        logg(LOGG_ERROR, "ClamInotif: could not stop watching moved directory %s\n", child_path);
+        exit(EXIT_FAILURE);
+    }
 
     return;
 }

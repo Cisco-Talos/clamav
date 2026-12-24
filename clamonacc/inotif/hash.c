@@ -422,7 +422,11 @@ static struct onas_hnode *onas_hashnode_init(void)
         .prnt_pathname = NULL,
         .childhead     = NULL,
         .childtail     = NULL,
-        .wd            = 0,
+        .wd            = -1,
+        .wd_prev       = NULL,
+        .wd_next       = NULL,
+        .fan_dev       = 0,
+        .fan_ino       = 0,
         .watched       = 0};
 
     if (!(hnode->childhead = (struct onas_lnode *)onas_listnode_init())) {
@@ -824,11 +828,17 @@ int onas_ht_rm_hierarchy(struct onas_ht *ht, const char *pathname, size_t len, i
             snprintf(child_path, size, "%s/%s", hnode->pathname, curr->dirname);
         /* Pass the path's length, not the buffer's size: the table hashes klen bytes of the key,
          * so a length that counts the terminating NUL looks in the wrong bucket and finds nothing. */
-        onas_ht_rm_hierarchy(ht, child_path, strlen(child_path), level + 1);
+        size_t child_len = strlen(child_path);
+        /* FTS_XDEV and a concurrent removal can leave a listed child without
+         * a corresponding hash entry. There is then nothing to recurse into. */
+        int child_status = CL_SUCCESS;
+        if (CL_SUCCESS == onas_ht_get(ht, child_path, child_len, NULL))
+            child_status = onas_ht_rm_hierarchy(ht, child_path, child_len, level + 1);
         free(child_path);
+        if (CL_SUCCESS != child_status) return child_status;
     }
 
-    onas_ht_remove(ht, pathname, len, NULL);
+    if (CL_SUCCESS != onas_ht_remove(ht, pathname, len, NULL)) return CL_EARG;
     onas_free_element(elem);
 
     return CL_SUCCESS;
