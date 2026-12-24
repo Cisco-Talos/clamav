@@ -66,7 +66,7 @@
 
 static int onas_ddd_init_ht(uint32_t ht_size);
 static int onas_ddd_init_wdlt(uint64_t nwatches);
-static int onas_ddd_grow_wdlt(void);
+static int onas_ddd_grow_wdlt(size_t wd);
 
 static int onas_ddd_watch(const char *pathname, int fan_fd, uint64_t fan_mask, int in_fd, uint64_t in_mask);
 static int onas_ddd_watch_hierarchy(const char *pathname, size_t len, int fd, uint64_t mask, uint32_t type);
@@ -86,7 +86,7 @@ static void onas_ddd_exit(void *arg);
 /* TODO: Unglobalize these. */
 static struct onas_ht *ddd_ht;
 static char **wdlt;
-static uint32_t wdlt_len;
+static size_t wdlt_len;
 static int onas_in_fd;
 extern pthread_t ddd_pid;
 
@@ -104,13 +104,11 @@ static int onas_ddd_init_ht(uint32_t ht_size)
  */
 static int onas_ddd_init_wdlt(uint64_t nwatches)
 {
+    if (0 == nwatches || nwatches > SIZE_MAX / (2 * sizeof(*wdlt))) return CL_EARG;
 
-    if (nwatches <= 0) return CL_EARG;
-
-    wdlt = (char **)calloc(nwatches << 1, sizeof(char *));
+    wdlt_len = (size_t)nwatches * 2;
+    wdlt = calloc(wdlt_len, sizeof(*wdlt));
     if (!wdlt) return CL_EMEM;
-
-    wdlt_len = nwatches << 1;
 
     return CL_SUCCESS;
 }
@@ -118,20 +116,20 @@ static int onas_ddd_init_wdlt(uint64_t nwatches)
 /**
  * @brief Initialize watch descriptor lookup table which we use alongside inotify to keep track of which open watchpoints correspond to which objects
  */
-static int onas_ddd_grow_wdlt(void)
+static int onas_ddd_grow_wdlt(size_t wd)
 {
-
     char **ptr = NULL;
+    size_t new_len = wdlt_len;
 
-    ptr = (char **)cli_safer_realloc(wdlt, wdlt_len << 1);
-    if (ptr) {
-        wdlt = ptr;
-        memset(&ptr[wdlt_len], 0, sizeof(char *) * (wdlt_len - 1));
-    } else {
-        return CL_EMEM;
+    while (wd >= new_len) {
+        if (new_len > SIZE_MAX / (2 * sizeof(*wdlt))) return CL_EMEM;
+        new_len *= 2;
     }
-
-    wdlt_len <<= 1;
+    ptr = cli_safer_realloc(wdlt, new_len * sizeof(*wdlt));
+    if (NULL == ptr) return CL_EMEM;
+    memset(ptr + wdlt_len, 0, (new_len - wdlt_len) * sizeof(*wdlt));
+    wdlt = ptr;
+    wdlt_len = new_len;
 
     return CL_SUCCESS;
 }
@@ -225,8 +223,9 @@ static int onas_ddd_watch_hierarchy(const char *pathname, size_t len, int fd, ui
             logg(LOGG_ERROR, "ClamInotif: watch descriptor issue when adding watch for %s\n", pathname);
             return CL_EARG;
         }
-        if ((uint32_t)wd >= wdlt_len) {
-            onas_ddd_grow_wdlt();
+        if ((size_t)wd >= wdlt_len && CL_SUCCESS != onas_ddd_grow_wdlt((size_t)wd)) {
+            inotify_rm_watch(fd, wd);
+            return CL_EMEM;
         }
 
         /* Link the hash node to the watch descriptor lookup table */
@@ -755,7 +754,7 @@ void *onas_ddd_th(void *arg)
 
                 event = (const struct inotify_event *)p;
                 wd    = event->wd;
-                if (wd >= 0)
+                if (wd >= 0 && (size_t)wd < wdlt_len)
                     path = wdlt[wd];
                 else
                     path = NULL;
