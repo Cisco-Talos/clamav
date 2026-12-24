@@ -118,7 +118,7 @@ int main(void)
 {
     char root[256];
     const char *tmpdir = getenv("TMPDIR");
-    int ret     = 1;
+    int ret            = 1;
     int d;
 
     if (NULL == tmpdir || '\0' == tmpdir[0]) tmpdir = "/tmp";

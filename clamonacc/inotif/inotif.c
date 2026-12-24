@@ -107,7 +107,7 @@ static int onas_ddd_init_wdlt(uint64_t nwatches)
     if (0 == nwatches || nwatches > SIZE_MAX / (2 * sizeof(*wdlt))) return CL_EARG;
 
     wdlt_len = (size_t)nwatches * 2;
-    wdlt = calloc(wdlt_len, sizeof(*wdlt));
+    wdlt     = calloc(wdlt_len, sizeof(*wdlt));
     if (!wdlt) return CL_EMEM;
 
     return CL_SUCCESS;
@@ -119,7 +119,7 @@ static int onas_ddd_init_wdlt(uint64_t nwatches)
 static int onas_ddd_grow_wdlt(size_t wd)
 {
     struct onas_hnode **ptr = NULL;
-    size_t new_len = wdlt_len;
+    size_t new_len          = wdlt_len;
 
     while (wd >= new_len) {
         if (new_len > SIZE_MAX / (2 * sizeof(*wdlt))) return CL_EMEM;
@@ -128,7 +128,7 @@ static int onas_ddd_grow_wdlt(size_t wd)
     ptr = cli_safer_realloc(wdlt, new_len * sizeof(*wdlt));
     if (NULL == ptr) return CL_EMEM;
     memset(ptr + wdlt_len, 0, (new_len - wdlt_len) * sizeof(*wdlt));
-    wdlt = ptr;
+    wdlt     = ptr;
     wdlt_len = new_len;
 
     return CL_SUCCESS;
@@ -438,9 +438,9 @@ static cl_error_t onas_ddd_exclude_regex(const char *pattern)
     struct onas_element *oe = NULL;
 
     /* match_regex() returns 2 when the pattern does not compile, which must not count as a match. */
-    if (2 == match_regex("/", pattern)) {
-        logg(LOGG_ERROR, "ClamInotif: OnAccessExcludePath '%s' is not a valid regular expression, ignoring it\n", pattern);
-        return CL_SUCCESS;
+    if (!pattern || !*pattern || 2 == match_regex("/", pattern)) {
+        logg(LOGG_ERROR, "ClamInotif: OnAccessExcludePath is not a valid regular expression\n");
+        return CL_EARG;
     }
 
     for (ob = ddd_ht->head; ob != NULL; ob = ob->next) {
@@ -744,13 +744,11 @@ void *onas_ddd_th(void *arg)
                         logg(LOGG_ERROR, "ClamInotif: could not watch path '%s', %s\n", pt->strarg, strerror(errno));
                         if (errno == EINVAL && optget(ctx->clamdopts, "OnAccessPrevention")->enabled) {
                             logg(LOGG_DEBUG, "ClamInotif: when using the OnAccessPrevention option, please ensure your kernel\n\t\t\twas compiled with CONFIG_FANOTIFY_ACCESS_PERMISSIONS set to Y\n");
-
                         }
                         if (errno == ENOSPC) {
 
                             logg(LOGG_DEBUG, "ClamInotif: you likely do not have enough inotify watchpoints available ... run the follow command to increase available watchpoints and try again ...\n");
                             logg(LOGG_DEBUG, "\t $ echo fs.inotify.max_user_watches=524288 | sudo tee -a /etc/sysctl.conf && sudo sysctl -p\n");
-
                         }
                     }
                     return onas_ddd_setup_failed();
@@ -775,13 +773,11 @@ void *onas_ddd_th(void *arg)
                         logg(LOGG_ERROR, "ClamInotif: could not watch path '%s', %s\n", include_list[idx], strerror(errno));
                         if (errno == EINVAL && optget(ctx->clamdopts, "OnAccessPrevention")->enabled) {
                             logg(LOGG_DEBUG, "ClamInotif: when using the OnAccessPrevention option, please ensure your kernel\n\t\t\twas compiled with CONFIG_FANOTIFY_ACCESS_PERMISSIONS set to Y\n");
-
                         }
                         if (errno == ENOSPC) {
 
                             logg(LOGG_DEBUG, "ClamInotif: you likely do not have enough inotify watchpoints available ... run the follow command to increase available watchpoints and try again ...\n");
                             logg(LOGG_DEBUG, "\t $ echo fs.inotify.max_user_watches=524288 | sudo tee -a /etc/sysctl.conf && sudo sysctl -p\n");
-
                         }
                     }
                     return onas_ddd_setup_failed();
