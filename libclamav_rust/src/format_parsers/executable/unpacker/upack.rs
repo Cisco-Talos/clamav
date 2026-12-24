@@ -268,7 +268,6 @@ fn decode_upack(
         _ => UpackVersion::V0399,
     };
     let mut alvalue = 0usize;
-    let mut loc_ecx = 0u32;
     let mut save3 = 0u32;
     let mut pushed_esi = 0usize;
     let mut end_edi = 0usize;
@@ -477,7 +476,6 @@ fn decode_upack(
         rebuild_start = loc_edi;
         unupack399(dest, 0, loc_ebx, 0, loc_edi, end_edi, shlsize_u32, paddr)?;
     } else {
-        let ep = usize::try_from(ep_file).map_err(|_| "upack_entrypoint_offset_overflow")?;
         let loc_esi_start = usize::try_from(
             u64::from(vma)
                 .checked_add(u64::from(ep_file))
@@ -491,7 +489,7 @@ fn decode_upack(
                 (0x217usize, 0x3ausize, 0x5fusize, 0x1c1)
             };
         require(dest, loc_esi_start, ep_jmp_offs + 4)?;
-        let mut loc_esi = loc_esi_start + stub_offset;
+        alvalue = loc_esi_start + stub_offset;
         original_ep = checked_add_signed(
             loc_esi_start + ep_jmp_offs + 4,
             read_i32_le(dest, loc_esi_start + ep_jmp_offs)
@@ -517,12 +515,12 @@ fn decode_upack(
 
         let loc_ebx;
         if matches!(version, UpackVersion::V0399) {
-            loc_esi = loc_esi_start
-                .checked_add(4)
-                .ok_or("upack_offset_overflow")?;
-            loc_ecx = read_u32_le(dest, loc_esi + 2).ok_or("upack_relocation_missing")?;
+            let mut loc_esi = loc_esi_start + 4;
+            let relocation = read_u32_le(dest, loc_esi + 2).ok_or("upack_relocation_missing")?;
             write_u32_le(dest, loc_esi + 2, 0)?;
-            let relocation = loc_ecx.checked_sub(2).ok_or("upack_relocation_invalid")?;
+            let relocation = relocation
+                .checked_sub(2)
+                .ok_or("upack_relocation_invalid")?;
             loc_esi = loc_esi
                 .checked_sub(usize::try_from(relocation).map_err(|_| "upack_relocation_overflow")?)
                 .ok_or("upack_relocation_underflow")?;
@@ -563,20 +561,21 @@ fn decode_upack(
                 loc_esi += 4;
             }
             require(dest, save2, 8)?;
-            loc_ecx = read_u32_le(dest, save2).ok_or("upack_state_count_missing")?;
+            let state_count = read_u32_le(dest, save2).ok_or("upack_state_count_missing")?;
             let loc_ebx_delta = i32::try_from(loc_ebx_u).map_err(|_| "upack_ebx_overflow")?;
-            // Each iteration moves a fixed stride without reading the input.
+            // The original loop moves a fixed stride and consumes the count.
+            // The range decoder starts with zero in both registers.
             let stride = i64::from(loc_ebx_delta) + 4;
             let start = i64::try_from(save2 + 4).map_err(|_| "upack_state_walk_invalid")?;
             let mut p = stride
-                .checked_mul(i64::from(loc_ecx))
+                .checked_mul(i64::from(state_count))
                 .and_then(|offset| start.checked_add(offset))
                 .and_then(|offset| usize::try_from(offset).ok())
                 .ok_or("upack_state_walk_invalid")?;
-            save3 = read_u32_le(dest, p).ok_or("upack_state_value_missing")?;
+            let probability = read_u32_le(dest, p).ok_or("upack_state_value_missing")?;
             p += 4;
             for _ in 0..count {
-                write_u32_le(dest, loc_edi, save3)?;
+                write_u32_le(dest, loc_edi, probability)?;
                 loc_edi += 4;
             }
             require(dest, p + 0x10, 4)?;
@@ -588,21 +587,21 @@ fn decode_upack(
                 .ok_or("upack_pointer_adjust_invalid")?;
             write_u32_le(dest, p + 0x10, adjusted)?;
             loc_ebx = p + 0x14;
-            let loc_esi2 = save2 + 4;
+            let output_pointer = save2 + 4;
+            let output_fields = output_pointer + 4;
             require(dest, loc_ebx - 4, 12 + 4 * 4)?;
-            require(dest, loc_esi2 + 0x40, 4)?;
+            require(dest, output_fields + 0x40, 4)?;
             let paddr = offset_from_va(
                 read_u32_le(dest, loc_ebx - 4).ok_or("upack_range_pointer_missing")?,
                 base,
             )?;
-            save3 = loc_ecx;
             pushed_esi = offset_from_va(
-                read_u32_le(dest, loc_esi2).ok_or("upack_destination_missing")?,
+                read_u32_le(dest, output_pointer).ok_or("upack_destination_missing")?,
                 base,
             )?;
             loc_edi = pushed_esi;
             end_edi = offset_from_va(
-                read_u32_le(dest, loc_esi2 + 0x24).ok_or("upack_end_missing")?,
+                read_u32_le(dest, output_fields + 0x24).ok_or("upack_end_missing")?,
                 base,
             )?;
             let vma_swap = read_u32_le(dest, loc_ebx).ok_or("upack_vma_swap_missing")?;
@@ -613,11 +612,10 @@ fn decode_upack(
                 return Err("upack_destination_range_invalid");
             }
             rebuild_start = loc_edi;
-            unupack399(
-                dest, loc_ecx, loc_ebx, loc_ecx, loc_edi, end_edi, shlsize, paddr,
-            )?;
+            unupack399(dest, 0, loc_ebx, 0, loc_edi, end_edi, shlsize, paddr)?;
+            save3 = read_u32_le(dest, output_fields + 0x40).ok_or("upack_callfix_count_missing")?;
         } else {
-            loc_esi = 0x148;
+            let mut loc_esi = 0x148;
             loc_edi = offset_from_va(
                 read_u32_le(dest, loc_esi).ok_or("upack_destination_missing")?,
                 base,
@@ -648,7 +646,8 @@ fn decode_upack(
             }
             rebuild_start = loc_edi;
             unupack399(dest, 0, loc_ebx, 0, loc_edi, end_edi, shlsize, paddr)?;
-            save3 = read_u32_le(dest, ep + 0x174).ok_or("upack_callfix_count_missing")?;
+            save3 =
+                read_u32_le(dest, loc_esi_start + 0x174).ok_or("upack_callfix_count_missing")?;
             let _ = loc_esi;
         }
     }
@@ -722,7 +721,7 @@ fn apply_call_fixes(
                 .checked_add(4)
                 .and_then(|value| u32::try_from(value).ok())
                 .ok_or("upack_callfix_offset_overflow")?;
-            let fixed = value.swap_bytes().wrapping_sub(adjustment);
+            let fixed = (value & 0xffff_ff00).swap_bytes().wrapping_sub(adjustment);
             write_u32_le(dest, adr, fixed)?;
             loc_ecx += 4;
             count -= 1;
@@ -1189,6 +1188,88 @@ mod tests {
             decode_upack(UpackKind::TwoSection039, &mut image, &[], 0, 0, 0, 0),
             Err("upack_relocation_invalid")
         );
+    }
+
+    #[test]
+    fn two_section_039_uses_the_output_fields_after_the_destination_pointer() {
+        let mut image = vec![0u8; 0x9000];
+        let stub = 0x600;
+        let setup = 0x200;
+        let text = 0x1000u32;
+        image[stub + 0x3a] = 0x1c;
+        image[stub + 0x5f] = 3;
+        write_u32_le(&mut image, stub + 6, 0x406).unwrap();
+        write_u32_le(&mut image, setup, 0x200).unwrap();
+        write_u32_le(&mut image, setup + 4, 0x1200).unwrap();
+        write_u32_le(&mut image, setup + 8, 27).unwrap();
+        let fields: [(usize, u32); 11] = [
+            (0x00, 14),
+            (0x04, text),
+            (0x28, text),
+            (0x2c, text + 1),
+            (0x3c, 0x400),
+            (0x50, 0x900),
+            (0x58, u32::MAX),
+            (0x5c, 1),
+            (0x60, 1),
+            (0x64, 1),
+            (0x68, 1),
+        ];
+        for (offset, value) in fields {
+            write_u32_le(&mut image, setup + 12 + offset, value).unwrap();
+        }
+        image[text as usize] = 0x55;
+
+        let decoded = decode_upack(
+            UpackKind::TwoSection039,
+            &mut image,
+            &[],
+            0x500,
+            0x100,
+            0,
+            text,
+        )
+        .expect("decode one literal with the initial range state");
+        assert_eq!(decoded.source_offset, text);
+        assert_eq!(decoded.size, 1);
+        assert_eq!(image[text as usize], 0);
+    }
+
+    #[test]
+    fn two_section_1112_reads_call_fix_count_at_the_mapped_entrypoint() {
+        let mut image = vec![0u8; 0x9000];
+        let stub = 0x600;
+        let text = 0x1000u32;
+        image[stub + 0x1b] = 0x1c;
+        image[stub + 0x41] = 3;
+        write_u32_le(&mut image, 0x130, text + 1).unwrap();
+        write_u32_le(&mut image, 0x148, 0x1200).unwrap();
+        write_u32_le(&mut image, 0x14c, 0x900).unwrap();
+        write_u32_le(&mut image, 0x150, text).unwrap();
+        // The raw entrypoint plus 0x174 points at unrelated data in the image.
+        write_u32_le(&mut image, 0x274, 1).unwrap();
+        image[text as usize] = 0x55;
+
+        let decoded = decode_upack(
+            UpackKind::TwoSection1112,
+            &mut image,
+            &[],
+            0x500,
+            0x100,
+            0,
+            text,
+        )
+        .expect("use the zero relocation count at the mapped stub");
+        assert_eq!(decoded.source_offset, text);
+        assert_eq!(decoded.size, 1);
+        assert_eq!(image[text as usize], 0);
+    }
+
+    #[test]
+    fn call_fix_excludes_the_marker_from_the_rebuilt_displacement() {
+        let mut image = [0x90, 0xe8, 0x7f, 0, 0, 0x10, 0x7f];
+        apply_call_fixes(&mut image, 6, 1, 0).unwrap();
+        assert_eq!(read_u32_le(&image, 2), Some(10));
     }
 
     #[test]
