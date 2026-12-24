@@ -805,11 +805,23 @@ int onas_ht_rm_hierarchy(struct onas_ht *ht, const char *pathname, size_t len, i
         if (!(prntname = onas_get_parent(pathname, len))) return CL_EARG;
 
         prntlen = strlen(prntname);
-        /* The top of a watched hierarchy has no parent in the table, so there is no link to remove. */
-        if (CL_SUCCESS == onas_ht_get(ht, prntname, prntlen, NULL) &&
-            onas_ht_rm_child(ht, prntname, prntlen, pathname, len)) {
-            free(prntname);
-            return CL_EARG;
+        /* A root has no indexed parent. FTS can also index a child after
+         * its parent's child-list snapshot, leaving no link to detach. */
+        struct onas_element *parent = NULL;
+        if (CL_SUCCESS == onas_ht_get(ht, prntname, prntlen, &parent)) {
+            int idx = onas_get_dirname_idx(pathname, len);
+            if (idx > 0) {
+                struct onas_lnode *linked;
+                for (linked = parent->data->childhead->next; linked != parent->data->childtail; linked = linked->next) {
+                    if (0 == strcmp(linked->dirname, pathname + idx)) {
+                        if (CL_SUCCESS != onas_ht_rm_child(ht, prntname, prntlen, pathname, len)) {
+                            free(prntname);
+                            return CL_EARG;
+                        }
+                        break;
+                    }
+                }
+            }
         }
 
         free(prntname);

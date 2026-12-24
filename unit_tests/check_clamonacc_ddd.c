@@ -114,6 +114,30 @@ out:
     return ret;
 }
 
+/* FTS can visit a child after its parent's child-list snapshot. Removing
+ * that indexed child must still succeed when the parent has no link to it. */
+static int check_rm_unlinked_child(void)
+{
+    struct onas_ht *ht          = NULL;
+    struct onas_element *parent = NULL;
+    int ret                     = 1;
+
+    if (onas_ht_init(&ht, ONAS_DEFAULT_HT_SIZE) || onas_ht_add_hierarchy(ht, dirs[ROOT]) ||
+        CL_SUCCESS != onas_ht_get(ht, dirs[EXCLUDED], strlen(dirs[EXCLUDED]), &parent) ||
+        CL_SUCCESS != onas_rm_listnode(parent->data->childhead, "sub")) goto out;
+
+    if (CL_SUCCESS != onas_ht_rm_hierarchy(ht, dirs[SUB], strlen(dirs[SUB]), 0) ||
+        present(ht, SUB) || present(ht, DEEPER) || !present(ht, EXCLUDED) ||
+        !present(ht, OTHER)) {
+        fprintf(stderr, "FAIL: could not remove indexed child without a parent link\n");
+        goto out;
+    }
+    ret = 0;
+out:
+    onas_free_ht(ht);
+    return ret;
+}
+
 int main(void)
 {
     char root[256];
@@ -146,6 +170,7 @@ int main(void)
 
     ret = check_rm_subtree();
     ret |= check_rm_top();
+    ret |= check_rm_unlinked_child();
     if (0 == ret) printf("PASS: clamonacc DDD hierarchy removal\n");
 
 out:
