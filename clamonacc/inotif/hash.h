@@ -23,9 +23,10 @@
 
 #if defined(HAVE_SYS_FANOTIFY_H)
 
+#include <sys/types.h>
+
 #define ONAS_FANWATCH 0x1
 #define ONAS_INWATCH 0x2
-#define ONAS_STOPWATCH 0x3
 
 #define ONAS_DEFAULT_HT_SIZE 1 << 18
 
@@ -86,6 +87,12 @@ struct onas_hnode {
 
     /* Inotify watch descriptor */
     int wd;
+    struct onas_hnode *wd_prev;
+    struct onas_hnode *wd_next;
+
+    /* Inode identified by the fanotify mark. */
+    dev_t fan_dev;
+    ino_t fan_ino;
 
     /* Watched stuffs */
     uint32_t watched;

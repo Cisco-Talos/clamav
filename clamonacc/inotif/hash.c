@@ -422,7 +422,11 @@ static struct onas_hnode *onas_hashnode_init(void)
         .prnt_pathname = NULL,
         .childhead     = NULL,
         .childtail     = NULL,
-        .wd            = 0,
+        .wd            = -1,
+        .wd_prev       = NULL,
+        .wd_next       = NULL,
+        .fan_dev       = 0,
+        .fan_ino       = 0,
         .watched       = 0};
 
     if (!(hnode->childhead = (struct onas_lnode *)onas_listnode_init())) {
@@ -801,9 +805,23 @@ int onas_ht_rm_hierarchy(struct onas_ht *ht, const char *pathname, size_t len, i
         if (!(prntname = onas_get_parent(pathname, len))) return CL_EARG;
 
         prntlen = strlen(prntname);
-        if (onas_ht_rm_child(ht, prntname, prntlen, pathname, len)) {
-            free(prntname);
-            return CL_EARG;
+        /* A root has no indexed parent. FTS can also index a child after
+         * its parent's child-list snapshot, leaving no link to detach. */
+        struct onas_element *parent = NULL;
+        if (CL_SUCCESS == onas_ht_get(ht, prntname, prntlen, &parent)) {
+            int idx = onas_get_dirname_idx(pathname, len);
+            if (idx > 0) {
+                struct onas_lnode *linked;
+                for (linked = parent->data->childhead->next; linked != parent->data->childtail; linked = linked->next) {
+                    if (0 == strcmp(linked->dirname, pathname + idx)) {
+                        if (CL_SUCCESS != onas_ht_rm_child(ht, prntname, prntlen, pathname, len)) {
+                            free(prntname);
+                            return CL_EARG;
+                        }
+                        break;
+                    }
+                }
+            }
         }
 
         free(prntname);
@@ -820,11 +838,19 @@ int onas_ht_rm_hierarchy(struct onas_ht *ht, const char *pathname, size_t len, i
             snprintf(child_path, size, "%s%s", hnode->pathname, curr->dirname);
         else
             snprintf(child_path, size, "%s/%s", hnode->pathname, curr->dirname);
-        onas_ht_rm_hierarchy(ht, child_path, size, level + 1);
+        /* Pass the path's length, not the buffer's size: the table hashes klen bytes of the key,
+         * so a length that counts the terminating NUL looks in the wrong bucket and finds nothing. */
+        size_t child_len = strlen(child_path);
+        /* FTS_XDEV and a concurrent removal can leave a listed child without
+         * a corresponding hash entry. There is then nothing to recurse into. */
+        int child_status = CL_SUCCESS;
+        if (CL_SUCCESS == onas_ht_get(ht, child_path, child_len, NULL))
+            child_status = onas_ht_rm_hierarchy(ht, child_path, child_len, level + 1);
         free(child_path);
+        if (CL_SUCCESS != child_status) return child_status;
     }
 
-    onas_ht_remove(ht, pathname, len, NULL);
+    if (CL_SUCCESS != onas_ht_remove(ht, pathname, len, NULL)) return CL_EARG;
     onas_free_element(elem);
 
     return CL_SUCCESS;
