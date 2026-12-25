@@ -53,27 +53,45 @@ class TC(testcase.TestCase):
         self.verify_valgrind_log()
 
     def test_pdf_nested_dict_with_hex_string(self):
-        self.step_name('Test PDF stream dict keys after a nested dict containing a hex string')
+        self.step_name('Test PDF stream dict keys after nested dicts, strings and comments')
 
         data = zlib.compress(b'CLAMAV-TEST-STRING-NOT-EICAR')
-        stream_dict = (
-            b'<< /Params << /CheckSum <0123456789abcdef0123456789abcdef> /Size 28 >>'
-            b' /Type /EmbeddedFile /Length %d /Filter /FlateDecode >>' % len(data)
-        )
+        tail = b' /Type /EmbeddedFile /Length %d /Filter /FlateDecode >>' % len(data)
+        stream_dicts = {
+            # A nested dictionary holding a hex string.
+            'nested-dict-hex-string.pdf':
+                b'<< /Params << /CheckSum <0123456789abcdef0123456789abcdef> /Size 28 >>' + tail,
+            # Delimiters inside a literal string are not dictionary delimiters.
+            'literal-string-delimiters.pdf':
+                b'<< /Desc (a << b \\) c >> (d)) /Params << /Size 28 >>' + tail,
+            # An unbalanced '<<' inside a literal string.
+            'literal-string-open.pdf':
+                b'<< /Note (<<)' + tail,
+            # An unbalanced '<<' inside a comment.
+            'comment-open.pdf':
+                b'<< % <<\n' + tail,
+            # Delimiters inside a comment are not dictionary delimiters.
+            'comment-delimiters.pdf':
+                b'<< /Params << /Size 28 >> % comment << >>\n' + tail,
+            # A hex string directly followed by the end of a nested dictionary.
+            'hex-string-then-close.pdf':
+                b'<< /Params << /CheckSum <0123456789abcdef>>>' + tail,
+        }
 
-        testfile = TC.path_tmp / 'nested-dict-hex-string.pdf'
-        testfile.write_bytes(make_pdf(stream_dict, data))
+        for name, stream_dict in stream_dicts.items():
+            with self.subTest(name=name):
+                testfile = TC.path_tmp / name
+                testfile.write_bytes(make_pdf(stream_dict, data))
 
-        command = '{valgrind} {valgrind_args} {clamscan} -d {path_db} {testfile}'.format(
-            valgrind=TC.valgrind, valgrind_args=TC.valgrind_args, clamscan=TC.clamscan,
-            path_db=TC.path_source / 'unit_tests' / 'input' / 'other_sigs' / 'Clamav-Unit-Test-Signature.ndb',
-            testfile=testfile,
-        )
-        output = self.execute_command(command)
+                command = '{valgrind} {valgrind_args} {clamscan} -d {path_db} {testfile}'.format(
+                    valgrind=TC.valgrind, valgrind_args=TC.valgrind_args, clamscan=TC.clamscan,
+                    path_db=TC.path_source / 'unit_tests' / 'input' / 'other_sigs' / 'Clamav-Unit-Test-Signature.ndb',
+                    testfile=testfile,
+                )
+                output = self.execute_command(command)
 
-        assert output.ec == 1  # virus
-
-        expected_results = [
-            'Clamav-Unit-Test-Signature.UNOFFICIAL FOUND',
-        ]
-        self.verify_output(output.out, expected=expected_results)
+                assert output.ec == 1  # virus
+                self.verify_output(
+                    output.out,
+                    expected=['{}: NDB.Clamav-Unit-Test-Signature.UNOFFICIAL FOUND'.format(name)],
+                )

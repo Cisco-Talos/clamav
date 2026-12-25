@@ -2308,37 +2308,51 @@ void pdf_parseobj(struct pdf_struct *pdf, struct pdf_obj *obj)
         return;
     }
 
-    /* while still looking ... */
-    while ((q < enddict - 1) && (blockopens > 0)) {
-        /* find next close */
-        nextclose = memchr(q, '>', enddict - q);
-        if (!nextclose) {
-            /* next closing not found */
-            break;
-        }
+    /*
+     * Find the end of the dictionary by matching "<<" and ">>". Skip literal
+     * strings, hex strings and comments: their content may hold '<' or '>'.
+     * Bytes up to and including enddict are readable, so q[1] is always valid
+     * while q < enddict.
+     */
+    while ((q < enddict) && (blockopens > 0)) {
+        if (*q == '(') {
+            /* literal string: balanced parentheses, '\' escapes the next byte */
+            int depth = 1;
 
-        /*
-         * Check for nested open before the next close.
-         * This must be done even if the next close is a single '>' (e.g. the end
-         * of a hex string), or a nested dictionary opened before it is missed.
-         */
-        while ((nextopen = memchr(q - 1, '<', nextclose - q + 1)) != NULL) {
-            if (nextopen[1] == '<') {
-                /* nested open */
-                blockopens++;
-                q = nextopen + 2;
-            } else {
-                /* unmatched < before next close */
-                q = nextopen + 2;
+            q++;
+            while ((q < enddict) && (depth > 0)) {
+                if (*q == '\\')
+                    q++;
+                else if (*q == '(')
+                    depth++;
+                else if (*q == ')')
+                    depth--;
+                q++;
             }
-        }
-
-        if (nextclose[1] == '>') {
+        } else if (*q == '%') {
+            /* comment, up to the end of the line */
+            while ((q < enddict) && (*q != '\r') && (*q != '\n'))
+                q++;
+        } else if (*q == '<') {
+            if (q[1] == '<') {
+                /* nested dictionary */
+                blockopens++;
+                q += 2;
+            } else {
+                /* hex string */
+                nextopen = memchr(q, '>', enddict - q + 1);
+                if (NULL == nextopen)
+                    break;
+                q = nextopen + 1;
+            }
+        } else if ((*q == '>') && (q[1] == '>')) {
             /* close block */
             blockopens--;
+            nextclose = q;
+            q += 2;
+        } else {
+            q++;
         }
-        /* else: found one > but not two */
-        q = nextclose + 2;
     }
 
     /* Was end of dictionary found? */
