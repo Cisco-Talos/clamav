@@ -94,11 +94,6 @@ static void zip_record_move(struct zip_record *dst, struct zip_record *src)
     src->original_filename = NULL;
 }
 
-static int wrap_inflateinit2(void *a, int b)
-{
-    return inflateInit2(a, b);
-}
-
 /**
  * @brief uncompress file from zip
  *
@@ -182,53 +177,35 @@ static cl_error_t unz(
                 z_stream64 strm64;
                 z_stream strm;
             } strm;
-            typedef int (*unz_init_)(void *, int);
-            typedef int (*unz_unz_)(void *, int);
-            typedef int (*unz_end_)(void *);
-            unz_init_ unz_init;
-            unz_unz_ unz_unz;
-            unz_end_ unz_end;
-            int wbits;
-            void **next_in;
-            void **next_out;
-            unsigned int *avail_in;
-            unsigned int *avail_out;
-
-            if (method == ALG_DEFLATE64) {
-                unz_init  = (unz_init_)inflate64Init2;
-                unz_unz   = (unz_unz_)inflate64;
-                unz_end   = (unz_end_)inflate64End;
-                next_in   = (void *)&strm.strm64.next_in;
-                next_out  = (void *)&strm.strm64.next_out;
-                avail_in  = &strm.strm64.avail_in;
-                avail_out = &strm.strm64.avail_out;
-                wbits     = MAX_WBITS64;
-            } else {
-                unz_init  = (unz_init_)wrap_inflateinit2;
-                unz_unz   = (unz_unz_)inflate;
-                unz_end   = (unz_end_)inflateEnd;
-                next_in   = (void *)&strm.strm.next_in;
-                next_out  = (void *)&strm.strm.next_out;
-                avail_in  = &strm.strm.avail_in;
-                avail_out = &strm.strm.avail_out;
-                wbits     = MAX_WBITS;
-            }
+            bool deflate64 = method == ALG_DEFLATE64;
+            unsigned int avail_out;
 
             memset(&strm, 0, sizeof(strm));
 
-            *next_in   = (void *)src;
-            *next_out  = obuf;
-            *avail_in  = csize;
-            *avail_out = sizeof(obuf);
-            if (unz_init(&strm, -wbits) != Z_OK) {
+            if (deflate64) {
+                strm.strm64.next_in   = (uint8_t *)src;
+                strm.strm64.next_out  = (uint8_t *)obuf;
+                strm.strm64.avail_in  = csize;
+                strm.strm64.avail_out = sizeof(obuf);
+                res = inflate64Init2(&strm.strm64, -MAX_WBITS64);
+            } else {
+                strm.strm.next_in   = (Bytef *)src;
+                strm.strm.next_out  = (Bytef *)obuf;
+                strm.strm.avail_in  = csize;
+                strm.strm.avail_out = sizeof(obuf);
+                res = inflateInit2(&strm.strm, -MAX_WBITS);
+            }
+            if (res != Z_OK) {
                 cli_dbgmsg("cli_unzip: zinit failed\n");
                 break;
             }
             while (1) {
-                while ((res = unz_unz(&strm, Z_NO_FLUSH)) == Z_OK) {
-                };
-                if (*avail_out != sizeof(obuf)) {
-                    written += sizeof(obuf) - (*avail_out);
+                do {
+                    res = deflate64 ? inflate64(&strm.strm64, Z_NO_FLUSH) : inflate(&strm.strm, Z_NO_FLUSH);
+                } while (res == Z_OK);
+                avail_out = deflate64 ? strm.strm64.avail_out : strm.strm.avail_out;
+                if (avail_out != sizeof(obuf)) {
+                    written += sizeof(obuf) - avail_out;
                     if (ctx->engine->maxfilesize && written > ctx->engine->maxfilesize) {
                         cli_dbgmsg("cli_unzip: trimming output size to maxfilesize (" STDu64 ")\n",
                                    ctx->engine->maxfilesize);
@@ -236,20 +213,29 @@ static cl_error_t unz(
                         res = Z_STREAM_END;
                         break;
                     }
-                    if (cli_writen(out_file, obuf, sizeof(obuf) - *avail_out) != sizeof(obuf) - *avail_out) {
+                    if (cli_writen(out_file, obuf, sizeof(obuf) - avail_out) != sizeof(obuf) - avail_out) {
                         cli_warnmsg("cli_unzip: failed to write %zu inflated bytes\n",
-                                    sizeof(obuf) - *avail_out);
+                                    sizeof(obuf) - avail_out);
                         ret = CL_EWRITE;
                         res = 100;
                         break;
                     }
-                    *next_out  = obuf;
-                    *avail_out = sizeof(obuf);
+                    if (deflate64) {
+                        strm.strm64.next_out  = (uint8_t *)obuf;
+                        strm.strm64.avail_out = sizeof(obuf);
+                    } else {
+                        strm.strm.next_out  = (Bytef *)obuf;
+                        strm.strm.avail_out = sizeof(obuf);
+                    }
                     continue;
                 }
                 break;
             }
-            unz_end(&strm);
+            if (deflate64) {
+                inflate64End(&strm.strm64);
+            } else {
+                inflateEnd(&strm.strm);
+            }
             if ((res == Z_STREAM_END) | (res == Z_BUF_ERROR)) res = 0;
             break;
         }
