@@ -65,6 +65,10 @@ class TC(testcase.TestCase):
             'length-indirect.pdf': make_pdf(
                 b'<< /Length 6 0 R /Type /EmbeddedFile >>\nstream\n' + PAYLOAD + b'\nendstream',
                 extra_objs=[b'%d' % n]),
+            # Indirect /Length with a comment and line breaks between its parts.
+            'length-indirect-comment.pdf': make_pdf(
+                b'<< /Length 6 % length object\n0\nR /Type /EmbeddedFile >>\nstream\n' + PAYLOAD + b'\nendstream',
+                extra_objs=[b'%d' % n]),
             # No /Length, so the length is calculated from the stream size with the EOL trimmed.
             'no-length.pdf': make_pdf(
                 b'<< /Type /EmbeddedFile >>\nstream\n' + PAYLOAD + b'\r\nendstream'),

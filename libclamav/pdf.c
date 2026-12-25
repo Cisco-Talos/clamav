@@ -965,32 +965,41 @@ static size_t find_length(struct pdf_struct *pdf, struct pdf_obj *obj, const cha
     }
 
     /*
-     * If no Generation ID follows (e.g. "/Length 68 /Filter ..." or "/Length 68 >>"),
-     * the first value was the direct length.
+     * An indirect reference is "objid genid R", with whitespace or comments
+     * between the parts. If no generation ID follows (e.g. "/Length 68 /Filter ..."
+     * or "/Length 68 >>"), the first value was the direct length.
      */
-    if ((bytes_remaining > 1) && (*index == ' ') &&
-        (CL_SUCCESS == cli_strntol_wrap(index + 1, bytes_remaining - 1, 0, 10, &temp_long))) {
-        unsigned long genid;
+    if ((bytes_remaining > 0) && (isspace((unsigned char)*index) || (*index == '%'))) {
+        unsigned long genid = 0;
+        int is_indirect     = 0;
+        const char *next    = pdf_nextobject(index, bytes_remaining);
 
-        index++;
-        bytes_remaining--;
+        if ((NULL != next) && isdigit((unsigned char)*next)) {
+            size_t next_remaining = bytes_remaining - (size_t)(next - index);
 
-        if (temp_long < 0) {
-            cli_dbgmsg("find_length: Encountered invalid negative object genid (%ld).\n", temp_long);
+            if (CL_SUCCESS != cli_strntol_wrap(next, next_remaining, 0, 10, &temp_long)) {
+                cli_dbgmsg("find_length: failed to parse object genid\n");
+                return 0;
+            } else if (temp_long < 0) {
+                cli_dbgmsg("find_length: Encountered invalid negative object genid (%ld).\n", temp_long);
+                return 0;
+            }
+            genid = (unsigned long)temp_long;
+
+            while ((next_remaining > 0) && isdigit((unsigned char)*next)) {
+                next++;
+                next_remaining--;
+            }
+            if ((next_remaining > 0) && (*next != 'R')) {
+                next = pdf_nextobject(next, next_remaining);
+            }
+            is_indirect = (NULL != next) && (next_remaining > 0) && (*next == 'R');
+        } else if ((NULL != next) && (*next != '/') && (*next != '>')) {
+            cli_dbgmsg("find_length: unexpected value after object length or objid\n");
             return 0;
         }
-        genid = (unsigned long)temp_long;
 
-        while ((bytes_remaining > 0) && isdigit(*index)) {
-            index++;
-            bytes_remaining--;
-        }
-
-        if (bytes_remaining < 2) {
-            return 0;
-        }
-
-        if (index[0] == ' ' && index[1] == 'R') {
+        if (is_indirect) {
             /*
              * Ok so we found a genid and that 'R'.  Which means that first value
              * was actually the objid.
