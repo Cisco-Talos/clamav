@@ -220,7 +220,7 @@ docker run -it --rm \
 
 However, this will use whatever signatures are found in the image, which may be
 slightly out of date. If using `clamscan` in this way, it would be best to use
-a [database volume](#running-with-a-mounted-database-directory-volume) that is
+a [database volume](#persisting-the-virus-database-volume) that is
 up-to-date so that you scan with the latest signatures. E.g.:
 ```bash
 docker run -it --rm \
