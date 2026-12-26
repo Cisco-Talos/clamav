@@ -2718,15 +2718,18 @@ static char *pdf_readstring(const char *q0, int len, const char *key, unsigned *
                         case '4':
                         case '5':
                         case '6':
-                        case '7':
-                        case '8':
-                        case '9':
-                            /* octal escape */
-                            if (q + 2 < end) {
-                                *s++ = 64 * (q[0] - '0') + 8 * (q[1] - '0') + (q[2] - '0');
-                                q += 2;
+                        case '7': {
+                            /* octal escape: one, two, or three octal digits */
+                            int value  = *q - '0';
+                            int digits = 1;
+
+                            while (digits < 3 && q + 1 < end && q[1] >= '0' && q[1] <= '7') {
+                                value = 8 * value + (*++q - '0');
+                                digits++;
                             }
+                            *s++ = (char)value;
                             break;
+                        }
                         default:
                             /* ignore */
                             *s++ = '\\';
