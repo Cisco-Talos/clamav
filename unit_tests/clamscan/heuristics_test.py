@@ -194,3 +194,32 @@ class TC(testcase.TestCase):
             'Test.NDB.UNOFFICIAL FOUND',
         ]
         self.verify_output(output.out, expected=expected_results, order=STRICT_ORDER)
+
+    def test_encrypted_pdf_short_octal_escapes(self):
+        '''
+        The strings in this PDF's encryption dictionary use octal escapes with one, two, and three digits.
+        The user password is empty, so clamscan must be able to decrypt the PDF.
+
+        The signature matches text that is only visible in the decrypted page content.
+        '''
+        self.step_name('Test that a PDF with short octal escapes in the encryption dictionary is decrypted.')
+
+        testfile = TC.path_source / 'unit_tests' / 'input' / 'other_scanfiles' / 'pdf' / 'encrypted-short-octal.pdf'
+
+        (TC.path_tmp / 'pdf-text.ndb').write_text(
+            "Test.PDF.Text:0:*:{}\n".format(b'ClamAV test page'.hex())
+        )
+
+        command = '{valgrind} {valgrind_args} {clamscan} -d {path_db} {testfile} --alert-encrypted-doc \
+             --allmatch'.format(
+            valgrind=TC.valgrind, valgrind_args=TC.valgrind_args, clamscan=TC.clamscan,
+            path_db=TC.path_tmp / 'pdf-text.ndb',
+            testfile=testfile,
+        )
+        output = self.execute_command(command)
+
+        assert output.ec == 1  # virus
+
+        expected_results = ['Test.PDF.Text.UNOFFICIAL FOUND']
+        unexpected_results = ['Heuristics.Encrypted.PDF FOUND']
+        self.verify_output(output.out, expected=expected_results, unexpected=unexpected_results)
