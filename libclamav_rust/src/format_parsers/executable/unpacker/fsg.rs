@@ -261,20 +261,7 @@ fn unpack_133(
     let support_rva = read_u32_le(ep, 1)
         .and_then(|value| va_to_rva(value, image_base))
         .ok_or("fsg_support_rva_invalid")?;
-    let support_offset = rawaddr_header_only(support_rva, bytes.len(), header_span)
-        .ok_or("fsg_support_offset_invalid")?;
-    let gp = usize::try_from(packed.raw_offset)
-        .ok()
-        .and_then(|raw| raw.checked_sub(support_offset))
-        .ok_or("fsg_support_size_invalid")?;
-    let support = bytes
-        .get(
-            support_offset
-                ..support_offset
-                    .checked_add(gp)
-                    .ok_or("fsg_support_size_invalid")?,
-        )
-        .ok_or("fsg_support_range_invalid")?;
+    let support = header_support_bytes(bytes, support_rva, header_span, packed.raw_offset)?;
     if support.len() < 16 {
         return Err("fsg_support_too_short");
     }
@@ -363,20 +350,7 @@ fn unpack_131(
     let support_rva = read_u32_le(ep, 1)
         .and_then(|value| va_to_rva(value, image_base))
         .ok_or("fsg_support_rva_invalid")?;
-    let support_offset = rawaddr_header_only(support_rva, bytes.len(), header_span)
-        .ok_or("fsg_support_offset_invalid")?;
-    let gp = usize::try_from(packed.raw_offset)
-        .ok()
-        .and_then(|raw| raw.checked_sub(support_offset))
-        .ok_or("fsg_support_size_invalid")?;
-    let support = bytes
-        .get(
-            support_offset
-                ..support_offset
-                    .checked_add(gp)
-                    .ok_or("fsg_support_size_invalid")?,
-        )
-        .ok_or("fsg_support_range_invalid")?;
+    let support = header_support_bytes(bytes, support_rva, header_span, packed.raw_offset)?;
     let newedi = read_u32_le(ep, 6)
         .and_then(|value| va_to_rva(value, image_base))
         .ok_or("fsg_destination_invalid")?;
@@ -755,12 +729,19 @@ fn checked_dsize(size: u32) -> Result<usize, &'static str> {
     usize::try_from(size).map_err(|_| "fsg_unpacked_size_overflow")
 }
 
-fn rawaddr_header_only(rva: u32, file_len: usize, header_span: u32) -> Option<usize> {
-    if rva < header_span && usize::try_from(rva).ok()? < file_len {
-        usize::try_from(rva).ok()
-    } else {
-        None
+fn header_support_bytes(
+    bytes: &[u8],
+    rva: u32,
+    header_span: u32,
+    packed_offset: u32,
+) -> Result<&[u8], &'static str> {
+    let start = usize::try_from(rva).map_err(|_| "fsg_support_offset_invalid")?;
+    if rva >= header_span || start >= bytes.len() {
+        return Err("fsg_support_offset_invalid");
     }
+    let end =
+        usize::try_from(header_span.min(packed_offset)).map_err(|_| "fsg_support_size_invalid")?;
+    bytes.get(start..end).ok_or("fsg_support_range_invalid")
 }
 
 fn va_to_rva(value: u32, image_base: u32) -> Option<u32> {

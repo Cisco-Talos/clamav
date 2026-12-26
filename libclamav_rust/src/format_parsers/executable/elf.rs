@@ -78,7 +78,10 @@ use md5::Md5;
 use sha2::Digest;
 use tlsh::{BucketKind, ChecksumKind, TlshBuilder, Version};
 
-use crate::format_parsers::embedded::{EmbeddedChildProbe, EmbeddedProbeCache};
+use crate::format_parsers::embedded::{
+    EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED, EmbeddedChildProbe, EmbeddedProbeCache,
+    may_extract_embedded, probe_embedded_prefix,
+};
 
 use super::common::{
     Endian, ascii_lowercase_cow, bounded_range, checked_range, fixed_name, hex_lower,
@@ -225,6 +228,7 @@ pub(crate) struct ElfAnalysis {
     pub(crate) telfhash: Option<String>,
     pub(crate) relocations: Vec<ElfRelocationTable>,
     pub(crate) extracted_children: Vec<ElfExtractedChild>,
+    pub(crate) section_child_limit: Option<&'static str>,
     pub(crate) packers: Vec<ElfPacker>,
     pub(crate) unpacked_children: Vec<ElfUnpackedChild>,
     pub(crate) parse_errors: Vec<String>,
@@ -382,7 +386,8 @@ pub(crate) fn analyze_with_options(bytes: &[u8], options: ElfAnalysisOptions) ->
         }
     }
     if options.probe_children {
-        analysis.extracted_children = probe_section_children(bytes, &analysis.sections);
+        (analysis.extracted_children, analysis.section_child_limit) =
+            probe_section_children(bytes, &analysis.sections);
     }
     analysis.packers = detect_packers(bytes, &analysis);
     analysis
@@ -1809,20 +1814,29 @@ fn telfhash_symbol_excluded(value: &str) -> bool {
     value.ends_with("64")
 }
 
-fn probe_section_children(bytes: &[u8], sections: &[ElfSection]) -> Vec<ElfExtractedChild> {
+fn probe_section_children(
+    bytes: &[u8],
+    sections: &[ElfSection],
+) -> (Vec<ElfExtractedChild>, Option<&'static str>) {
     let mut children = Vec::with_capacity(sections.len().min(MAX_EXTRACTED_CHILDREN));
     let mut child_ranges = std::collections::HashSet::new();
     let mut probes = EmbeddedProbeCache::default();
     for section in sections {
-        if children.len() >= MAX_EXTRACTED_CHILDREN {
-            break;
-        }
         if section.size == 0 || section.section_type == SHT_STRTAB {
             continue;
         }
         let Some(range) = checked_range(section.offset, section.size, bytes.len()) else {
             continue;
         };
+        if children.len() >= MAX_EXTRACTED_CHILDREN {
+            if !probes.has_probed(range.start, range.len())
+                && probe_embedded_prefix(bytes, range.start, range.len())
+                    .is_some_and(may_extract_embedded)
+            {
+                return (children, Some(EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED));
+            }
+            continue;
+        }
         let Some(probe) = probes.probe(bytes, range.start, range.len()) else {
             continue;
         };
@@ -1867,7 +1881,7 @@ fn probe_section_children(bytes: &[u8], sections: &[ElfSection]) -> Vec<ElfExtra
             }
         }
     }
-    children
+    (children, None)
 }
 
 fn detect_packers(bytes: &[u8], analysis: &ElfAnalysis) -> Vec<ElfPacker> {
@@ -2036,6 +2050,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn elf_section_limit_reports_an_uninspected_candidate_after_aliases() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xae\x42\x60\x82";
+        let bytes = png.repeat(MAX_EXTRACTED_CHILDREN + 1);
+        let mut sections = (0..MAX_EXTRACTED_CHILDREN)
+            .map(|index| ElfSection {
+                index,
+                section_type: 1,
+                offset: (index * png.len()) as u64,
+                size: png.len() as u64,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        sections.push(ElfSection {
+            index: sections.len(),
+            ..sections[0].clone()
+        });
+        let (_, limit) = probe_section_children(&bytes, &sections);
+        assert_eq!(limit, None);
+
+        sections.push(ElfSection {
+            index: sections.len(),
+            offset: (MAX_EXTRACTED_CHILDREN * png.len()) as u64,
+            ..sections[0].clone()
+        });
+        let (children, limit) = probe_section_children(&bytes, &sections);
+        assert_eq!(children.len(), MAX_EXTRACTED_CHILDREN);
+        assert_eq!(limit, Some(EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED));
+    }
+
+    #[test]
     fn aliased_elf_sections_schedule_only_one_scan_per_exact_range() {
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xae\x42\x60\x82";
         let mut bytes = png.to_vec();
@@ -2065,7 +2109,8 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let children = probe_section_children(&bytes, &sections);
+        let (children, limit) = probe_section_children(&bytes, &sections);
+        assert_eq!(limit, None);
         assert_eq!(children.len(), 2);
         assert_eq!(children[0].source_index, 1);
         assert_eq!(children[1].source_index, 3);

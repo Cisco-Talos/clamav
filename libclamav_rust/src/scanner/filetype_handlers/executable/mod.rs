@@ -314,6 +314,11 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         &|size| check_unpack_limit(ctx, size, &timed_out),
         |packer| pe_unpacker_enabled(dconf_pe, packer),
         |child| {
+            if child.skip_reason
+                == Some(crate::format_parsers::executable::UPX_PACKHEADER_PROBE_LIMIT)
+            {
+                report_embedded_limits(ctx, std::iter::once(child.skip_reason));
+            }
             if timed_out.get() {
                 scan_result = cl_error_t_CL_ETIMEOUT;
                 return false;
@@ -512,7 +517,8 @@ pub unsafe fn scan_elf(ctx: *mut cli_ctx) -> cl_error_t {
         analysis
             .extracted_children
             .iter()
-            .map(|child| child.skip_reason),
+            .map(|child| child.skip_reason)
+            .chain(std::iter::once(analysis.section_child_limit)),
     );
     for child in &analysis.extracted_children {
         if child.status != "extracted" {
@@ -566,7 +572,8 @@ fn report_embedded_limits(
     skip_reasons: impl Iterator<Item = Option<&'static str>>,
 ) {
     let reason = skip_reasons.flatten().find_map(|reason| match reason {
-        EMBEDDED_PROBE_BUDGET_EXHAUSTED => {
+        EMBEDDED_PROBE_BUDGET_EXHAUSTED
+        | crate::format_parsers::executable::UPX_PACKHEADER_PROBE_LIMIT => {
             Some(c"Heuristics.Limits.Exceeded.EmbeddedProbeBudget".to_bytes_with_nul())
         }
         EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED => {

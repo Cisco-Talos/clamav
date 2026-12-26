@@ -54,6 +54,8 @@ pub(crate) mod macho;
 pub(crate) mod pe;
 pub(crate) mod unpacker;
 
+pub(crate) const UPX_PACKHEADER_PROBE_LIMIT: &str = "upx_packheader_candidate_limit_exceeded";
+
 /// Scanner-provided preflight for large decoder allocations and final output.
 pub(crate) type UnpackLimit<'a> = dyn Fn(u64) -> Result<(), &'static str> + 'a;
 

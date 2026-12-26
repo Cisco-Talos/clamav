@@ -90,16 +90,10 @@ fn decode_lzma_exact(
 }
 
 pub(super) fn pe_entrypoint_sample<'a>(bytes: &'a [u8], analysis: &PeAnalysis) -> &'a [u8] {
-    let Some(offset) = analysis
-        .entrypoint_offset
-        .and_then(|offset| usize::try_from(offset).ok())
-    else {
+    let Some(range) = analysis.entrypoint_file_range(bytes.len()) else {
         return &[];
     };
-    bytes
-        .get(offset..)
-        .map(|tail| &tail[..tail.len().min(MAX_PE_ENTRYPOINT_SAMPLE)])
-        .unwrap_or_default()
+    &bytes[range.start..range.start + range.len().min(MAX_PE_ENTRYPOINT_SAMPLE)]
 }
 
 pub(super) fn unpack_pe(
@@ -137,12 +131,21 @@ pub(super) fn unpack_pe(
         if !enabled(name) || analysis.packers.iter().any(|packer| packer.name == name) {
             continue;
         }
-        let Some(artifact) =
-            pe_unpacker(name).and_then(|unpack| unpack(bytes, analysis, limit).ok())
-        else {
+        let Some(unpack) = pe_unpacker(name) else {
             continue;
         };
-        let mut child = unpacked_child_from_artifact(children.len() + 1, name, artifact);
+        let index = children.len() + 1;
+        let mut child = match unpack(bytes, analysis, limit) {
+            Ok(artifact) => unpacked_child_from_artifact(index, name, artifact),
+            Err(super::UPX_PACKHEADER_PROBE_LIMIT) => skipped_pe_unpacked_child(
+                index,
+                name,
+                source_offset,
+                source_size,
+                super::UPX_PACKHEADER_PROBE_LIMIT,
+            ),
+            Err(_) => continue,
+        };
         let keep_going = on_child(&mut child);
         children.push(child);
         if !keep_going {

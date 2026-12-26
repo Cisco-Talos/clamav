@@ -20,12 +20,12 @@
 use super::super::UNLIMITED_UNPACK;
 use super::super::UnpackLimit;
 #[cfg(test)]
-use crate::format_parsers::executable::pe::PeSection;
+use crate::format_parsers::executable::pe::{PeSection, file_offset_for_rva};
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     common::Endian,
     pe::{
-        PeAnalysis, file_offset_for_rva,
+        PeAnalysis,
         rebuild::{self, RebuildOptions, RebuildSection},
     },
 };
@@ -65,15 +65,12 @@ pub(crate) fn unpack_pe(
             })
             .and_then(|value| u32::try_from(value).ok())
             .ok_or("nspack_jump_target_invalid")?;
-        rep = file_offset_for_rva(
-            eprva,
-            &analysis.sections,
-            analysis.rva_header_size(),
-            bytes.len(),
-        )
-        .ok_or("nspack_jump_target_out_of_bounds")?;
-        src = bytes
-            .get(rep..rep.checked_add(24).ok_or("nspack_jump_sample_invalid")?)
+        let mapping = analysis
+            .file_range_for_rva(eprva, bytes.len())
+            .ok_or("nspack_jump_target_out_of_bounds")?;
+        rep = mapping.start;
+        src = bytes[mapping]
+            .get(..24)
             .ok_or("nspack_jump_sample_invalid")?;
     }
 
@@ -134,18 +131,10 @@ pub(crate) fn unpack_pe(
         .ok_or("nspack_source_range_invalid")?;
 
     eprva = eprva.checked_add(0x27a).ok_or("nspack_oep_overflow")?;
-    let oep_ref = file_offset_for_rva(
-        eprva,
-        &analysis.sections,
-        analysis.rva_header_size(),
-        bytes.len(),
-    )
-    .ok_or("nspack_oep_ref_invalid")?;
-    let oep_delta = read_i32_le(
-        bytes,
-        oep_ref.checked_add(1).ok_or("nspack_oep_ref_invalid")?,
-    )
-    .ok_or("nspack_oep_delta_missing")?;
+    let oep_ref = analysis
+        .file_range_for_rva(eprva, bytes.len())
+        .ok_or("nspack_oep_ref_invalid")?;
+    let oep_delta = read_i32_le(&bytes[oep_ref], 1).ok_or("nspack_oep_delta_missing")?;
     let oep = i64::from(eprva)
         .checked_add(5)
         .and_then(|value| value.checked_add(i64::from(oep_delta)))

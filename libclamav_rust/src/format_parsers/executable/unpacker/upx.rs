@@ -24,7 +24,7 @@
 
 #[cfg(test)]
 use super::super::UNLIMITED_UNPACK;
-use super::super::UnpackLimit;
+use super::super::{UPX_PACKHEADER_PROBE_LIMIT, UnpackLimit};
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{
@@ -33,7 +33,6 @@ use crate::format_parsers::executable::{
     },
 };
 
-const MAX_CANDIDATE_LENGTHS: usize = 16;
 const MAX_UPX_UNPACKED_BYTES: u64 = 128 * 1024 * 1024;
 const UPX_REBUILD_HEADROOM: usize = 8192;
 const PE32_REBUILD_HEADER_SIZE: usize = 0xf8;
@@ -53,6 +52,9 @@ const MAGIC_2E_PE64: &[u32] = &[0x17a, 0x182];
 const MAGIC_LZMA_PE64: &[u32] = &[0xae1, 0xae9];
 
 const X86_LZMA_DECODER_SETUP: &[u8] = &[0x56, 0x83, 0xc3, 0x04, 0x53, 0x50, 0xc7, 0x03];
+
+const PACKHEADER_WINDOW_BYTES: usize = 1024;
+const MAX_PACKHEADER_ATTEMPTS: usize = 4;
 
 const X64_SOURCE_LOAD: &[u8] = &[0x53, 0x56, 0x57, 0x55, 0x48, 0x8d, 0x35];
 const X64_NRV_HEAD: &[u8] = &[0x31, 0xdb, 0x31, 0xc9, 0x48, 0x83, 0xcd, 0xff];
@@ -118,7 +120,19 @@ pub(crate) fn unpack_pe(
             .ok_or("upx_source_range_invalid")?;
         match unpack_pe64_raw(input, dest_size, ep_sample) {
             Ok(result) => result,
-            Err(reason) => packheader_lzma_fallback(bytes, input, limit)?.ok_or(reason)?,
+            Err(reason) => {
+                let packed_offset = usize::try_from(source_offset).map_err(|_| reason)?;
+                let start = packed_offset.saturating_sub(64);
+                let current_window = packheader_window(bytes, start);
+                let legacy_window = analysis
+                    .sections
+                    .get(pair + 2)
+                    .filter(|section| section.raw_size != 0)
+                    .and_then(|section| usize::try_from(section.start).ok())
+                    .map_or(&[][..], |offset| packheader_window(bytes, offset));
+                packheader_lzma_fallback([current_window, legacy_window], input, dest_size, limit)?
+                    .ok_or(reason)?
+            }
         }
     } else {
         let image_base = u32::try_from(analysis.image_base.unwrap_or_default())
@@ -305,55 +319,80 @@ fn unpack_pe64_raw(
     Err("upx_decompression_failed")
 }
 
+fn packheader_window(file: &[u8], start: usize) -> &[u8] {
+    file.get(
+        start
+            ..start
+                .saturating_add(PACKHEADER_WINDOW_BYTES)
+                .min(file.len()),
+    )
+    .unwrap_or_default()
+}
+
 fn packheader_lzma_fallback(
-    file: &[u8],
+    windows: [&[u8]; 2],
     source: &[u8],
+    dest_size: usize,
     limit: &UnpackLimit<'_>,
 ) -> Result<Option<RawUpxUnpacked>, &'static str> {
     let Some(properties) = framed_lzma_properties(source) else {
         return Ok(None);
     };
-    // A candidate supplies only an output length. Retrying the same
-    // compressed bytes with that length cannot produce a different result.
-    let mut attempted_lengths = Vec::new();
+    let mut attempted_sizes = Vec::new();
     let mut refused = None;
-    for cursor in memchr::memmem::find_iter(file, b"UPX!") {
-        let Some(header_end) = cursor.checked_add(20) else {
-            continue;
-        };
-        if header_end > file.len() {
-            continue;
-        }
-        let header = &file[cursor..header_end];
-        if header.get(6).copied() == Some(UPX_METHOD_LZMA)
-            && let Some(length_offset) = cursor.checked_add(16)
-            && let Some(u_len) = read_u32_le(file, length_offset)
-            && u_len != 0
-            && u64::from(u_len) <= MAX_UPX_UNPACKED_BYTES
-            && let Ok(output_size) = usize::try_from(u_len)
-        {
-            if attempted_lengths.contains(&u_len) {
+    for window in windows {
+        for cursor in memchr::memmem::find_iter(window, b"UPX!") {
+            let Some((compressed, output_size)) =
+                lzma_packheader_sizes(&window[cursor..], source.len(), dest_size)
+            else {
+                continue;
+            };
+            if attempted_sizes.contains(&(compressed, output_size)) {
                 continue;
             }
-            if attempted_lengths.len() == MAX_CANDIDATE_LENGTHS {
-                return Err("upx_packheader_candidate_limit_exceeded");
+            if attempted_sizes.len() == MAX_PACKHEADER_ATTEMPTS {
+                return Err(UPX_PACKHEADER_PROBE_LIMIT);
             }
-            attempted_lengths.push(u_len);
-            if let Err(reason) = limit(u64::from(u_len)) {
+            attempted_sizes.push((compressed, output_size));
+            if let Err(reason) = limit(output_size as u64) {
                 refused = Some(reason);
                 continue;
             }
-            let Some(result) = try_lzma(source, output_size, properties) else {
-                continue;
-            };
-            return Ok(Some(RawUpxUnpacked {
-                dend: result.len(),
-                bytes: result,
-                magic: MAGIC_LZMA_PE64,
-            }));
+            if let Some(result) = try_lzma(&source[..compressed], output_size, properties) {
+                return Ok(Some(RawUpxUnpacked {
+                    dend: result.len(),
+                    bytes: result,
+                    magic: MAGIC_LZMA_PE64,
+                }));
+            }
         }
     }
     refused.map_or(Ok(None), Err)
+}
+
+fn lzma_packheader_sizes(
+    bytes: &[u8],
+    source_size: usize,
+    dest_size: usize,
+) -> Option<(usize, usize)> {
+    let header = bytes.get(..32)?;
+    // The modern little-endian PE64 header includes a checksum over bytes 4..31.
+    // See UPX's src/packhead.cpp and the PE64 format IDs in src/conf.h.
+    if header[4] < 10 || !matches!(header[5], 36 | 43) || header[6] != UPX_METHOD_LZMA {
+        return None;
+    }
+    let checksum = header[4..31]
+        .iter()
+        .map(|&byte| u32::from(byte))
+        .sum::<u32>()
+        % 251;
+    if checksum != u32::from(header[31]) {
+        return None;
+    }
+    let output_size = usize::try_from(read_u32_le(header, 16)?).ok()?;
+    let compressed = usize::try_from(read_u32_le(header, 20)?).ok()?;
+    (output_size != 0 && output_size <= dest_size && (3..=source_size).contains(&compressed))
+        .then_some((compressed, output_size))
 }
 
 fn x64_magic_for_variant(variant: NrvVariant) -> &'static [u32] {
@@ -409,23 +448,23 @@ fn x64_packed_input<'a>(
     ep_sample: &[u8],
 ) -> Option<&'a [u8]> {
     let prologue = ep_sample.get(..ep_sample.len().min(0x40))?;
-    let Some(load) = prologue
-        .windows(X64_SOURCE_LOAD.len())
-        .position(|bytes| bytes == X64_SOURCE_LOAD)
-    else {
+    let mut loads = memchr::memmem::find_iter(prologue, X64_SOURCE_LOAD).peekable();
+    if loads.peek().is_none() {
         return Some(source);
-    };
-    let displacement = load + X64_SOURCE_LOAD.len();
-    let next_instruction = displacement + 4;
-    let displacement = i32::from_le_bytes(
-        ep_sample
-            .get(displacement..next_instruction)?
-            .try_into()
-            .ok()?,
-    );
-    let next_rva = ep_rva.checked_add(u32::try_from(next_instruction).ok()?)?;
-    let stream_rva = next_rva.checked_add_signed(displacement)?;
-    packed_stream_from_rva(source, upx1_rva, ep_rva, stream_rva)
+    }
+    loads.find_map(|load| {
+        let displacement = load + X64_SOURCE_LOAD.len();
+        let next_instruction = displacement + 4;
+        let displacement = i32::from_le_bytes(
+            ep_sample
+                .get(displacement..next_instruction)?
+                .try_into()
+                .ok()?,
+        );
+        let next_rva = ep_rva.checked_add(u32::try_from(next_instruction).ok()?)?;
+        let stream_rva = next_rva.checked_add_signed(displacement)?;
+        packed_stream_from_rva(source, upx1_rva, ep_rva, stream_rva)
+    })
 }
 
 fn packed_stream_from_rva(
@@ -1364,13 +1403,21 @@ mod tests {
         }
     }
 
-    fn packheader_file(method: u8, u_len: u32) -> Vec<u8> {
-        let offset = 7usize;
-        let mut bytes = vec![0u8; offset + 20];
-        bytes[offset..offset + 4].copy_from_slice(b"UPX!");
-        bytes[offset + 6] = method;
-        bytes[offset + 16..offset + 20].copy_from_slice(&u_len.to_le_bytes());
-        bytes
+    fn packheader_file(method: u8, u_len: u32, c_len: usize) -> Vec<u8> {
+        let mut header = vec![0u8; 32];
+        header[..4].copy_from_slice(b"UPX!");
+        header[4] = 13;
+        header[5] = 36;
+        header[6] = method;
+        header[16..20].copy_from_slice(&u_len.to_le_bytes());
+        header[20..24].copy_from_slice(&u32::try_from(c_len).unwrap().to_le_bytes());
+        let checksum = header[4..31]
+            .iter()
+            .map(|&byte| u32::from(byte))
+            .sum::<u32>()
+            % 251;
+        header[31] = fixture_u32_to_u8(checksum);
+        header
     }
 
     fn upx_lzma_source(payload: &[u8]) -> Vec<u8> {
@@ -1463,67 +1510,59 @@ mod tests {
     }
 
     #[test]
-    fn packheader_lzma_fallback_rejects_invalid_headers() {
-        let source = upx_lzma_source(b"synthetic upx lzma");
-        let oversized = u32::try_from(MAX_UPX_UNPACKED_BYTES + 1).expect("UPX limit fits in u32");
-
-        assert!(
-            packheader_lzma_fallback(&[], &source, UNLIMITED_UNPACK)
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            packheader_lzma_fallback(
-                &packheader_file(UPX_METHOD_LZMA, 0),
-                &source,
-                UNLIMITED_UNPACK
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert!(
-            packheader_lzma_fallback(
-                &packheader_file(UPX_METHOD_LZMA, oversized),
-                &source,
-                UNLIMITED_UNPACK
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert!(
-            packheader_lzma_fallback(&packheader_file(1, 16), &source, UNLIMITED_UNPACK)
-                .unwrap()
-                .is_none()
-        );
-
-        let mut invalid_properties = source.clone();
-        invalid_properties[0] = 0xff;
-        assert!(
-            packheader_lzma_fallback(
-                &packheader_file(UPX_METHOD_LZMA, 16),
-                &invalid_properties,
-                UNLIMITED_UNPACK
-            )
-            .unwrap()
-            .is_none()
-        );
+    fn packheader_lzma_fallback_rejects_inconsistent_headers() {
+        let payload = b"synthetic upx lzma";
+        let source = upx_lzma_source(payload);
+        let size = u32::try_from(payload.len()).unwrap();
+        let mut bad_checksum = packheader_file(UPX_METHOD_LZMA, size, source.len());
+        bad_checksum[31] ^= 1;
+        for header in [
+            Vec::new(),
+            packheader_file(UPX_METHOD_LZMA, 0, source.len()),
+            packheader_file(UPX_METHOD_LZMA, size + 1, source.len()),
+            packheader_file(UPX_METHOD_LZMA, size, source.len() + 1),
+            packheader_file(1, size, source.len()),
+            bad_checksum,
+        ] {
+            let result =
+                packheader_lzma_fallback([&header, &[]], &source, payload.len(), UNLIMITED_UNPACK);
+            assert!(result.expect("no probe limit").is_none());
+        }
     }
 
     #[test]
-    fn packheader_lzma_fallback_decodes_exact_packheader_length() {
+    fn packheader_lzma_fallback_decodes_only_the_declared_source() {
         let payload = b"MZ synthetic x64 UPX LZMA payload";
-        let source = upx_lzma_source(payload);
-        let result = packheader_lzma_fallback(
-            &packheader_file(UPX_METHOD_LZMA, u32::try_from(payload.len()).unwrap()),
-            &source,
-            UNLIMITED_UNPACK,
-        )
-        .unwrap()
-        .expect("PackHeader LZMA fallback should decode");
-
+        let mut source = upx_lzma_source(payload);
+        let header = packheader_file(
+            UPX_METHOD_LZMA,
+            u32::try_from(payload.len()).unwrap(),
+            source.len(),
+        );
+        source.extend_from_slice(b"loader or padding");
+        let result =
+            packheader_lzma_fallback([&header, &[]], &source, payload.len(), UNLIMITED_UNPACK)
+                .expect("no probe limit")
+                .expect("PackHeader LZMA fallback should decode");
         assert_eq!(result.magic, MAGIC_LZMA_PE64);
-        assert_eq!(result.dend, payload.len());
         assert_eq!(result.bytes, payload);
+    }
+
+    #[test]
+    fn repeated_packheaders_bound_distinct_decode_attempts() {
+        let source = [0x1a, 3, 0]; // Valid framing with a truncated stream.
+        let mut headers = Vec::new();
+        for size in 1..=MAX_PACKHEADER_ATTEMPTS + 1 {
+            headers.extend(packheader_file(
+                UPX_METHOD_LZMA,
+                u32::try_from(size).unwrap(),
+                source.len(),
+            ));
+        }
+        assert!(matches!(
+            packheader_lzma_fallback([&headers, &[]], &source, 64, UNLIMITED_UNPACK),
+            Err(UPX_PACKHEADER_PROBE_LIMIT)
+        ));
     }
 
     fn pe32_lzma_stub(stream_va: u32, output_size: u32) -> [u8; 0x90] {
@@ -1662,6 +1701,15 @@ mod tests {
 
         let stub = pe64_source_stub(entry_rva, upx1_rva);
         assert!(x64_packed_input(&section, upx1_rva, entry_rva, &stub[..8]).is_none());
+
+        let mut stub = pe64_source_stub(entry_rva, upx1_rva - 1);
+        let valid = pe64_source_stub(entry_rva + 16, upx1_rva);
+        let instruction_len = X64_SOURCE_LOAD.len() + 4;
+        stub[16..16 + instruction_len].copy_from_slice(&valid[..instruction_len]);
+        assert_eq!(
+            x64_packed_input(&section, upx1_rva, entry_rva, &stub),
+            Some(&section[..16])
+        );
     }
 
     #[test]

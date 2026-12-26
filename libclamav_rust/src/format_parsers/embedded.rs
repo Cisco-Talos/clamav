@@ -38,6 +38,7 @@ pub(crate) const EMBEDDED_PROBE_BUDGET_EXHAUSTED: &str = "embedded_probe_budget_
 pub(crate) const EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED: &str = "embedded_child_count_limit_exceeded";
 pub(crate) const EMBEDDED_CHILD_SIZE_LIMIT_EXCEEDED: &str = "embedded_child_size_limit_exceeded";
 const MAGIC_PREFIX_BYTES: usize = 8;
+const UNSUPPORTED_EMBEDDED_FORMAT: &str = "unsupported_overlay_candidate";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EmbeddedChildCandidate {
@@ -79,6 +80,10 @@ impl Default for EmbeddedProbeCache {
 }
 
 impl EmbeddedProbeCache {
+    pub(crate) fn has_probed(&self, offset: usize, size: usize) -> bool {
+        self.probes.contains_key(&(offset, size))
+    }
+
     pub(crate) fn probe(
         &mut self,
         bytes: &[u8],
@@ -90,6 +95,11 @@ impl EmbeddedProbeCache {
         *self.probes.entry((offset, size)).or_insert_with(|| {
             let prefix = &sample[..sample.len().min(MAGIC_PREFIX_BYTES)];
             let recognized = probe_embedded_child(prefix)?;
+            if let EmbeddedChildProbe::Rejected(rejection) = recognized
+                && rejection.skip_reason == UNSUPPORTED_EMBEDDED_FORMAT
+            {
+                return Some(unsupported_candidate(rejection.mime, sample.len() as u64));
+            }
             let Some(remaining) = self.remaining.checked_sub(probe_len) else {
                 return Some(probe_budget_exhausted(recognized, sample.len() as u64));
             };
@@ -97,6 +107,21 @@ impl EmbeddedProbeCache {
             probe_embedded_child(sample)
         })
     }
+}
+
+/// Checks only the signature prefix when no more children can be scheduled.
+pub(crate) fn probe_embedded_prefix(
+    bytes: &[u8],
+    offset: usize,
+    size: usize,
+) -> Option<EmbeddedChildProbe> {
+    let prefix_size = size.min(MAGIC_PREFIX_BYTES);
+    probe_embedded_child(bytes.get(offset..offset.checked_add(prefix_size)?)?)
+}
+
+pub(crate) fn may_extract_embedded(probe: EmbeddedChildProbe) -> bool {
+    !matches!(probe, EmbeddedChildProbe::Rejected(rejection)
+        if rejection.skip_reason == UNSUPPORTED_EMBEDDED_FORMAT)
 }
 
 fn probe_budget_exhausted(probe: EmbeddedChildProbe, size: u64) -> EmbeddedChildProbe {
@@ -260,7 +285,7 @@ fn unsupported_candidate(mime: &'static str, source_size: u64) -> EmbeddedChildP
         source_size,
         "tail_bounded",
         "magic_to_parent_end",
-        "unsupported_overlay_candidate",
+        UNSUPPORTED_EMBEDDED_FORMAT,
     )
 }
 
@@ -634,6 +659,27 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_prefix_does_not_spend_the_validation_budget() {
+        let bytes = b"MSCFplaceholder%PDF-1.7\n%%EOF";
+        let pdf_offset = 15;
+        let pdf_size = bytes.len() - pdf_offset;
+        let mut probes = EmbeddedProbeCache {
+            remaining: pdf_size as u64,
+            ..EmbeddedProbeCache::default()
+        };
+        assert!(matches!(
+            probes.probe(bytes, 0, bytes.len()),
+            Some(EmbeddedChildProbe::Rejected(rejection))
+                if rejection.skip_reason == UNSUPPORTED_EMBEDDED_FORMAT
+        ));
+        assert_eq!(probes.remaining, pdf_size as u64);
+        assert!(matches!(
+            probes.probe(bytes, pdf_offset, pdf_size),
+            Some(EmbeddedChildProbe::Valid(candidate)) if candidate.size == pdf_size as u64
+        ));
+    }
 
     #[test]
     fn embedded_probes_share_a_budget_but_reuse_exact_aliases() {
