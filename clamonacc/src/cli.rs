@@ -1525,6 +1525,42 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
     }
     let mut roots = Vec::new();
     let mut watch_messages = Vec::new();
+    // As in the C client, refuse the default scratch directory itself
+    // but let users explicitly watch a directory of their own under /tmp.
+    // An explicitly configured TemporaryDirectory is reserved in full.
+    let default_scratch = (!mount_mode && options.temporary_directory.is_none()).then(|| {
+        let scratch = std::env::temp_dir();
+        if scratch.as_os_str().is_empty() {
+            return PathBuf::from("/tmp");
+        }
+        scratch.canonicalize().unwrap_or(scratch)
+    });
+    let mut admit = |path: PathBuf, roots: &mut Vec<PathBuf>, logger: &mut Logger| {
+        if default_scratch.as_ref() == Some(&path)
+            || (!mount_mode
+                && options
+                    .temporary_directory
+                    .as_ref()
+                    .is_some_and(|tmp| path.starts_with(tmp)))
+        {
+            let message = format!(
+                "ERROR: ClamFanotif: Not watching path '{}'\n\
+                 ERROR: ClamFanotif: ClamOnAcc should not watch the directory clamd is using for temp files\n\
+                 ERROR: ClamFanotif: Consider setting TemporaryDirectory in clamd.conf to a different directory.",
+                path.display()
+            );
+            complain!("{message}");
+            return logger.file(&message);
+        }
+        if recursive {
+            watch_messages.push(format!(
+                "ClamInotif: watching '{}' (and all sub-directories)",
+                path.display()
+            ));
+        }
+        roots.push(path);
+        Ok(())
+    };
     for path in configured_roots {
         if recursive && path == Path::new("/") {
             let message = "ERROR: ClamInotif: Not watching path '/' while DDD is enabled\nERROR: ClamInotif: Please use the OnAccessMountPath option to watch '/'";
@@ -1548,13 +1584,7 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
             Err(_) if !recursive => path,
             Err(e) => return Err(err(format!("watch root {path:?}"), e)),
         };
-        if recursive {
-            watch_messages.push(format!(
-                "ClamInotif: watching '{}' (and all sub-directories)",
-                path.display()
-            ));
-        }
-        roots.push(path);
+        admit(path, &mut roots, logger)?;
     }
     let mut exclude_roots = Vec::new();
     let mut ddd_admission_failed = false;
@@ -1625,11 +1655,7 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
                         }
                         let path = std::fs::canonicalize(&path)
                             .map_err(|e| err(format!("watch root {path:?}"), e))?;
-                        watch_messages.push(format!(
-                            "ClamInotif: watching '{}' (and all sub-directories)",
-                            path.display()
-                        ));
-                        roots.push(path);
+                        admit(path, &mut roots, logger)?;
                     }
                 } else {
                     exclude_roots.extend(paths);
@@ -1641,6 +1667,13 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
             // alive. Do not admit partially configured roots to the actor.
             roots.clear();
             exclude_roots.clear();
+        }
+    }
+    // Prune the default scratch subtree when walking a parent. Do this
+    // after watch-list admission and before workers copy the options.
+    if let Some(scratch) = default_scratch {
+        if roots.iter().any(|root| scratch.starts_with(root)) {
+            options.temporary_directory = Some(scratch);
         }
     }
     // Share literal list exclusions with the worker's existing byte-regex
@@ -1733,10 +1766,7 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
         || crate::eventloop::answer_pending(&*fan, &*group, &settling, options.deny_on_error, None);
     let mut swept = false;
     let result = async {
-        if options.include_paths.is_empty()
-            && options.watch_list.is_none()
-            && recursive
-        {
+        if options.include_paths.is_empty() && options.watch_list.is_none() && recursive {
             let message =
                 "ERROR: ClamInotif: Please specify at least one path with OnAccessIncludePath";
             complain!("{message}");
@@ -1760,23 +1790,6 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
         }
         if nonrecursive {
             for root in &roots {
-                // fanotif.c refuses clamd's own TemporaryDirectory before
-                // marking, in both the DDD and non-DDD setups: watching it
-                // makes the scanner's workload out of its own scans. The
-                // refusal is per path; the next include path is still marked.
-                if let Some(tmpdir) = options.temporary_directory.as_deref() {
-                    if root.starts_with(tmpdir) {
-                        let message = format!(
-                            "ERROR: ClamFanotif: Not watching path '{}'\n\
-                             ERROR: ClamFanotif: ClamOnAcc should not watch the directory clamd is using for temp files\n\
-                             ERROR: ClamFanotif: Consider setting TemporaryDirectory in clamd.conf to a different directory.",
-                            root.display()
-                        );
-                        complain!("{message}");
-                        logger.file(&message)?;
-                        continue;
-                    }
-                }
                 fan.mark(
                     &group,
                     libc::FAN_MARK_ADD,
@@ -1891,7 +1904,9 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
             .with_output(logger.clone());
         let worker = if ddd.uses_mount_fallback() {
             worker.with_watch_roots(roots.clone())
-        } else { worker };
+        } else {
+            worker
+        };
         let worker = Arc::new(worker);
         let eventloop = EventLoop {
             fanotify: fan.clone(),

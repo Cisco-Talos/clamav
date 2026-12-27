@@ -236,9 +236,13 @@ Read only so that a TCP\-only clamd can be reported: clamonacc speaks to a local
 Read for the same reason as TCPSocket.
 .TP
 \fBTemporaryDirectory STRING\fR
-clamd's temporary directory. It is pruned from every directory clamonacc walks,
-and refused as a watch path with OnAccessDisableDDD, so the scanner is not fed
-by clamd's own work files. OnAccessMountPath watches a whole mount and does not
+clamd's temporary directory. If unset, clamonacc uses its own TMPDIR or
+/tmp. Set TemporaryDirectory explicitly in clamd.conf if the two services
+have different defaults. The scanner prunes the temporary directory from
+walks and refuses it as a watch path, including with OnAccessDisableDDD.
+With the system default, a subdirectory such as /tmp/project can still
+be watched explicitly. An explicitly configured TemporaryDirectory
+excludes its entire subtree. OnAccessMountPath watches a whole mount and does not
 leave it out: exclude clamd's user, or keep the directory on another mount.
 .TP
 \fBStreamMaxLength SIZE\fR

@@ -1015,6 +1015,10 @@ async fn sigusr2_drains_and_stops_without_reloading_configuration() {
     startup_scenario("usr2").await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_up_prunes_default_clamd_scratch_and_scans_its_sibling() {
+    startup_scenario("extra-tmpdir").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn created_directory_is_resolved_and_extra_scanned() {
     startup_scenario("extra").await;
 }
@@ -1119,7 +1123,14 @@ async fn startup_scenario(mode: &str) {
     }
     let stdout = File::create(tmp.0.join("stdout")).unwrap();
     let stderr = File::create(tmp.0.join("stderr")).unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if mode == "extra-tmpdir" {
+        let scratch = tmp.0.join("incoming/scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::write(scratch.join("work"), b"scratch file").unwrap();
+        command.env("TMPDIR", scratch);
+    }
+    let child = command
         .args(["--exact", "startup_child", "--nocapture"])
         .env("CLAMONACC_TEST_CONFIG", &conf)
         .env("CLAMONACC_TEST_MODE", mode)
@@ -1247,7 +1258,10 @@ async fn startup_scenario(mode: &str) {
         .contains("stranded permissions: 0"));
     stop.send(()).unwrap();
     server.await.unwrap();
-    if mode == "extra-excludes" {
+    if mode == "extra-tmpdir" {
+        assert_eq!(inside.load(Ordering::SeqCst), 1, "sibling was not scanned");
+    }
+    if matches!(mode, "extra-excludes" | "extra-tmpdir") {
         assert_eq!(
             scans.load(Ordering::SeqCst),
             2,
@@ -3069,6 +3083,7 @@ async fn start_against(
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "generation_child", "--nocapture"])
+        .env("TMPDIR", tmp.0.join("clamd-tmp"))
         .env("CLAMONACC_TEST_CONFIG", conf)
         .env("CLAMONACC_TEST_ARGS", args.join("\n"))
         .stdout(File::create(&shown).unwrap())
@@ -4337,4 +4352,73 @@ async fn disabling_ddd_keeps_the_mount_subscription() {
             tmp.0.display()
         )]
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_clamd_scratch_is_pruned_from_the_walk() {
+    let tmp = Temp::new();
+    fs::create_dir_all(tmp.0.join("clamd-tmp/work")).unwrap();
+    let sibling = tmp.0.join("clamd-tmp-other");
+    fs::create_dir(&sibling).unwrap();
+    let conf = tmp.config(
+        &tmp.0.join("clamd.sock"),
+        &format!("{OWNER}OnAccessIncludePath {}\n", tmp.0.display()),
+    );
+    let started = start(&tmp, &conf, &[], None).await;
+    assert_eq!(started.code, 0, "{}{}", started.stdout, started.stderr);
+    let mut expected = watched(&tmp.0);
+    expected.extend(watched(&sibling));
+    assert_eq!(sorted(&started.marks), sorted(&expected));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_clamd_scratch_is_refused_with_ddd_disabled() {
+    let tmp = Temp::new();
+    let scratch = tmp.0.join("clamd-tmp");
+    fs::create_dir(&scratch).unwrap();
+    let conf = tmp.config(
+        &tmp.0.join("clamd.sock"),
+        &format!(
+            "{OWNER}OnAccessDisableDDD yes\nOnAccessIncludePath {}\nOnAccessIncludePath {}\n",
+            scratch.display(),
+            tmp.0.display()
+        ),
+    );
+    let started = start(&tmp, &conf, &[], None).await;
+    assert_eq!(started.code, 0, "{}{}", started.stdout, started.stderr);
+    assert_eq!(
+        started.marks,
+        [format!(
+            "Content flags=0x1 mask=0x8000029 {}",
+            tmp.0.display()
+        )]
+    );
+    assert!(started.stderr.contains("TemporaryDirectory"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_scratch_refusal_keeps_an_explicit_subdirectory() {
+    for disabled in [false, true] {
+        let tmp = Temp::new();
+        let scratch = tmp.0.join("clamd-tmp");
+        let project = scratch.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let conf = tmp.config(
+            &tmp.0.join("clamd.sock"),
+            &format!(
+                "{OWNER}OnAccessDisableDDD {}\nOnAccessIncludePath {}\nOnAccessIncludePath {}\n",
+                if disabled { "yes" } else { "no" },
+                scratch.display(),
+                project.display()
+            ),
+        );
+        let started = start(&tmp, &conf, &[], None).await;
+        assert_eq!(started.code, 0, "{}{}", started.stdout, started.stderr);
+        assert!(started.stderr.contains("TemporaryDirectory"));
+        let mut expected = watched(&project);
+        if disabled {
+            expected.retain(|line| line.starts_with("Content "));
+        }
+        assert_eq!(sorted(&started.marks), expected);
+    }
 }
