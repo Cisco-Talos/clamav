@@ -97,6 +97,8 @@ mod import_ordinals;
 pub(crate) mod rebuild;
 
 const PE_SIGNATURE: &[u8; 4] = b"PE\0\0";
+const DOS_HEADER_SIZE: usize = 0x40;
+const PE_COFF_HEADER_SIZE: usize = 24;
 const IMAGE_FILE_DLL: u16 = 0x2000;
 const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x10b;
 const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x20b;
@@ -540,8 +542,60 @@ pub(crate) fn broken_headers(analysis: &PeAnalysis) -> bool {
     false
 }
 
+/// Check the PE identity with two reads, independent of the candidate's size
+/// and the location of its COFF header. Section damage is left to the parser.
+pub(crate) fn probe_header<B: AsRef<[u8]>, E>(
+    len: usize,
+    mut read: impl FnMut(usize, usize) -> Result<B, E>,
+) -> Result<bool, E> {
+    if len < DOS_HEADER_SIZE {
+        return Ok(false);
+    }
+    let pe_offset = {
+        let dos = read(0, DOS_HEADER_SIZE)?;
+        let dos = dos.as_ref();
+        if !has_dos_magic(dos) {
+            return Ok(false);
+        }
+        let Some(offset) = read_u32_le(dos, 0x3c).and_then(|offset| usize::try_from(offset).ok())
+        else {
+            return Ok(false);
+        };
+        offset
+    };
+    let header_size = PE_COFF_HEADER_SIZE + 2;
+    let Some(remaining) = len
+        .checked_sub(pe_offset)
+        .filter(|&size| size >= header_size)
+    else {
+        return Ok(false);
+    };
+    let header = read(pe_offset, header_size)?;
+    let header = header.as_ref();
+    if header.get(..PE_SIGNATURE.len()) != Some(PE_SIGNATURE) {
+        return Ok(false);
+    }
+    let Some(optional_size) = read_u16_le(header, 20).map(usize::from) else {
+        return Ok(false);
+    };
+    let Some(minimum_size) =
+        read_u16_le(header, PE_COFF_HEADER_SIZE).and_then(minimum_optional_header_size)
+    else {
+        return Ok(false);
+    };
+    Ok((minimum_size..=remaining - PE_COFF_HEADER_SIZE).contains(&optional_size))
+}
+
+fn minimum_optional_header_size(magic: u16) -> Option<usize> {
+    match magic {
+        IMAGE_NT_OPTIONAL_HDR32_MAGIC => Some(96),
+        IMAGE_NT_OPTIONAL_HDR64_MAGIC => Some(112),
+        _ => None,
+    }
+}
+
 fn parse_headers(bytes: &[u8], analysis: &mut PeAnalysis) -> Option<PeHeaders> {
-    if bytes.len() < 0x40 {
+    if bytes.len() < DOS_HEADER_SIZE {
         push_error(&mut analysis.parse_errors, "pe_header_too_short");
         return None;
     }
@@ -555,7 +609,7 @@ fn parse_headers(bytes: &[u8], analysis: &mut PeAnalysis) -> Option<PeHeaders> {
         return None;
     };
     if pe_offset
-        .checked_add(24)
+        .checked_add(PE_COFF_HEADER_SIZE)
         .is_none_or(|end| end > bytes.len())
     {
         push_error(&mut analysis.parse_errors, "invalid_e_lfanew");
@@ -606,11 +660,11 @@ fn parse_headers(bytes: &[u8], analysis: &mut PeAnalysis) -> Option<PeHeaders> {
     let optional_header_magic = read_u16_le(bytes, optional_header_offset)?;
     let is_32bit = optional_header_magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC;
     let is_64bit = optional_header_magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
-    if !is_32bit && !is_64bit {
+    let Some(minimum_optional_header_size) = minimum_optional_header_size(optional_header_magic)
+    else {
         push_error(&mut analysis.parse_errors, "unknown_optional_header_magic");
         return None;
-    }
-    let minimum_optional_header_size = if is_64bit { 112 } else { 96 };
+    };
     if optional_header_size < minimum_optional_header_size {
         push_error(&mut analysis.parse_errors, "optional_header_too_small");
         return None;
@@ -718,7 +772,7 @@ fn parse_headers(bytes: &[u8], analysis: &mut PeAnalysis) -> Option<PeHeaders> {
     analysis.loader_flags = Some(loader_flags);
     analysis.number_of_rva_and_sizes = Some(number_of_rva_and_sizes);
 
-    let directory_offset = optional_header_offset + if is_64bit { 112 } else { 96 };
+    let directory_offset = optional_header_offset + minimum_optional_header_size;
     let declared_directory_count = cmp::min(number_of_rva_and_sizes as usize, MAX_DATA_DIRECTORIES);
     let available_directory_count = section_table_offset.saturating_sub(directory_offset) / 8;
     let directory_count = cmp::min(declared_directory_count, available_directory_count);
@@ -2737,6 +2791,60 @@ mod tests {
         bytes[section + 36..section + 40].copy_from_slice(&(0x6000_0020_u32).to_le_bytes());
         bytes[0x200..0x204].copy_from_slice(b"\x55\x8b\xec\xc3");
         bytes
+    }
+
+    #[test]
+    fn header_probe_agrees_with_the_parser_at_structural_boundaries() {
+        let same_as_parser = |bytes: &[u8]| {
+            let probed = probe_header(bytes.len(), |at, size| {
+                Ok::<_, std::convert::Infallible>(&bytes[at..at + size])
+            })
+            .unwrap();
+            assert_eq!(
+                probed,
+                parse_headers(bytes, &mut PeAnalysis::default()).is_some()
+            );
+        };
+
+        let mut bytes = minimal_pe();
+        for magic in [
+            IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+            IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+            0,
+        ] {
+            bytes[0x98..0x9a].copy_from_slice(&magic.to_le_bytes());
+            for len in [0, 63, 64, 0x97, 0x99, 0x177, 0x178, 0x179, bytes.len()] {
+                same_as_parser(&bytes[..len]);
+            }
+            for size in [0, 95, 96, 111, 112, u16::MAX] {
+                bytes[0x94..0x96].copy_from_slice(&size.to_le_bytes());
+                same_as_parser(&bytes);
+            }
+            bytes[0x94..0x96].copy_from_slice(&0xe0u16.to_le_bytes());
+        }
+        bytes[0x98..0x9a].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR32_MAGIC.to_le_bytes());
+        bytes[0x80] = 0;
+        same_as_parser(&bytes);
+        bytes[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        same_as_parser(&bytes);
+    }
+
+    #[test]
+    fn header_probe_reads_only_identity_at_a_distant_pe_offset() {
+        let mut bytes = minimal_pe();
+        let pe_offset = 0x4000_0000;
+        bytes[0x3c..0x40].copy_from_slice(&0x4000_0000u32.to_le_bytes());
+        let mut reads = Vec::new();
+        let probed = probe_header(pe_offset + 0x1000_0000, |at, size| {
+            reads.push((at, size));
+            match (at, size) {
+                (0, 0x40) => Ok(&bytes[..0x40]),
+                (offset, 26) if offset == pe_offset => Ok(&bytes[0x80..0x9a]),
+                _ => Err("probe read outside the identity fields"),
+            }
+        });
+        assert_eq!(probed, Ok(true));
+        assert_eq!(reads, [(0, 0x40), (pe_offset, 26)]);
     }
 
     fn minimal_pe_with_png_resource() -> Vec<u8> {

@@ -372,37 +372,16 @@ pub unsafe fn check_pe_header_at(ctx: *mut cli_ctx, offset: usize) -> cl_error_t
     let Some(fmap) = (unsafe { current_fmap(ctx, "check_pe_header_at") }) else {
         return cl_error_t_CL_ERROR;
     };
-    if offset >= fmap.len() {
-        return cl_error_t_CL_EFORMAT;
-    }
     let Some(length) = fmap.len().checked_sub(offset) else {
         return cl_error_t_CL_EFORMAT;
     };
-    let bytes = match fmap.need_off(offset, length) {
-        Ok(bytes) => bytes,
+    match pe::probe_header(length, |at, size| fmap.need_off(offset + at, size)) {
+        Ok(true) => cl_error_t_CL_SUCCESS,
+        Ok(false) => cl_error_t_CL_EFORMAT,
         Err(error) => {
-            error!(
-                "check_pe_header_at: failed to borrow fmap bytes at offset {offset} for {length} bytes: {error}"
-            );
-            return cl_error_t_CL_ERROR;
+            error!("check_pe_header_at: failed to read PE header at offset {offset}: {error}");
+            cl_error_t_CL_ERROR
         }
-    };
-    if !pe::has_dos_magic(&bytes) {
-        return cl_error_t_CL_EFORMAT;
-    }
-    let analysis = pe::analyze_with_options(
-        &bytes,
-        PeAnalysisOptions {
-            probe_embedded_children: false,
-            collect_imports: false,
-            remove_missing_sections: false,
-            ..PeAnalysisOptions::default()
-        },
-    );
-    if analysis.is_pe {
-        cl_error_t_CL_SUCCESS
-    } else {
-        cl_error_t_CL_EFORMAT
     }
 }
 
