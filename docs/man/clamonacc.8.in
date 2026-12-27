@@ -1,4 +1,4 @@
-.TH "Clam On-Access Scanner" "8" "July 29, 2020" "ClamAV @VERSION@" "Clam AntiVirus"
+.TH "Clam On-Access Scanner" "8" "December 8, 2026" "ClamAV @VERSION@" "Clam AntiVirus"
 .SH "NAME"
 .LP
 clamonacc \- an anti\-virus on\-access scanning daemon and clamd client
@@ -7,73 +7,203 @@ clamonacc \- an anti\-virus on\-access scanning daemon and clamd client
 clamonacc [options]
 .SH "DESCRIPTION"
 .LP
-The clamonacc daemon registers for file access notifications from the Linux kernel and in response, submits scans to the clamd scanning daemon for a verdict. On-Access is only available on Linux systems. On Linux, On-Access requires a kernel version >= 3.8. This is because it leverages a kernel api called fanotify to block processes from attempting to access malicious files. This prevention occurs in kernel-space, and thus offers stronger protection than a purely user-space solution.
+The Rust clamonacc client requires Linux 5.9 or newer. It monitors files and
+directory changes using fanotify only and submits scans to clamd over pooled
+Unix domain sockets (LocalSocket). TCP transport is unsupported.
+Notifications for access, open, and close-after-write remain active in both modes.
+OnAccessPrevention adds exec-only blocking via FAN_OPEN_EXEC_PERM; ordinary
+reads and opens are notifications and cannot be denied by their scan verdict.
+A scan clamd could not answer is an error of that scan and follows
+OnAccessDenyOnError, as an ERROR record from clamd does: a failed connection,
+a request that could not be sent, no reply, a deadline, and a malformed or
+cut-short reply, with diagnostics and configured retries. A detection stays
+denied even if the reply then fails, fixing a C defect.
+Dynamic directory determination (DDD) maintains per-directory fanotify marks.
+On a root filesystem without file handles, a filtered content mount subscription
+watches the configured tree, including future subdirectories, without dynamic
+directory tracking or renamed-in arrival scans. A warning names the root;
+mount boundaries are not crossed. Exclusions and clamd's temporary directory
+remain outside the scan scope. Outside-root execution permissions are allowed
+before owner-error policy and during stop cleanup. With DDD, a regular file renamed
+into a watched directory is scanned when it arrives, and a new or moved-in
+directory has its files scanned once its marks are installed.
+The number of directories it can watch is limited by fs.inotify.max_user_watches,
+which clamonacc reads at startup: raise it for large trees.
+Handle lookup retries transient ENOMEM during inode reuse for at most 639 ms;
+persistent allocation failure remains fatal. Cleanup preserves the originating
+directory watcher error alongside consequential admission or shutdown errors.
+.LP
+The kernel does not allow one fanotify group to both hold permission events
+and report directory changes by file handle, so clamonacc opens two groups: a
+FAN_CLASS_CONTENT group for file events and exec permission, and a
+notification group with FAN_REPORT_DFID_NAME for directory changes. Both
+need CAP_SYS_ADMIN. If either cannot be initialized clamonacc exits; there is
+no fallback. clamonacc must run as root, or with CAP_SYS_ADMIN and
+CAP_DAC_READ_SEARCH (the latter resolves the directory handles that directory
+events carry). Only \fB\-\-help\fR and \fB\-\-version\fR run without these
+privileges: \fB\-\-ping\fR and \fB\-\-wait\fR create the fanotify groups
+first, as scanning does.
+.LP
+Run with --foreground, normally under a service
+manager. Background daemonization is unsupported. To avoid scanner feedback
+loops clamd's own reads must be excluded. When none of OnAccessExcludeUID,
+OnAccessExcludeUname, or OnAccessExcludeRootUID is configured, clamonacc reads
+the UID of the process serving clamd's local Unix socket from the kernel,
+excludes it, and logs the UID. It refuses to start if that UID cannot be read,
+or is 0: a socket made by root does not identify the account clamd runs as,
+so root is excluded only by OnAccessExcludeRootUID.
 .SH "OPTIONS"
 .LP
 .TP
 \fB\-h, \-\-help\fR
-Output help information and exit.
+Output help information and exit. The configuration files are read first, so
+a FILE given with \-c that cannot be read is an error here too.
 .TP
 \fB\-V, \-\-version\fR
-Print the version number and exit.
+Print the version number and exit with status 0. clamonacc asks clamd for its
+version and prints the answer. If no configuration can be read, or clamd does
+not answer, it prints its own version instead. This needs no privileges.
 .TP
 \fB\-v, \-\-verbose\fR
-Be verbose.
+Print the setup lines and one line for every event and every scan, on standard
+output and in the log file. Warnings and the line that names the excluded
+clamd UID are printed with or without \-v.
 .TP
 \fB\-l FILE, \-\-log=FILE\fR
-Save the scan report to FILE.
+Append everything clamonacc prints to FILE. FILE is created with mode 0640, and
+a symbolic link is refused. If FILE cannot be opened clamonacc exits with
+status 3. Overrides LogFile in clamonacc.conf.
 .TP
 \fB\-F, \-\-foreground\fR
-Run in foreground; do not daemonize.
+Run in the foreground. Required: clamonacc does not daemonize, and has no
+Foreground setting of its own.
 .TP
 \fB\-W FILE, \-\-watch\-list=FILE\fR
-Watch directories from FILE.
+Watch the directories listed in FILE, one per line, in addition to
+OnAccessIncludePath. Blank lines, lines that start with # or /#, a line that
+is only /, and entries that are not directories are skipped. With \-\-verbose
+each skipped entry is named in the log, in the C client's wording. A listed symbolic
+link is an error for \-W. Ignored with OnAccessDisableDDD or OnAccessMountPath.
 .TP
 \fB\-e FILE, \-\-exclude\-list=FILE\fR
-Exclude directories from FILE.
+Do not watch the directories listed in FILE, in the same format as \-W.
+Ignored with OnAccessDisableDDD or OnAccessMountPath.
 .TP
 \fB\-p A[:I], \-\-ping A[:I]\fR
-Ping clamd up to [A] times at optional interval [I] until it responds.
+Ping clamd up to A times, I seconds apart (I defaults to 1), print PONG and
+exit with status 0 as soon as clamd answers. If clamd never answers, exit with
+status 21. The argument is required, and A=0 counts as 1. With \-\-wait the
+same attempts and interval apply, but clamonacc then goes on to start.
 .TP
 \fB\-w, \-\-wait\fR
-Wait up to 30 seconds for clamd to start. Optionally use alongside ping to set attempts [A] and interval [I] to check clamd.
+Wait for clamd to answer before starting: 31 attempts, one second apart, unless
+\-\-ping gives other values. If clamd does not answer, exit with status 21.
 .TP
 \fB\-\-remove\fR
 Remove infected files. \fBBe careful.\fR
 .TP
 \fB\-\-move=DIRECTORY\fR
-Move infected files into DIRECTORY.
+Move infected files into DIRECTORY. An existing file is never overwritten: when
+a file of the same name is already in DIRECTORY, the moved file is kept under
+that name with a suffix, starting at \fIname\fR.001 and counting up to
+\fIname\fR.999. If every one of these names is taken, the move fails and the
+infected file stays where it is.
 .TP
 \fB\-\-copy=DIRECTORY\fR
-Copy infected files into DIRECTORY.
+Copy infected files into DIRECTORY, with the same rule for existing files.
+.LP
+If more than one of \-\-move, \-\-copy and \-\-remove is given, \-\-move takes precedence
+over \-\-copy, and \-\-copy over \-\-remove. DIRECTORY must exist and be a directory,
+or clamonacc exits with status 2. If DIRECTORY cannot be resolved at all,
+clamonacc prints a message and takes no action on infected files, \-\-remove
+included. The action is performed on the file that was scanned, and a path that
+has been replaced by a symbolic link is refused. So that clamd scans that same
+file, these options pass it over the local socket as \-\-fdpass does, or as
+\-\-stream does when that is given; \-\-multiscan and \-\-allmatch then have
+no effect.
 .TP
 \fB\-c FILE, \-\-config\-file=FILE\fR
-Read configuration from FILE.
+Read clamonacc's configuration from FILE. The default is @CONFDIR@/clamonacc.conf.
+clamonacc has no socket setting of its own: the ClamdConfig directive of that
+file names clamd's configuration file, and the socket settings are read from it.
+A FILE that states clamd's socket (LocalSocket, TCPSocket or TCPAddr) and does
+not name a clamd.conf with ClamdConfig is clamd's own file. clamonacc reads it
+as clamd.conf, as every release before clamonacc.conf existed did, and warns
+that naming clamd.conf this way is deprecated: the OnAccess settings belong in
+@CONFDIR@/clamonacc.conf. If the default clamonacc.conf does not exist it is
+treated as empty, but the clamd.conf that ClamdConfig names (by default
+@CONFDIR@/clamd.conf) must exist and be readable, or clamonacc exits with
+status 2. A FILE given with \-c that cannot be read is an error.
 .TP
-\fB\-\-allmatch\fR
-Continue scanning within file after finding a match.
+\fB\-z, \-\-allmatch\fR
+Ask clamd to report every match (ALLMATCHSCAN). Has no effect with \-\-stream,
+\-\-fdpass or \-\-multiscan. An infected file is denied every time it is executed;
+the C client allowed the second of two executions in a row.
+.TP
+\fB\-m, \-\-multiscan\fR
+Ask clamd to scan with MULTISCAN. Has no effect with \-\-stream or \-\-fdpass.
 .TP
 \fB\-\-fdpass\fR
-Pass the file descriptor permissions to clamd. This is useful if clamd is running as a different user as it is faster than streaming the file to clamd.
-Only available if connected to clamd via local(unix) socket.
+Pass an owned file descriptor to clamd over its Unix domain socket rather
+than streaming file contents. Retries reopen the file to reset its offset.
+Overrides \-\-multiscan and \-\-allmatch, and is overridden by \-\-stream.
 .TP
 \fB\-\-stream\fR
-Forces file streaming to clamd. This is generally not needed as clamdscan detects automatically if streaming is required. This option only exists for debugging and testing purposes, in all other cases \-\-fdpass is preferred.
+Stream the file's contents to clamd with INSTREAM. Files larger than
+StreamMaxLength are skipped, and a skipped file is allowed. Overrides
+\-\-fdpass. Without \-\-stream or \-\-fdpass clamonacc sends clamd the path of the
+file and clamd opens it itself, so clamd must be able to read it.
+.TP
+\fB\-i, \-\-infected, \-\-quiet, \-\-stdout, \-\-fips\-limits\fR
+Accepted for compatibility with earlier releases and ignored.
+.SH "EXIT STATUS"
+.LP
+0 after \-\-help, \-\-version, a successful \-\-ping, and a clean shutdown.
+.br
+2 for an error in the command line or the configuration, an error at startup,
+and a failure while running.
+.br
+3 if the log file cannot be opened.
+.br
+21 if \-\-ping or \-\-wait gave up waiting for clamd.
 .SH "SIGNALS"
 .LP
 ClamOnAcc recognizes the following signals:
 .TP
-\fBSIGHUP\fR
-Reopen the logfile.
+\fBSIGUSR2, SIGTERM, SIGINT\fR
+Stop admission and stop the scanner. Scans whose access is held by
+prevention — executions — are finished and answered; other queued scans
+are dropped, and permission events still unread in the fanotify group are
+read and answered. Verbose output records successful permission responses
+and stop counts: finished jobs, dropped notifications, held executions handled
+from the queue, answers at the stop deadline, and events drained from the
+group. These are stages of work, not disjoint counts of executions.
+The whole stop is bounded by the service stop timeout
+(systemd's default, 90 s) less a margin, so the process exits before the
+service manager would kill it. A scan still running then is given up and its
+access answered as OnAccessDenyOnError says, or denied if clamd had already
+reported the file. This differs from the C client, which waits
+for every scan in its thread pool unconditionally. clamonacc does not
+reload its configuration: restart it after editing clamonacc.conf or the
+clamd.conf it names. Signature database loading remains the
+responsibility of clamd. The supplied service unit stops clamonacc with
+SIGTERM.
 .TP
-\fBSIGUSR2\fR
-Reload the signature databases.
+\fBSIGSEGV\fR
+When delivered from outside the process, clamonacc prints a message that it
+has experienced a fatal error, and stops.
 .TP
-\fBSIGTERM\fR
-Perform a clean exit.
+\fBSIGHUP, SIGQUIT, SIGUSR1, SIGPIPE\fR
+Ignored, along with the timer and I/O signals that would otherwise end the
+process. A terminal hangup or a closed standard output does not stop the scanner.
 .SH "FILES"
 .LP
+@CONFDIR@/clamonacc.conf
+.LP
 @CONFDIR@/clamd.conf
+.LP
+Five settings are read from clamd.conf: LocalSocket, TCPSocket, TCPAddr,
+TemporaryDirectory and StreamMaxLength.
 .SH "CREDITS"
 Please check the full documentation for credits.
 .SH "AUTHOR"
@@ -81,4 +211,4 @@ Please check the full documentation for credits.
 Tomasz Kojm <tkojm@clamav.net>
 .SH "SEE ALSO"
 .LP
-clamd.conf(5), clamd(8)
+clamonacc.conf(5), clamd.conf(5), clamd(8)

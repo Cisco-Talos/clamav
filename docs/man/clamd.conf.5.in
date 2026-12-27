@@ -793,85 +793,13 @@ WARNING: setting this limit too high or disabling it may severely impact perform
 .br
 Default: 100M
 .TP
-\fBOnAccessIncludePath STRING\fR
-This option specifies a directory (including all files and directories inside it), which should be scanned on access. This option can be used multiple times.
-.br
-Default: disabled
-.TP
-\fBOnAccessExcludePath STRING\fR
-This option allows excluding directories from on-access scanning. It can be used multiple times.
-.br
-Default: disabled
-.TP
-\fBOnAccessExcludeRootUID BOOL\fR
-With this option you can exclude the root UID (0). Processes run under root will be able to access all files without triggering scans or permission denied events.
-.br
-Note that if clamd cannot check the uid of the process that generated an on-access scan event (e.g., because \fBOnAccessPrevention\fR was not enabled, and the process already exited), clamd will perform a scan.  Thus, setting \fBOnAccessExcludeRootUID\fR is not \fIguaranteed\fR to prevent every access by the root user from triggering a scan (unless \fBOnAccessPrevention\fR is enabled).
-.br
-Default: no
-.TP
-\fBOnAccessExcludeUID NUMBER\fR
-With this option you can exclude specific UIDs. Processes with these UIDs will be able to access all files without triggering scans or permission denied events.
-.br
-This option can be used multiple times (one per line).
-.br
-Note: using a value of 0 on any line will disable this option entirely. To exclude the root UID (0) please enable the OnAccessExcludeRootUID option.
-.br
-Also note that if clamd cannot check the uid of the process that generated an on-access scan event (e.g., because \fBOnAccessPrevention\fR was not enabled, and the process already exited), clamd will perform a scan.  Thus, setting \fBOnAccessExcludeUID\fR is not \fIguaranteed\fR to prevent every access by the specified uid from triggering a scan (unless \fBOnAccessPrevention\fR is enabled).
-.br
-Default: disabled
-.TP
-\fBOnAccessExcludeUname STRING\fR
-This option allows exclusions via user names when using the on-access scanning client. It can be used multiple times, and has the same potential race condition limitations of the OnAccessExcludeUID option.
-.br
-Default: disabled
-.TP
-\fBOnAccessMaxFileSize SIZE\fR
-Files larger than this value will not be scanned in on access.
-.br
-Default: 5M
-.TP
-\fBOnAccessMaxThreads NUMBER\fR
-Max number of scanning threads to allocate to the OnAccess thread pool at startup. These threads are the ones responsible for creating a connection with the daemon and kicking off scanning after an event has been processed. To prevent clamonacc from consuming all clamd's resources keep this lower than clamd's max threads.
-.br
-Default: 5
-.TP
-\fBOnAccessCurlTimeout NUMBER\fR
-Max amount of time (in milliseconds) that the OnAccess client should spend for every connect, send, and receive attempt when communicating with clamd via curl.
-.br
-Default: 5000 (5 seconds)
-.TP
-\fBOnAccessMountPath STRING\fR
-Specifies a mount point (including all files and directories under it), which should be scanned on access. This option can be used multiple times.
-.br
-Default: disabled
-.TP
-\fBOnAccessDisableDDD BOOL\fR
-Disables the dynamic directory determination system which allows for recursively watching include paths.
-.br
-Default: no
-.TP
-\fBOnAccessPrevention BOOL\fR
-Enables fanotify blocking when malicious files are found.
-.br
-Default: disabled
-.TP
-\fBOnAccessRetryAttempts NUMBER\fR
-Number of times the OnAccess client will retry a failed scan due to connection problems (or other issues).
-.br
-Default: 0
-.TP
-\fBOnAccessDenyOnError BOOL\fR
-When using prevention, if this option is turned on, any errors that occur during  scanning will result in the event attempt being denied. This could potentially lead to unwanted system behaviour with certain configurations, so the client defaults this to off and prefers allowing access events in case of scan or connection error.
-.br
-Default: no
-.TP
-\fBOnAccessExtraScanning BOOL\fR
-Toggles extra scanning and notifications when a file or directory is created or moved.
-.br
-Requires the  DDD system to kick-off extra scans.
-.br
-Default: no
+\fBOnAccess* STRING\fR
+Deprecated in this file. The on\-access scanner's settings moved to
+clamonacc.conf(5). An \fBOnAccess*\fR line left here is ignored by clamd, which
+prints a warning for each when it starts, and is still honored by clamonacc,
+with a warning, until it is moved to clamonacc.conf. That holds too when
+clamonacc is started with this file named by \-\-config\-file, which is
+deprecated: it reads the file as clamd.conf and says so. See clamonacc.conf(5).
 .TP
 \fBDisableCertCheck BOOL\fR
 Disable authenticode certificate chain verification in PE files.
@@ -888,4 +816,4 @@ All options expressing a size are limited to max 4GB. Values in excess will be r
 Tomasz Kojm <tkojm@clamav.net>, Kevin Lin <klin@sourcefire.com>
 .SH "SEE ALSO"
 .LP
-clamd(8), clamdscan(1), clamav-milter(8), freshclam(1), freshclam.conf(5)
+clamd(8), clamdscan(1), clamav-milter(8), freshclam(1), freshclam.conf(5), clamonacc.conf(5)

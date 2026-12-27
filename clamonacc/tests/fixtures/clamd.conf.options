@@ -1,0 +1,11 @@
+# clamd's settings that clamonacc reads, among lines only clamd reads.
+LocalSocket /run/clamd.sock
+TCPSocket 3310
+TCPAddr 127.0.0.1
+TCPAddr ::1
+TemporaryDirectory /var/tmp/clam
+StreamMaxLength 25M
+# Shared daemon options are deliberately not scanner policy.
+DatabaseDirectory /var/lib/clamav
+MaxThreads 20
+ScanPE yes

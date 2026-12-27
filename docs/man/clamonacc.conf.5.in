@@ -1,0 +1,262 @@
+.TH "clamonacc.conf" "5" "December 8, 2026" "ClamAV @VERSION@" "Clam AntiVirus"
+.SH "NAME"
+.LP
+\fBclamonacc.conf\fR \- Configuration file for the Clam AntiVirus On\-Access Scanner client
+.SH "DESCRIPTION"
+.LP
+clamonacc.conf configures the Clam AntiVirus on\-access scanner client, clamonacc(8). It is clamonacc's own file: the scanner reads it strictly and refuses every directive it does not know. The daemon's settings stay in clamd.conf(5).
+.SH "FILE FORMAT"
+The file consists of comments and options with arguments. Each line which starts with a hash (\fB#\fR) symbol is ignored by the parser, and a hash after an argument starts a comment that runs to the end of the line, so \fBOnAccessExcludePath ^/a#b\fR is read as \fB^/a\fR. Options and arguments are case sensitive and of the form \fBOption Argument\fR. The arguments are of the following types:
+.TP
+\fBBOOL\fR
+Boolean value (yes/no or true/false or 1/0).
+.TP
+\fBSTRING\fR
+String without blank characters. An argument in double quotes may contain blanks.
+.TP
+\fBSIZE\fR
+Size in bytes. You can use 'G' or 'g' modifiers for gigabytes, 'M' or 'm' for megabytes and 'K' or 'k' for kilobytes. To specify the size in bytes just don't use modifiers.
+.TP
+\fBNUMBER\fR
+Unsigned integer.
+.SH "DIRECTIVES"
+.LP
+When some option is not used (commented out or not included in the configuration file at all) clamonacc takes a default action.
+.TP
+\fBExample\fR
+If this option is set clamonacc will not run: it reports it as an unknown option and exits.
+.TP
+\fBClamdConfig STRING\fR
+Path to clamd's configuration file. clamonacc has no socket setting of its own: it reads LocalSocket, TCPSocket, TCPAddr, TemporaryDirectory and StreamMaxLength from the file named here, so each is stated once, in clamd's file. The path is used as written.
+.br
+Default: @CONFDIR@/clamd.conf
+.TP
+\fBLogFile STRING\fR
+Save all reports to a log file. This is clamonacc's own log and is separate from clamd's \fBLogFile\fR, which stays in clamd.conf(5). The \fB\-\-log\fR command line option overrides it.
+.br
+Default: disabled
+.TP
+\fBOnAccessIncludePath STRING\fR
+Directory tree to scan on access. Repeat this option for multiple physical
+roots; symbolic-link roots are refused and traversal does not follow symlinks.
+.br
+The Rust client requires Linux 5.9 or newer and uses fanotify for notifications
+and directory changes. Access, open, and close-after-write notifications stay
+active with or without prevention. Communication with clamd uses pooled Unix
+domain sockets configured by LocalSocket; TCP transport is unsupported.
+.br
+clamonacc opens two fanotify groups, a FAN_CLASS_CONTENT group for file events
+and exec permission and a notification group with FAN_REPORT_DFID_NAME for
+directory changes, because the kernel does not allow one group to do both.
+Both need CAP_SYS_ADMIN, and clamonacc exits if either cannot be initialized.
+.br
+With dynamic directory determination (DDD) enabled, an include path that is
+not a directory is an error, and "/" is refused with an error and skipped: use
+OnAccessMountPath to watch it. If DDD is enabled and no path is given at all
+(here or with \fB\-\-watch\-list\fR), clamonacc logs
+"Please specify at least one path with OnAccessIncludePath" and keeps running
+with nothing watched. With DDD disabled, at least one path is required and
+clamonacc exits without one. A directory on a filesystem that cannot give
+file handles (name_to_handle_at EOPNOTSUPP or ENOSYS) is watched through a
+content mount subscription filtered to configured roots, exclusions and clamd's
+temporary directory. This covers later-created subdirectories without dynamic
+directory tracking. A warning names the degraded root; renamed-in arrival
+scans are unavailable there. A handleless child under a handle-capable root is
+reported and left unwatched; the other directories keep their dynamic marks.
+Mount subscriptions do not cross mount boundaries.
+clamonacc keeps a descriptor for each mount it meets while marking directories,
+up to a number that follows its descriptor limit; the directory of one too many
+is reported and not watched. An unmounted one still counts, until clamonacc is
+restarted. Other handle or mark
+failures remain errors.
+.br
+Default: disabled
+.TP
+\fBOnAccessExcludePath STRING\fR
+Exclude directories and files whose pathname matches this regular expression.
+Repeat for multiple patterns. Matching subtrees are pruned before fanotify
+marks are added. The clamd temporary directory is pruned from the walks DDD
+makes (not from non-recursive marking; see OnAccessDisableDDD).
+.br
+The expression is a Rust regular expression applied to bytes, without Unicode
+and without backreferences or other POSIX or PCRE extensions; an invalid
+expression is an error at startup. It is unanchored and is matched against the
+full path and each of its parent directories, so \fB/home/bofh\fR also
+excludes /srv/home/bofh2: anchor it with ^ and $ (for example
+\fB^/home/bofh(/|$)\fR). It filters which directories are marked and which are
+walked, by DDD, by \fB\-\-watch\-list\fR and when a new directory is scanned.
+Events inside a directory that is already watched are not filtered by it, so it
+is effective only with dynamic directory determination.
+.br
+Default: disabled
+.TP
+\fBOnAccessExcludeRootUID BOOL\fR
+Exclude events from UID 0. Use this when clamd runs as root. Some exclusion
+is required to prevent scanner feedback loops; without any root, UID, or
+username exclusion clamonacc excludes the UID that created clamd's Unix socket
+(never UID 0) and otherwise refuses to start. clamonacc's own events are always
+excluded. See \fBOnAccessDenyOnError\fR for an event whose producer cannot be
+identified.
+.br
+Default: no
+.TP
+\fBOnAccessExcludeUID NUMBER\fR
+Exclude events from this UID. Repeat for multiple UIDs. UID 0 is not excluded
+by this option: a 0 on any line discards every OnAccessExcludeUID line. Use
+OnAccessExcludeRootUID to exclude root.
+The UID is read from the event producer, not the scanned file owner.
+When no exclusion is configured at all, clamd's UID is read from its Unix
+socket and added here, and clamonacc logs it.
+.br
+Default: disabled
+.TP
+\fBOnAccessExcludeUname STRING\fR
+Exclude events from this exact username. Repeat for multiple users.
+Username prefixes do not exclude other accounts.
+.br
+Default: disabled
+.TP
+\fBOnAccessMaxFileSize SIZE\fR
+Files larger than this value are skipped. Zero disables the size limit.
+Only regular files are scanned; other file types are skipped. A skipped file
+is allowed.
+.br
+Default: 5M
+.TP
+\fBOnAccessMaxThreads NUMBER\fR
+Maximum concurrent scans. Must be positive.
+Keep this below clamd's MaxThreads to leave capacity for other clients.
+The client uses bounded queues with priority for execution permission events.
+Their room follows the process's descriptor limit (LimitNOFILE in a systemd
+unit); clamonacc warns at startup if that limit is too low for this many
+scans, because files can then go unscanned and clamonacc can stop under load. When a queue is full, further accesses wait until a scan ends, those of
+excluded users included.
+.br
+Default: 5
+.TP
+\fBOnAccessCurlTimeout NUMBER\fR
+Deadline in milliseconds for every exchange with clamd — scans, the pings
+and the version request that \fBclamonacc \-\-version\fR sends. One deadline
+covers a whole exchange: the connect, the send and the reply together, the
+time clamd takes to scan included. C's separate waits reset on progress,
+and its ordinary descriptor receive has no such deadline. This deadline can
+allow execution unscanned where C would finish the scan; a slow or heavily
+loaded clamd needs a larger value here. Zero is no deadline at all and is refused. The name is kept for
+compatibility and refers to a networking library this client does not use.
+.br
+Default: 5000
+.TP
+\fBOnAccessMountPath STRING\fR
+Watch this mount rather than recursively maintaining include-path marks.
+Repeat for multiple mounts, including any nested mounts to watch.
+OnAccessMountPath takes precedence over OnAccessDisableDDD.
+Cannot be combined with OnAccessPrevention. While
+this option is set OnAccessIncludePath, \fB\-\-watch\-list\fR and
+\fB\-\-exclude\-list\fR are ignored and DDD does not run.
+.br
+Default: disabled
+.TP
+\fBOnAccessDisableDDD BOOL\fR
+Disable dynamic directory determination (DDD). Only the configured roots are
+marked; nested directories are not dynamically tracked. With DDD enabled,
+a single owner maintains the directory tree and updates fanotify marks on
+directory creation, deletion, and moves. The number of watched directories is
+limited by fs.inotify.max_user_watches, which clamonacc reads at startup;
+raise it for large trees, or clamonacc fails with "fixed DDD capacity exceeded".
+.br
+Default: no
+.TP
+\fBOnAccessPrevention BOOL\fR
+Enable exec-only blocking through FAN_OPEN_EXEC_PERM. A detected threat denies
+execution; clean or skipped scans allow execution. A detection stands once
+clamd has reported it: if the reply then breaks off, carries a record that is
+not a clamd reply, or runs out of time, the finding is still printed and acted
+on and the execution is still denied, whatever OnAccessDenyOnError says. A
+retry is not made and cannot replace the finding with a later answer. The C
+client kept only a count of findings, which a failed reply reset to zero, so it
+allowed the execution; clamonacc does not undo a detection because of what
+came after it. Ordinary reads and opens
+remain notifications, even when a threat is detected, and receive no permission
+response. This mode cannot be combined with OnAccessMountPath.
+.br
+Default: no
+.TP
+\fBOnAccessRetryAttempts NUMBER\fR
+Number of retries after the first failed scan: N means at most N+1 attempts.
+Descriptor-passing retries reset the file offset before resending. A daemon
+ERROR reply, a request that could not be sent, an incomplete or malformed
+reply without a prior verdict, and a local failure can be retried.
+A reported detection ends the scan without retrying. One attempt can wait up to twice
+\fBOnAccessCurlTimeout\fR: once to open its session with clamd and once for
+the scan. A clamd that stalls therefore costs an event up to 2 x (N+1) times
+that value, plus a pause of at most two seconds between attempts, before the
+scan is given up. With the defaults (no retries, 5000 ms) that is about ten
+seconds. An event may additionally wait in the scan queue before its first
+attempt starts: the queue admits one scan per OnAccessMaxThreads slot, and a
+slot stays occupied for as long as the scan holding it is retrying against a
+stalled clamd, so a burst of events behind N stalled scans can wait
+multiples of the per-event bound above before their own attempts begin.
+.br
+Default: 0
+.TP
+\fBOnAccessDenyOnError BOOL\fR
+Deny an execution permission event when scanning fails after retries.
+When disabled, scan errors allow execution. This does not block notification
+events. Failures of a requested infected-file action remain denied.
+A scan error is an ERROR record from clamd, a connection that fails, a request
+that could not be sent, no reply, a deadline, and a malformed or cut-short
+reply without a finding. Diagnostics and retries are retained. A finding
+before a failure denies execution without a retry, with this option on or off
+(see OnAccessPrevention); retaining that detection fixes a C client defect. When this option is on, an execution
+whose producer has exited, or whose owner cannot otherwise be determined, is
+denied without a scan. When it is off, a producer that has exited is scanned,
+and an event whose owner lookup failed is allowed without a scan.
+.br
+Default: no
+.SH "DEPRECATED DIRECTIVES"
+.TP
+\fBOnAccessExtraScanning BOOL\fR
+Accepted and ignored, with a warning. The files in a directory that is newly
+created or moved into a watched tree, and a regular file renamed into a watched
+directory, are always scanned on arrival. The C client did so only with this
+option. Arrival scans need dynamic directory determination: they are not made
+with OnAccessDisableDDD, OnAccessMountPath, or a handleless root's non-dynamic
+fallback.
+.SH "SETTINGS READ FROM CLAMD.CONF"
+.LP
+clamonacc takes five settings from the file named by \fBClamdConfig\fR, and has no setting of its own for any of them. A file named with \fB\-\-config\-file\fR that states clamd's socket (\fBLocalSocket\fR, \fBTCPSocket\fR or \fBTCPAddr\fR) and does not name a clamd.conf with \fBClamdConfig\fR is not read as clamonacc.conf: it is clamd's own file, and clamonacc reads it as such, as clamonacc(8) describes. The default clamonacc.conf that states a socket is refused, with a hint to use \fBClamdConfig\fR. Any other directive of clamd.conf in this file is refused, because a copy here would look authoritative and be ignored; clamd.conf(5) describes the five in full.
+.TP
+\fBLocalSocket STRING\fR
+The Unix domain socket clamonacc connects to clamd on. When LocalSocket and the TCP settings are both present, LocalSocket wins.
+.TP
+\fBTCPSocket NUMBER\fR
+Read only so that a TCP\-only clamd can be reported: clamonacc speaks to a local clamd over its Unix socket and does not use TCP.
+.TP
+\fBTCPAddr STRING\fR
+Read for the same reason as TCPSocket.
+.TP
+\fBTemporaryDirectory STRING\fR
+clamd's temporary directory. If unset, clamonacc uses its own TMPDIR or
+/tmp. Set TemporaryDirectory explicitly in clamd.conf if the two services
+have different defaults. The scanner prunes the temporary directory from
+walks and refuses it as a watch path, including with OnAccessDisableDDD.
+With the system default, a subdirectory such as /tmp/project can still
+be watched explicitly. An explicitly configured TemporaryDirectory
+excludes its entire subtree. OnAccessMountPath watches a whole mount and does not
+leave it out: exclude clamd's user, or keep the directory on another mount.
+.TP
+\fBStreamMaxLength SIZE\fR
+Bounds each stream clamonacc sends with \fB\-\-stream\fR. It has to be the value clamd enforces.
+.SH "DEPRECATED IN CLAMD.CONF"
+.LP
+clamonacc.conf is read first. For each \fBOnAccess*\fR key it does not set, clamonacc still takes the key from the clamd.conf named by \fBClamdConfig\fR, with one warning per key naming the line and the file to move it to. A key that clamonacc.conf sets is taken from clamonacc.conf alone: the clamd.conf line is ignored, with a warning, and a repeatable key's lists are never merged. clamd itself ignores every \fBOnAccess*\fR line in its file and prints a warning for each when it starts. An \fBOnAccess*\fR name that clamonacc does not know is an error in either file.
+.LP
+Naming clamd.conf with \fBclamonacc \-c\fR is deprecated, and still works: it is how every release before clamonacc.conf existed was started. clamonacc reads that file as clamd.conf, takes clamonacc.conf from its default place, and prints the warnings above, after one that names the file and says it is read as clamd.conf.
+.SH "FILES"
+.LP
+@CONFDIR@/clamonacc.conf
+.LP
+@CONFDIR@/clamd.conf
+.SH "SEE ALSO"
+.LP
+clamonacc(8), clamd.conf(5), clamd(8), clamconf(1)

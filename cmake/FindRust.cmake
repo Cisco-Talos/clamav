@@ -223,51 +223,40 @@ endfunction()
 
 function(add_rust_executable)
     set(options)
-    set(oneValueArgs TARGET SOURCE_DIRECTORY BINARY_DIRECTORY)
-    set(multiValueArgs ENVIRONMENT)
+    set(oneValueArgs TARGET BIN SOURCE_DIRECTORY BINARY_DIRECTORY)
+    set(multiValueArgs ENVIRONMENT DEPENDS)
     cmake_parse_arguments(ARGS "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
-
-    if(WIN32)
-        set(OUTPUT "${ARGS_BINARY_DIRECTORY}/${RUST_COMPILER_TARGET}/${CARGO_BUILD_TYPE}/${ARGS_TARGET}.exe")
-    else()
-        set(OUTPUT "${ARGS_BINARY_DIRECTORY}/${RUST_COMPILER_TARGET}/${CARGO_BUILD_TYPE}/${ARGS_TARGET}")
+    if(NOT ARGS_BIN)
+        set(ARGS_BIN "${ARGS_TARGET}")
     endif()
 
-    file(GLOB_RECURSE EXE_SOURCES "${ARGS_SOURCE_DIRECTORY}/*.rs")
-
+    set(OUTPUT "${ARGS_BINARY_DIRECTORY}/${RUST_COMPILER_TARGET}/${CARGO_BUILD_TYPE}/${ARGS_BIN}${CMAKE_EXECUTABLE_SUFFIX}")
+    file(GLOB_RECURSE EXE_SOURCES CONFIGURE_DEPENDS "${ARGS_SOURCE_DIRECTORY}/*.rs")
     set(MY_CARGO_ARGS ${CARGO_ARGS})
-    list(APPEND MY_CARGO_ARGS "--target-dir" ${ARGS_BINARY_DIRECTORY})
-    list(JOIN MY_CARGO_ARGS " " MY_CARGO_ARGS_STRING)
+    list(APPEND MY_CARGO_ARGS --locked --bin "${ARGS_BIN}"
+        --manifest-path "${ARGS_SOURCE_DIRECTORY}/Cargo.toml"
+        --target-dir "${ARGS_BINARY_DIRECTORY}")
 
-    list(APPEND ARGS_ENVIRONMENT "CARGO_TARGET_DIR=${ARGS_BINARY_DIRECTORY}" "CARGO_INCLUDE_DIRECTORIES=\"${ARGS_INCLUDE_DIRECTORIES}\"")
-
-    # Build the executable.
     add_custom_command(
         OUTPUT "${OUTPUT}"
-        COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} ${cargo_EXECUTABLE} ${MY_CARGO_ARGS}
+        COMMAND ${CMAKE_COMMAND} -E env ${ARGS_ENVIRONMENT} "RUSTFLAGS=${RUSTFLAGS}"
+            ${cargo_EXECUTABLE} ${MY_CARGO_ARGS}
         WORKING_DIRECTORY "${ARGS_SOURCE_DIRECTORY}"
-        DEPENDS ${EXE_SOURCES}
-        COMMENT "Building ${ARGS_TARGET} in ${ARGS_BINARY_DIRECTORY} with:\n\t ${cargo_EXECUTABLE} ${MY_CARGO_ARGS_STRING}\n  Environment:  ${ARGS_ENVIRONMENT}")
+        DEPENDS ${EXE_SOURCES} ${ARGS_DEPENDS} "${ARGS_SOURCE_DIRECTORY}/Cargo.toml"
+            "${CMAKE_SOURCE_DIR}/Cargo.toml" "${CMAKE_SOURCE_DIR}/Cargo.lock"
+        COMMENT "Building Rust executable ${ARGS_BIN}"
+        VERBATIM)
+    add_custom_target(${ARGS_TARGET}_target DEPENDS "${OUTPUT}")
+    # Imported EXECUTABLE (not a custom target): TARGET_FILE consumers are valid.
+    # Callers needing a named build rule can copy this artifact to a native target.
+    add_executable(${ARGS_TARGET} IMPORTED GLOBAL)
+    set_target_properties(${ARGS_TARGET} PROPERTIES IMPORTED_LOCATION "${OUTPUT}")
+    add_dependencies(${ARGS_TARGET} ${ARGS_TARGET}_target)
 
-    # Create a target from the build output
-    add_custom_target(${ARGS_TARGET}_target
-        DEPENDS ${OUTPUT})
-
-    # Create an executable target from custom target
-    add_custom_target(${ARGS_TARGET} ALL DEPENDS ${ARGS_TARGET}_target)
-
-    # Specify where the executable is
-    set_target_properties(${ARGS_TARGET}
-        PROPERTIES
-        IMPORTED_LOCATION "${OUTPUT}"
-    )
-
-    # Vendor the dependencies, if desired
     if(VENDOR_DEPENDENCIES)
         cargo_vendor(TARGET "${ARGS_TARGET}"
             SOURCE_DIRECTORY "${ARGS_SOURCE_DIRECTORY}"
-            BINARY_DIRECTORY "${ARGS_BINARY_DIRECTORY}"
-        )
+            BINARY_DIRECTORY "${ARGS_BINARY_DIRECTORY}")
     endif()
 endfunction()
 

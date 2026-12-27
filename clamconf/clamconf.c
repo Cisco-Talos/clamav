@@ -66,6 +66,7 @@ static struct _cfgfile {
     {"clamd.conf", OPT_CLAMD},
     {"freshclam.conf", OPT_FRESHCLAM},
     {"clamav-milter.conf", OPT_MILTER},
+    {"clamonacc.conf", OPT_CLAMONACC},
     {NULL, 0}};
 
 static void printopts(struct optstruct *opts, int nondef)

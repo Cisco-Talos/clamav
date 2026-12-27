@@ -13,6 +13,138 @@ ClamAV 1.6.0 includes the following improvements and changes:
   the discontinued clamintel service. This removes the related libclamav stats
   callback API.
 
+- Rewrote the `clamonacc` on-access scanner client in Rust. It replaces the C
+  client and its thread pool and uses fanotify only; inotify is no longer used.
+  The command-line options and the `OnAccess*` settings keep their names, but
+  some behavior changed:
+
+  - `clamonacc` now requires Linux 5.9 or newer and must be started with
+    `--foreground` (for example by systemd). It no longer forks into the
+    background.
+  - `clamonacc` talks to `clamd` over a Unix socket only. A `clamd` that is
+    reachable only through `TCPSocket`/`TCPAddr` is no longer supported, there
+    is no default socket path, and libcurl is no longer used by `clamonacc`.
+  - `OnAccessPrevention` now blocks program execution only
+    (`FAN_OPEN_EXEC_PERM`). Reads and opens of an infected file are reported
+    but no longer denied.
+  - `OnAccessExcludeUname` now matches the whole user name; a name that is a
+    prefix of another account's name no longer excludes it.
+  - Files that arrive in a watched tree are always scanned on arrival: those
+    already in a new or moved-in directory, once its watch is in place, and a
+    regular file renamed into a watched directory. The C client did this only
+    with `OnAccessExtraScanning`, which is accepted and ignored with a warning.
+    This needs the dynamic directory determination system (it is not available
+    with `OnAccessDisableDDD` or `OnAccessMountPath`).
+  - If none of `OnAccessExcludeUID`, `OnAccessExcludeUname` or
+    `OnAccessExcludeRootUID` is set, `clamonacc` reads the UID of the process
+    that created `clamd`'s Unix socket, excludes it, and logs it. A socket
+    created by root is not accepted; set `OnAccessExcludeRootUID` in that case.
+  - `SIGTERM`, `SIGINT` and `SIGUSR2` stop the scanner. Scans already running
+    are finished, and so are the scans of executions held by prevention that
+    wait in the queue or for room in it. Other queued scans are dropped, and
+    permission events still unread in the fanotify group are read and answered
+    without a scan, so no held execution is left to the group's close. An execution
+    whose owner cannot be looked up in time is not scanned either, and is
+    answered as `OnAccessDenyOnError` says. Verbose output records
+    successful permission responses and stop counts: finished jobs, dropped
+    notifications, held executions, stop-deadline answers, events drained from
+    the group and answers without a scan.
+    These counts describe overlapping work stages and must not be added as
+    a total of executions. The stop is bounded by the service stop timeout
+    (systemd's default, 90 s) less a margin. The C client waited for every
+    scan in its thread pool unconditionally. `SIGHUP`, `SIGQUIT`, `SIGUSR1`
+    and `SIGPIPE` are ignored, as are the timer and I/O signals, so a
+    closed terminal no longer stops it. Nothing is reloaded on a signal.
+  - `--version` works without privileges and without a readable configuration
+    file. It asks `clamd` for its version when it can and otherwise prints its
+    own, and exits with status 0 (it was 2).
+  - `--wait` and `--ping` exit with status 21 when `clamd` does not answer.
+    `--wait` takes no argument and `--ping` requires one.
+  - `--debug` and positional file arguments are no longer accepted.
+  - `OnAccessCurlTimeout` is the deadline of every exchange with `clamd`, as
+    in the C client, not only of the request `--version` sends. One deadline
+    covers a whole exchange, the time `clamd` takes to scan included, where
+    the C client waited this long for each separate connect, send and
+    receive; a slow or heavily loaded `clamd` may need a larger value. `0` is
+    refused.
+  - Directory churn preserves the original watcher failure through cleanup.
+    Handle lookup briefly retries an `ENOMEM` result that older kernels can
+    use during inode reuse, allowing a later lookup to establish staleness.
+    Persistent allocation failure and other resource failures remain fatal.
+  - Pool health reports the last completed exchange while a scan or health
+    probe is in progress. A failed or cancelled exchange marks its connection
+    unhealthy; merely starting an exchange no longer reports a reconnection.
+  - Roots on filesystems without file handles remain watched through filtered
+    content mount subscriptions, including later subdirectories and execution
+    permissions. They have no dynamic directory tracking or renamed-in arrival
+    scans; mount boundaries are not crossed. Handle-capable roots retain DDD.
+  - A scan `clamd` could not answer is an error of that scan and follows
+    `OnAccessDenyOnError`: with the option on, the execution is denied, and
+    without it the execution is allowed. This covers a connection that fails,
+    a request that could not be sent, no reply, a deadline, and a reply that is
+    malformed or cut short without a prior finding. The C client does the same
+    since ClamAV 1.4.7 and 1.5.5; before that it allowed these. Diagnostics and
+    configured retries are retained. The whole-exchange deadline can end a
+    progressing exchange that the C client would finish, so with
+    `OnAccessDenyOnError` on it can deny an execution the C client would have scanned.
+  - A finding `clamd` has reported is not undone by what follows it. If the
+    reply then breaks off, carries a record that is not a `clamd` reply, or
+    runs out of time, the finding is printed and acted on and the execution
+    is denied, with `OnAccessDenyOnError` on or off, and it is not retried.
+    The C client kept a count of findings that a failed reply reset to zero,
+    and allowed the execution.
+  - With `--allmatch`, every execution of an infected file is denied. The C
+    client did not count a finding for the file it had counted last, so it
+    denied the first execution and allowed the next one in a row.
+  - A failure of one file's scan, such as a file cut short while `--stream`
+    reads it, or of `--move`, `--copy` or `--remove` on it, is reported and the
+    scanner goes on. It answers that file's access as an error or a finding.
+    A file nested deeper than a path can name is such an error: it is not
+    scanned, and allowed unless `OnAccessDenyOnError` is on. A file the kernel
+    cannot open for `clamonacc` is reported too, but `clamonacc` is not asked
+    for an answer: the kernel gives its own.
+  - The scan queue is bounded, with room for more the higher the descriptor
+    limit is; the bundled service sets `LimitNOFILE=65536`. A limit too low for
+    `OnAccessMaxThreads` and what is watched is warned about at startup.
+    When the queue is full, further accesses wait for room, those of excluded
+    users included. The C client's queue grew until it ran out of descriptors.
+  - `clamonacc` keeps a descriptor for each mount it meets while marking
+    directories. Their number is bounded by the same limit; the directory of
+    one too many is reported and not watched. An unmounted one still counts,
+    until `clamonacc` is restarted.
+  - Executions in directories already marked at startup are held until the
+    initial marking of all watched directories ends.
+  - `--move` and `--copy` keep a second file of the same name in the
+    destination by appending a numbered suffix: `name`, then `name.001` up
+    to `name.999`, as the C client's `getdest` did.
+  - With `--move`, `--copy` or `--remove`, `clamd` is handed the open file
+    instead of its path, so the file acted on is the one that was scanned.
+    `--multiscan` and `--allmatch` have no effect then.
+  - `OnAccessExcludePath` is a Rust regular expression (see
+    `clamonacc.conf(5)` for the syntax and anchoring differences), not the
+    engine `clamd` uses elsewhere.
+  - `SIGHUP` no longer reopens the log file: it is ignored, like `SIGQUIT`
+    and `SIGPIPE`. A log-rotation setup must rename the file and restart
+    `clamonacc` (a supervised `systemctl restart clamav-clamonacc`), or send
+    its output to a program that does its own rotation.
+  - The bundled `clamav-clamonacc.service` stops `clamonacc` with `SIGTERM`.
+
+- Added `clamonacc.conf`, the configuration file of `clamonacc`, with the new
+  manual page `clamonacc.conf(5)` and the sample `clamonacc.conf.sample`. The
+  `OnAccess*` settings moved there from `clamd.conf`. The file also takes
+  `LogFile` (the log of `clamonacc` itself) and `ClamdConfig`, the path of the
+  `clamd.conf` from which `clamonacc` reads `LocalSocket`, `TCPSocket`,
+  `TCPAddr`, `TemporaryDirectory` and `StreamMaxLength`. `clamonacc.conf` is
+  read strictly: any other directive is an error.
+
+  Existing setups keep working. An `OnAccess*` line left in `clamd.conf` is
+  still honored by `clamonacc`, with a warning that names the line and the file
+  to move it to; `clamd` ignores such lines and warns about them. A setting in
+  `clamonacc.conf` takes precedence over the same setting in `clamd.conf`, and
+  lists are not merged. Starting `clamonacc -c /etc/clamav/clamd.conf` as
+  before is deprecated but still works. An `OnAccess*` name that
+  `clamonacc` does not know is an error in either file.
+
 ### Other improvements
 
 ### Bug fixes

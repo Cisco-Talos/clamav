@@ -19,7 +19,7 @@ Display help and exit.
 Display software version and exit.
 .TP 
 \fB\-c DIR, \-\-config\-dir DIR\fR
-Search for configuration files clamd.conf and freshclam.conf in DIR.
+Search for configuration files clamd.conf, freshclam.conf, clamav\-milter.conf and clamonacc.conf in DIR.
 .TP 
 \fB\-n, \-\-non\-default\fR
 Only print non-default settings.
@@ -33,4 +33,4 @@ The idea of this tool is based on Postfix's postconf. clamconf was created under
 Tomasz Kojm <tkojm@clamav.net>
 .SH "SEE ALSO"
 .LP 
-clamd.conf(5), freshclam.conf(5)
+clamd.conf(5), freshclam.conf(5), clamonacc.conf(5)

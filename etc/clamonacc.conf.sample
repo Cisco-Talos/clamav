@@ -1,0 +1,135 @@
+##
+## Example config file for the ClamAV On-Access Scanner (clamonacc)
+## Please read the clamonacc.conf(5) manual before editing this file.
+##
+
+# Comment out or remove the line below. While it is present clamonacc
+# refuses to start and reports it as an unknown option.
+Example
+
+##
+## Connection to clamd
+##
+
+# clamonacc has no socket setting of its own. It reads LocalSocket, TCPSocket,
+# TCPAddr, TemporaryDirectory and StreamMaxLength from clamd's configuration
+# file, so nothing has to be stated twice. A file named with --config-file that
+# states clamd's socket is read as clamd.conf, not as this one:
+# `clamonacc -c clamd.conf` still starts that way, with a warning, until the
+# OnAccess settings are moved here.
+# Default: clamd.conf in the configuration directory this build was installed
+# with (the same directory as this file)
+#ClamdConfig /etc/clamav/clamd.conf
+
+##
+## Logging
+##
+
+# Append clamonacc's own messages to this file. --log overrides it.
+# This is not clamd's LogFile; the two programs keep separate logs.
+# Default: disabled
+#LogFile /var/log/clamav/clamonacc.log
+
+##
+## What to watch
+##
+
+# Directory tree to scan on access. One per line. Set at least one unless
+# OnAccessMountPath or --watch-list is used.
+# A root without file handles uses a filtered content mount subscription,
+# covering later subdirectories without dynamic tracking or renamed-in arrival
+# scans. Mount boundaries are not crossed; exclusions still apply there.
+# Default: disabled
+#OnAccessIncludePath /home
+
+# Watch a whole mount instead of the include paths. Cannot be combined with
+# OnAccessPrevention.
+# Default: disabled
+#OnAccessMountPath /mnt/data
+
+# Disable dynamic directory determination. Only the configured roots are
+# marked; nested directories are not tracked.
+# Default: no
+#OnAccessDisableDDD no
+
+# Do not watch paths matching this regular expression. One per line. The
+# expression is not anchored: /var/lib/x also matches /srv/var/lib/x2, so
+# anchor it with ^ and $. It applies to the directories clamonacc marks and
+# walks with dynamic directory determination, and filters content events for
+# a handleless root's mount fallback.
+# Default: disabled
+#OnAccessExcludePath ^/var/lib/clamav/quarantine(/|$)
+
+##
+## Scanner feedback loops: clamd's own reads must be excluded
+##
+
+# If none of the three settings below is set, clamonacc excludes the UID that
+# created clamd's Unix socket and logs it. A socket made by root is not
+# accepted: then set OnAccessExcludeRootUID or one of the others.
+
+# Exclude events produced by UID 0.
+# Default: no
+#OnAccessExcludeRootUID no
+
+# Exclude events produced by this UID. One per line. A 0 on any line discards
+# all of them; use OnAccessExcludeRootUID to exclude root.
+# Default: disabled
+#OnAccessExcludeUID 1000
+
+# Exclude events produced by this exact user name. One per line.
+# Default: disabled
+#OnAccessExcludeUname clamav
+
+##
+## Blocking
+##
+
+# Block execution of detected threats.
+# Default: no
+#OnAccessPrevention no
+
+# Deny execution when a scan fails after configured retries. This includes
+# daemon errors, local failures, transport failures, missing replies, deadlines,
+# and malformed or incomplete replies. A reported detection denies execution
+# even if the rest of the reply fails and this option is disabled.
+# Default: no
+#OnAccessDenyOnError no
+
+##
+## Limits
+##
+
+# Skip files larger than this. Zero disables the limit.
+# Default: 5M
+#OnAccessMaxFileSize 5M
+
+# Maximum concurrent scans. Keep it below clamd's MaxThreads.
+# Default: 5
+#OnAccessMaxThreads 5
+
+# Retry a failed scan up to N times, for at most N+1 attempts.
+# Once clamd reports a detection, the scan is not retried.
+# Default: 0
+#OnAccessRetryAttempts 0
+
+# Deadline in milliseconds for each exchange with clamd: opening a session,
+# a scan, and the version request sent by clamonacc --version. One scan
+# attempt can wait up to twice this value (session, then scan). Kept under
+# its historical name. Unlike C's separate waits, this whole-exchange deadline
+# can allow execution unscanned where C would finish a progressing scan.
+# Default: 5000
+#OnAccessCurlTimeout 5000
+
+##
+## Arrival scans and shutdown
+##
+
+# Files in a new or moved-in directory, and a regular file renamed into a
+# watched directory, are always scanned on arrival. OnAccessExtraScanning is
+# accepted and ignored. Arrival scans need DDD and are not made for handleless
+# roots, OnAccessDisableDDD and OnAccessMountPath.
+
+# On a stop signal, held executions are answered and notification-only scans
+# are dropped. Verbose output records responses and stop counts. C waits for
+# every queued scan; Rust follows the owner's held-execution stop rule.

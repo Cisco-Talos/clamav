@@ -3,16 +3,22 @@
 
 [Unit]
 Description=ClamAV On-Access Scanner
-Documentation=man:clamonacc(8) man:clamd.conf(5) https://docs.clamav.net/
+Documentation=man:clamonacc(8) man:clamonacc.conf(5) man:clamd.conf(5) https://docs.clamav.net/
 Requires=clamav-daemon.service
 After=clamav-daemon.service syslog.target network.target
 
 [Service]
 Type=simple
 User=root
+# Waits for the socket at its default place; edit it if clamd.conf names another
+# LocalSocket (or use clamonacc --wait). --move needs its directory to exist:
+# without it clamonacc takes no action on infected files.
 ExecStartPre=/bin/bash -c "while [ ! -S /run/clamav/clamd.ctl ]; do sleep 1; done"
 ExecStart=@prefix@/sbin/clamonacc -F --log=/var/log/clamav/clamonacc.log --move=/root/quarantine
-ExecStop=/bin/kill -SIGKILL $MAINPID
+# Each access waiting for its scan holds a descriptor.
+LimitNOFILE=65536
+ExecStop=
+KillSignal=SIGTERM
 
 [Install]
 WantedBy=multi-user.target

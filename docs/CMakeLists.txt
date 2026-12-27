@@ -17,6 +17,9 @@ if(ENABLE_MAN_PAGES)
     configure_file(man/clamd.conf.5.in          man/clamd.conf.5)
     configure_file(man/clamav-milter.conf.5.in  man/clamav-milter.conf.5)
     configure_file(man/freshclam.conf.5.in      man/freshclam.conf.5)
+    if(C_LINUX)
+        configure_file(man/clamonacc.conf.5.in  man/clamonacc.conf.5)
+    endif()
     # .8 files
     configure_file(man/clamd.8.in               man/clamd.8)
     configure_file(man/clamav-milter.8.in       man/clamav-milter.8)
@@ -68,7 +71,13 @@ if(ENABLE_MAN_PAGES)
     endforeach()
 
     if(C_LINUX)
-        # Also install Linux-only manpage
+        # Also install Linux-only manpages
+        install(
+            FILES
+                ${CMAKE_CURRENT_BINARY_DIR}/man/clamonacc.conf.5
+            DESTINATION
+                ${CMAKE_INSTALL_MANDIR}/man5
+            COMPONENT documentation)
         install(
             FILES
                 ${CMAKE_CURRENT_BINARY_DIR}/man/clamonacc.8
