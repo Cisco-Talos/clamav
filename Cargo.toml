@@ -1,7 +1,9 @@
 [workspace]
+resolver = "2"
 
 members = [
     "libclamav_rust",
+    "clamonacc",
 ]
 
 [profile.dev.package."*"]

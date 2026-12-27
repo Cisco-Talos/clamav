@@ -1,0 +1,22 @@
+# Every key clamonacc reads from its own file, including repeatable settings.
+ClamdConfig /etc/clamav/clamd.conf
+LogFile /var/log/clamav/clamonacc.log
+OnAccessPrevention yes
+OnAccessIncludePath /srv/a
+OnAccessIncludePath "/srv/space dir"
+OnAccessExtraScanning true
+OnAccessCurlTimeout 1234
+OnAccessMountPath /mnt/a
+OnAccessMountPath /mnt/b
+OnAccessExcludeUname clam
+OnAccessExcludeUname backup
+OnAccessExcludeUID 123
+OnAccessExcludeUID 456
+OnAccessExcludeRootUID 1
+OnAccessRetryAttempts 3
+OnAccessMaxThreads 7
+OnAccessMaxFileSize 12M
+OnAccessExcludePath ^/srv/cache
+OnAccessExcludePath /scratch$
+OnAccessDisableDDD yes
+OnAccessDenyOnError yes
