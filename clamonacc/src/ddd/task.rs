@@ -63,17 +63,17 @@ pub struct DddTask<F: Fanotify, R: HandleResolver> {
     _types: std::marker::PhantomData<(F, R)>,
 }
 /// Completes once the watch tree has been updated for a directory event.
-pub type Marked = tokio::sync::oneshot::Receiver<()>;
+pub(crate) type Marked = tokio::sync::oneshot::Receiver<()>;
 
 /// A new directory for the catch-up runner: the event, and, when the watch
 /// tree follows the directory, when the tree has been updated for it.
-pub struct CatchUp {
-    pub event: DecodedEvent,
-    pub marked: Option<Marked>,
+pub(crate) struct CatchUp {
+    pub(crate) event: DecodedEvent,
+    pub(crate) marked: Option<Marked>,
 }
-pub struct DirectorySink<F: Fanotify, R: HandleResolver> {
-    pub ddd: Arc<DddTask<F, R>>,
-    pub extra: Option<tokio::sync::mpsc::Sender<CatchUp>>,
+pub(crate) struct DirectorySink<F: Fanotify, R: HandleResolver> {
+    pub(crate) ddd: Arc<DddTask<F, R>>,
+    pub(crate) extra: Option<tokio::sync::mpsc::Sender<CatchUp>>,
 }
 impl<F: Fanotify + 'static, R: HandleResolver + 'static> DddSink for DirectorySink<F, R> {
     /// The watch tree learns the directory first, then the catch-up runner is

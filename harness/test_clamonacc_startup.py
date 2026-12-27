@@ -13,7 +13,6 @@ import argparse
 from contextlib import contextmanager
 import os
 from pathlib import Path
-import re
 import signal
 import socket
 import subprocess
@@ -22,16 +21,8 @@ import threading
 import time
 import unittest
 
-def normalise(text: str, subs: dict[str, str]) -> str:
-    for token, value in sorted(subs.items(), key=lambda kv: -len(kv[1])):
-        text = text.replace(value, "{" + token + "}")
-    # The two binaries report OS errors identically but may differ in
-    # incidental timing text; strip durations and PIDs.
-    text = re.sub(r"\b\d+(\.\d+)?\s*(ms|s|seconds)\b", "<t>", text)
-    text = re.sub(r"\bpid \d+\b", "pid <n>", text)
-    # Each build's compiled-in default config path.
-    text = text.replace("/usr/local/etc/clamd.conf", "{default_conf}").replace("/etc/clamav/clamd.conf", "{default_conf}")
-    return text
+from run_scenario import normalise
+
 
 def wait_signal_ready(process, fan_log, timeout):
     """Observe mark admission and installed stop handlers, for either scanner.

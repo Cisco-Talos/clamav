@@ -26,6 +26,36 @@ impl PathStat for FsPathStat {
         path.is_dir()
     }
 }
+/// A `PathStat` that says, through the caller's logger, which entries a path
+/// list dropped, in C's wording, so both clients share the expectation.
+/// `kind` is "include" or "exclude" for the line's context.
+pub struct ReportingStat<L> {
+    pub kind: &'static str,
+    pub verbose: bool,
+    pub logger: L,
+}
+impl<L: crate::cli::ListLogger> PathStat for ReportingStat<L> {
+    fn is_directory(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+    fn dropped(&self, path: &Path, reason: DropReason) {
+        if !self.verbose {
+            return;
+        }
+        let shown = path.display();
+        let lines = match reason {
+            DropReason::Root =>
+                "ClamMisc: when parsing path list ... ignoring path '/' while DDD is enabled ... skipping\n\
+                 ClamMisc: use the OnAccessMountPath configuration option to watch '/'"
+                    .to_owned(),
+            DropReason::NotADirectory => format!(
+                "ClamMisc: when parsing {kind} path list ... could not stat '{shown}' ... skipping",
+                kind = self.kind
+            ),
+        };
+        self.logger.list_line(&lines);
+    }
+}
 pub fn parse_opt_list(bytes: &[u8]) -> Vec<PathBuf> {
     parse_opt_list_with(bytes, &FsPathStat)
 }

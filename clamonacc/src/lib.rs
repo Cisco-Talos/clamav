@@ -16,5 +16,7 @@ pub mod traversal;
 pub mod wire;
 pub mod worker;
 
+pub mod cli;
+
 #[cfg(test)]
 mod test_support;

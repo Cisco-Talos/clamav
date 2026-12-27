@@ -58,9 +58,9 @@ pub fn ignore_unused_signals() -> io::Result<()> {
     Ok(())
 }
 
-pub struct ExternalFatal(Option<AsyncFd<SignalFd>>);
+pub(crate) struct ExternalFatal(Option<AsyncFd<SignalFd>>);
 impl ExternalFatal {
-    pub fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         // Production main blocked this signal before creating Tokio workers.
         // Injected embedders keep the existing TERM/INT/USR2 Tokio interface.
         if !SigSet::thread_get_mask()
@@ -82,7 +82,7 @@ impl ExternalFatal {
         let fd = unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)?;
         Ok(Self(Some(fd)))
     }
-    pub async fn recv(&self) -> io::Result<()> {
+    pub(crate) async fn recv(&self) -> io::Result<()> {
         let Some(fd) = &self.0 else {
             return std::future::pending().await;
         };

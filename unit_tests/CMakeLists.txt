@@ -646,3 +646,21 @@ if(WIN32)
         set_directory_properties(PROPERTIES TEST_INCLUDE_FILES ${CMAKE_CURRENT_SOURCE_DIR}/Run-GetLibs.ctest)
     endif()
 endif()
+
+# Rootless Rust scanner validation. Keep the legacy CLAMONACC environment above.
+if(TARGET clamonacc)
+    add_test(NAME clamonacc_build_contract
+        COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_SOURCE_DIR}/clamonacc/tests/build_contract.py"
+            --source "${CMAKE_SOURCE_DIR}"
+            --binary "$<TARGET_FILE:clamonacc>"
+            --cargo-binary "$<TARGET_FILE:clamonacc_cargo>"
+            --install-script "${CMAKE_BINARY_DIR}/clamonacc/cmake_install.cmake")
+    add_test(NAME clamonacc_rust
+        COMMAND ${CMAKE_COMMAND} -E env "RUSTFLAGS=${RUSTFLAGS}"
+            ${cargo_EXECUTABLE} test -p clamonacc --locked
+            --target "${RUST_COMPILER_TARGET}" --target-dir "${CMAKE_BINARY_DIR}")
+    set_tests_properties(clamonacc_rust PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 180)
+    set_tests_properties(clamonacc_build_contract PROPERTIES TIMEOUT 60)
+endif()

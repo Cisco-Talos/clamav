@@ -246,7 +246,7 @@ impl ClamdPool {
     /// Reserve connected sockets without scan-session traffic. CLI discovery
     /// probes precede this phase; the first lease validates its session PONG
     /// before any scan, using the same deadline and eviction path as reconnect.
-    pub async fn preconnect(
+    pub(crate) async fn preconnect(
         endpoint: Endpoint,
         size: usize,
         options: Options,

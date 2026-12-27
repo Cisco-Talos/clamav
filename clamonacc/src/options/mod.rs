@@ -21,6 +21,10 @@ pub(crate) const UNKNOWN_ONACCESS: &str = "unknown OnAccess option";
 pub(crate) const ZERO_CURL_TIMEOUT: &str =
     "must be a positive number of milliseconds: it is the deadline of every connect, send and receive with clamd";
 
+/// The shared option table (`common/optparser.c`), read at compile time so
+/// clamonacc's keys can be checked against the rows that carry its tool mask.
+pub(crate) const OPTION_TABLE: &str = include_str!("../../../common/optparser.c");
+
 /// The fourteen `OnAccess*` names, as spelled in the option table: keys of
 /// clamonacc.conf and, for as long as a line is left there, a deprecated
 /// fallback from clamd.conf.
@@ -784,6 +788,21 @@ fn is_clamd_setting(name: &str) -> bool {
 }
 fn is_clamonacc_option(name: &str) -> bool {
     CLAMONACC_KEYS.contains(&name)
+}
+
+/// Whether a `{"Name", ...}` row of the option table lists `tool` among its
+/// owners. Owners are matched as whole words: OPT_CLAMD is not OPT_CLAMDSCAN.
+pub(crate) fn carries(row: &str, tool: &str) -> bool {
+    row.split(|c: char| c != '_' && !c.is_ascii_alphanumeric())
+        .any(|word| word == tool)
+}
+
+/// Whether the option table has a row that names the directive `name` for `tool`.
+pub(crate) fn table_owns(name: &str, tool: &str) -> bool {
+    let prefix = format!("{{\"{name}\",");
+    OPTION_TABLE
+        .lines()
+        .any(|row| row.trim_start().starts_with(&prefix) && carries(row, tool))
 }
 
 #[cfg(test)]

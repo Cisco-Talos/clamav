@@ -22,7 +22,7 @@ pub struct LinuxHandleResolver {
     most: std::sync::OnceLock<usize>,
 }
 /// The number of mounts a mountinfo file lists.
-pub fn mounts_listed(mountinfo: &[u8]) -> usize {
+pub(crate) fn mounts_listed(mountinfo: &[u8]) -> usize {
     mountinfo
         .split(|b| *b == b'\n')
         .filter(|line| !line.is_empty())
