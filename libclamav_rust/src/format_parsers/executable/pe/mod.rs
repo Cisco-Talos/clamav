@@ -117,7 +117,7 @@ const MAX_IMPORTS_PER_DLL: usize = 1024;
 const MAX_IMPORT_THUNKS: usize = 65_536;
 const MAX_EXPORTS: usize = 512;
 const MAX_RESOURCE_ENTRIES: usize = 512;
-const MAX_RESOURCE_CHILDREN: usize = 64;
+const MAX_RESOURCE_CHILDREN: usize = 256;
 const MAX_PARSE_ERRORS: usize = 32;
 const MAX_PACKER_MARKER_SCAN: usize = 4096;
 const MAX_PE_C_STRING_BYTES: usize = 4096;
@@ -3975,6 +3975,52 @@ mod tests {
         assert_eq!(
             analysis.resource_children[0].size,
             minimal_png().len() as u64
+        );
+    }
+
+    #[test]
+    fn pe_resource_children_are_capped_at_256() {
+        let count = 257;
+        let base = 0x300;
+        let png = minimal_png();
+        let mut bytes = pe_with_many_root_resource_entries(count);
+        let descriptors = base + 16 + count * 8;
+        let payloads = descriptors + count * 16;
+        bytes.resize(payloads + count * png.len(), 0);
+
+        let raw_size = fixture_usize_to_u32(bytes.len() - 0x200);
+        let section = 0x98 + 0xe0;
+        bytes[section + 8..section + 12].copy_from_slice(&raw_size.to_le_bytes());
+        bytes[section + 16..section + 20].copy_from_slice(&raw_size.to_le_bytes());
+        let directory = 0x98 + 96 + IMAGE_DIRECTORY_ENTRY_RESOURCE * 8;
+        bytes[directory + 4..directory + 8]
+            .copy_from_slice(&fixture_usize_to_u32(payloads - base).to_le_bytes());
+
+        for index in 0..count {
+            let entry = base + 16 + index * 8;
+            let descriptor = descriptors + index * 16;
+            let payload = payloads + index * png.len();
+            bytes[entry..entry + 4].copy_from_slice(&fixture_usize_to_u32(index + 1).to_le_bytes());
+            bytes[entry + 4..entry + 8]
+                .copy_from_slice(&fixture_usize_to_u32(descriptor - base).to_le_bytes());
+            bytes[descriptor..descriptor + 4]
+                .copy_from_slice(&(0x1000 + fixture_usize_to_u32(payload - 0x200)).to_le_bytes());
+            bytes[descriptor + 4..descriptor + 8]
+                .copy_from_slice(&fixture_usize_to_u32(png.len()).to_le_bytes());
+            bytes[payload..payload + png.len()].copy_from_slice(&png);
+        }
+
+        let analysis = analyze(&bytes);
+        assert_eq!(analysis.resource_children.len(), 256);
+        assert_eq!(analysis.resources.len(), count);
+        assert!(
+            analysis.resources[..256]
+                .iter()
+                .all(|resource| resource.extracted)
+        );
+        assert_eq!(
+            analysis.resources[256].skip_reason,
+            Some(EMBEDDED_CHILD_COUNT_LIMIT_EXCEEDED)
         );
     }
 
