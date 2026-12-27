@@ -112,12 +112,41 @@ class BuildContract(unittest.TestCase):
         self.assertIn('NAME clamonacc_build_contract', tests)
         self.assertIn('NAME clamonacc_rust', tests)
         self.assertRegex((ROOT / 'Cargo.toml').read_text(), r'resolver\s*=\s*"2"')
-        # Only install the scanner sample where the scanner is built.
+        # clamonacc.conf.sample installs exactly like clamd.conf.sample, and its
+        # man page like clamd.conf.5, both only where the scanner is built.
         etc = (ROOT / 'etc/CMakeLists.txt').read_text()
         self.assertIn('if(C_LINUX AND ENABLE_CLAMONACC)', etc)
         self.assertIn('${CMAKE_CURRENT_SOURCE_DIR}/clamonacc.conf.sample', etc)
+        docs = (ROOT / 'docs/CMakeLists.txt').read_text()
+        self.assertIn('configure_file(man/clamonacc.conf.5.in', docs)
+        self.assertIn('${CMAKE_CURRENT_BINARY_DIR}/man/clamonacc.conf.5', docs)
         self.assertEqual((ROOT / 'etc/clamonacc.conf.sample').read_text().count('\nExample\n'), 1)
         self.assertNotRegex((ROOT / 'etc/clamd.conf.sample').read_text(), r'(?m)^#?OnAccess')
+
+    def test_documented_architecture(self):
+        manual = (ROOT / 'docs/man/clamonacc.8.in').read_text()
+        config = (ROOT / 'docs/man/clamonacc.conf.5.in').read_text()
+        onaccess = config[config.index('\\fBOnAccessIncludePath'):config.index('\\fBLocalSocket STRING')]
+        for text in (manual, onaccess):
+            for phrase in ('5.9', 'fanotify', 'exec-only', 'FAN_OPEN_EXEC_PERM', 'Unix', 'FAN_CLASS_CONTENT', 'FAN_REPORT_DFID_NAME'):
+                self.assertIn(phrase, text)
+            # The DDD capacity is read from the inotify sysctl; naming it is not
+            # a claim that inotify is used.
+            self.assertNotRegex(text.replace('fs.inotify.max_user_watches', ''),
+                                r'(?i)\binotify\b|\bcurl\b|>= 3\.8')
+        self.assertIn('regular expression', onaccess)
+        self.assertIn('every exchange with clamd', onaccess)
+        self.assertIn('--foreground', manual)
+        self.assertNotIn('Reload the signature databases', manual)
+        # SIGHUP may be named only as ignored: clamonacc reloads nothing on it.
+        self.assertNotRegex(manual, r'(?i)SIGHUP[^.]*\b(reload|re-read|reopen)')
+        for text in (manual, onaccess):
+            self.assertNotRegex(text, r'(?i)unresolved|requires? (a design )?resolution')
+        names = set(re.findall(r'\\fB(OnAccess\w+) ', onaccess))
+        c_names = set()
+        for path in (ROOT / 'clamonacc').rglob('*.c'):
+            c_names.update(re.findall(r'optget\([^,]+,\s*"(OnAccess\w+)"', path.read_text()))
+        self.assertEqual(names, c_names, 'document exactly the existing C OnAccess option names')
 
     @unittest.skipUnless(ARGS.binary, 'artifact checks run from CTest after build')
     def test_cargo_artifact_and_rootless_modes(self):
