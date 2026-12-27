@@ -21,6 +21,14 @@ pub struct LinuxHandleResolver {
     /// The most mounts to keep a descriptor for; no bound until it is set.
     most: std::sync::OnceLock<usize>,
 }
+/// The kernel mount ID distinguishes bind mounts of the same filesystem.
+pub(crate) fn mount_id(fd: &impl AsRawFd) -> io::Result<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("fdinfo missing mnt_id"))
+}
+
 /// The number of mounts a mountinfo file lists.
 pub(crate) fn mounts_listed(mountinfo: &[u8]) -> usize {
     mountinfo
@@ -186,20 +194,8 @@ impl HandleResolver for LinuxHandleResolver {
         for root in roots {
             let file =
                 File::open(root).map_err(|e| error(format!("opening mount anchor {root:?}"), e))?;
-            let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
-                .map_err(|e| error(format!("reading mount id for {root:?}"), e))?;
-            let id = fdinfo
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("mnt_id:")
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                })
-                .ok_or_else(|| {
-                    error(
-                        format!("mount id missing for {root:?}"),
-                        io::Error::other("fdinfo missing mnt_id"),
-                    )
-                })?;
+            let id =
+                mount_id(&file).map_err(|e| error(format!("reading mount id for {root:?}"), e))?;
             let mut stat = MaybeUninit::<libc::statfs>::uninit();
             // SAFETY: file is open for the call; stat is writable, aligned
             // storage for one statfs. assume_init below runs only after a

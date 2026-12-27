@@ -14,10 +14,13 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
+        Self::new_in(&std::env::temp_dir())
+    }
+    fn new_in(base: &Path) -> Self {
         // A killed run can leave its directory behind, and process numbers are
         // reused: take the next name when one exists.
         let p = loop {
-            let p = std::env::temp_dir().join(format!(
+            let p = base.join(format!(
                 "clamonacc-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -2198,4 +2201,50 @@ async fn an_event_in_a_directory_too_deep_to_name_is_reported_and_the_runner_liv
     finish(task, joined).await;
     assert_eq!(marks(&fan, libc::FAN_MARK_ADD), vec![t.0.clone(), next]);
     assert_eq!(reported.lines().len(), 1);
+}
+
+#[tokio::test]
+async fn explicit_nested_mount_keeps_its_own_mark() {
+    // /proc is a separate mount. Only record marks, never subscribe to either.
+    let t = Temp::new();
+    let mut c = config(2);
+    c.mount_mode = true;
+    c.prevention = false;
+    let (task, fan, join) = start(&t, c).await;
+    task.initial_sweep(&["/proc".into(), "/".into(), "/proc".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        marks(&fan, libc::FAN_MARK_MOUNT),
+        [PathBuf::from("/"), PathBuf::from("/proc")]
+    );
+    finish(task, join).await;
+}
+
+#[tokio::test]
+async fn explicit_ddd_root_below_a_mount_boundary_gets_its_own_walk() {
+    // Limit both walks to /dev, its shm mountpoint and our private subtree.
+    use std::os::unix::fs::MetadataExt;
+    let parent = PathBuf::from("/dev");
+    let mount = parent.join("shm");
+    if !mount.is_dir()
+        || fs::metadata(&parent).unwrap().dev() == fs::metadata(&mount).unwrap().dev()
+    {
+        return;
+    }
+    let t = Temp::new_in(&mount);
+    let child = t.dir("child");
+    let mut c = config(4);
+    for (base, keep) in [(&parent, &mount), (&mount, &t.0)] {
+        c.exclude_roots.extend(
+            fs::read_dir(base)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path != keep),
+        );
+    }
+    let (task, fan, join) = start(&t, c).await;
+    task.initial_sweep(&[parent, t.0.clone()]).await.unwrap();
+    assert!(marks(&fan, libc::FAN_MARK_ADD).contains(&child));
+    finish(task, join).await;
 }

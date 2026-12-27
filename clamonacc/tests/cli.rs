@@ -4317,3 +4317,24 @@ async fn a_stop_during_the_initial_sweep_does_not_wait_for_it() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabling_ddd_keeps_the_mount_subscription() {
+    let tmp = Temp::new();
+    let conf = tmp.config(
+        &tmp.0.join("clamd.sock"),
+        &format!(
+            "{OWNER}OnAccessMountPath {}\nOnAccessDisableDDD yes\n",
+            tmp.0.display()
+        ),
+    );
+    let started = start(&tmp, &conf, &[], None).await;
+    assert_eq!(started.code, 0, "{}{}", started.stdout, started.stderr);
+    assert_eq!(
+        started.marks,
+        [format!(
+            "Content flags=0x11 mask=0x8000029 {}",
+            tmp.0.display()
+        )]
+    );
+}

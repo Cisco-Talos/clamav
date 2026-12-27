@@ -148,7 +148,9 @@ Default: 5000
 .TP
 \fBOnAccessMountPath STRING\fR
 Watch this mount rather than recursively maintaining include-path marks.
-Repeat for multiple mounts. Cannot be combined with OnAccessPrevention. While
+Repeat for multiple mounts, including any nested mounts to watch.
+OnAccessMountPath takes precedence over OnAccessDisableDDD.
+Cannot be combined with OnAccessPrevention. While
 this option is set OnAccessIncludePath, \fB\-\-watch\-list\fR and
 \fB\-\-exclude\-list\fR are ignored and DDD does not run.
 .br

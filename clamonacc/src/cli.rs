@@ -1374,11 +1374,14 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
     // Recursive admission belongs to DDD. Nonrecursive marks may name files
     // and the kernel, rather than a preceding stat, determines their validity.
     // Preserve the physical-path guard against following symlinks.
-    let recursive = !options.disable_ddd && options.mount_paths.is_empty();
-    let configured_roots = if options.mount_paths.is_empty() {
-        options.include_paths.clone()
-    } else {
+    // Mount subscriptions take precedence over OnAccessDisableDDD, as in C.
+    let mount_mode = !options.mount_paths.is_empty();
+    let nonrecursive = !mount_mode && options.disable_ddd;
+    let recursive = !mount_mode && !options.disable_ddd;
+    let configured_roots = if mount_mode {
         options.mount_paths.clone()
+    } else {
+        options.include_paths.clone()
     };
     for path in &configured_roots {
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -1493,7 +1496,7 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
     if options.verbose {
         logger.write("Clamonacc: daemon is local")?;
     }
-    if !options.mount_paths.is_empty() && options.prevention {
+    if mount_mode && options.prevention {
         return Err(invalid(
             "OnAccessMountPath and OnAccessPrevention cannot be combined",
         ));
@@ -1508,11 +1511,11 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
         } else {
             "ClamFanotif: kernel-level blocking feature disabled ..."
         })?;
-        if !options.disable_ddd && options.mount_paths.is_empty() {
+        if recursive {
             logger.write(&size_limit_line(&options))?;
         }
     }
-    if configured_roots.is_empty() && options.disable_ddd && options.mount_paths.is_empty() {
+    if configured_roots.is_empty() && nonrecursive {
         pool.shutdown().await;
         return Err(usage(
             "OnAccessIncludePath",
@@ -1695,8 +1698,8 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
             excludes: patterns,
             tmpdir: options.temporary_directory.clone(),
             exclude_roots,
-            disabled: options.disable_ddd || ddd_admission_failed,
-            mount_mode: !options.mount_paths.is_empty(),
+            disabled: nonrecursive || ddd_admission_failed,
+            mount_mode,
             prevention: options.prevention,
             mounts: mounts.clone(),
             // A directory the tree cannot mark or list is reported through
@@ -1732,8 +1735,7 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
     let result = async {
         if options.include_paths.is_empty()
             && options.watch_list.is_none()
-            && !options.disable_ddd
-            && options.mount_paths.is_empty()
+            && recursive
         {
             let message =
                 "ERROR: ClamInotif: Please specify at least one path with OnAccessIncludePath";
@@ -1748,7 +1750,7 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
                 return stop;
             }
         }
-        if options.verbose && !options.mount_paths.is_empty() {
+        if options.verbose && mount_mode {
             for root in &roots {
                 logger.write(&format!(
                     "ClamFanotif: recursively watching the mount point '{}'",
@@ -1756,7 +1758,7 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
                 ))?;
             }
         }
-        if options.disable_ddd {
+        if nonrecursive {
             for root in &roots {
                 // fanotif.c refuses clamd's own TemporaryDirectory before
                 // marking, in both the DDD and non-DDD setups: watching it
@@ -1790,7 +1792,7 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
             }
         }
         if options.verbose {
-            if options.disable_ddd || !options.mount_paths.is_empty() {
+            if !recursive {
                 logger.write(&size_limit_line(&options))?;
             }
             logger.write("Clamonacc: beginning event loops")?;

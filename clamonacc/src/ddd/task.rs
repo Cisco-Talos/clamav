@@ -6,6 +6,7 @@ use crate::{
     excludes::path::ExcludePatterns,
     fanotify::{
         decoder::DecodedEvent,
+        live_handles::mount_id,
         resolve::{DirectoryAnchor, HandleResolver, Mount},
         Fanotify, GroupKind,
     },
@@ -526,16 +527,10 @@ impl<F: Fanotify, R: HandleResolver> State<F, R> {
         }
     }
     fn mark_handleless_root(&mut self, path: &Path, fd: OwnedFd) -> Result<(), ClamonaccError> {
-        use std::os::fd::AsRawFd;
-        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
-            .map_err(|source| ClamonaccError::Io {
-                context: format!("mount identity for {path:?}"),
-                source,
-            })?;
-        let mount = info
-            .lines()
-            .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse::<u64>().ok())
-            .ok_or_else(|| context(format!("missing mount identity for {path:?}")))?;
+        let mount = mount_id(&fd).map_err(|source| ClamonaccError::Io {
+            context: format!("mount identity for {path:?}"),
+            source,
+        })?;
         if !self.handleless_mounts.contains_key(&mount) {
             self.fan.mark(
                 &self.group,
@@ -714,6 +709,19 @@ impl<F: Fanotify, R: HandleResolver> State<F, R> {
             error => context(format!("directory {path:?}: {error}")),
         })
     }
+    // A parent walk stops at a foreign filesystem, and a mount mark
+    // covers only its own mount. Keep both roots unless coverage is known.
+    fn same_mount(parent: &Path, child: &Path) -> bool {
+        let id = |path: &Path| {
+            let fd = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)?;
+            mount_id(&fd)
+        };
+        matches!((id(parent), id(child)), (Ok(a), Ok(b)) if a == b)
+    }
+
     fn sweep(&mut self, roots: &[PathBuf]) -> Result<Outcome, ClamonaccError> {
         if self.config.disabled {
             return Ok(Outcome::Disabled);
@@ -726,7 +734,10 @@ impl<F: Fanotify, R: HandleResolver> State<F, R> {
         }
         let mut normalized = Vec::<PathBuf>::new();
         for root in roots {
-            if !normalized.iter().any(|p| root.starts_with(p)) {
+            if !normalized
+                .iter()
+                .any(|p| root.starts_with(p) && Self::same_mount(p, &root))
+            {
                 normalized.push(root);
             }
         }
@@ -787,7 +798,11 @@ impl<F: Fanotify, R: HandleResolver> State<F, R> {
             // ancestor and always reaches a parent before its children, so
             // skipping a lost directory's whole subtree keeps that order.
             // paths is sorted, so the subtree is contiguous.
-            if skip_until.is_some_and(|lost| path.starts_with(lost)) {
+            // A separately configured mount below a skipped subtree has
+            // its own mark or walk, independent of the enclosing mount.
+            if skip_until.is_some_and(|lost| path.starts_with(lost))
+                && self.roots.binary_search(path).is_err()
+            {
                 continue;
             }
             skip_until = None;
