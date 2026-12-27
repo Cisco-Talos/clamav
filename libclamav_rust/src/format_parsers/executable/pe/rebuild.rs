@@ -51,6 +51,17 @@ use super::super::UNLIMITED_UNPACK;
 use super::super::UnpackLimit;
 
 const PE_OFFSET: usize = 0xd0;
+
+// The DOS header and warning stub from the legacy ClamAV `rebuildpe.c` HEADERS
+// template. Published signatures hash rebuilt PEs byte for byte.
+const LEGACY_MZ_STUB: &[u8; PE_OFFSET] = b"\
+    \x4d\x5a\x90\x00\x02\x00\x00\x00\x04\x00\x0f\x00\xff\xff\x00\x00\
+    \xb0\x00\x00\x00\x00\x00\x00\x00\x40\x00\x1a\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xd0\x00\x00\x00\
+    \x0e\x1f\xb4\x09\xba\x0d\x00\xcd\x21\xb4\x4c\xcd\x21\
+    This file was created by ClamAV for internal use and should not be run.\r\n\
+    ClamAV - A GPL virus scanner - http://www.clamav.net\r\n$\0\0\0";
 const PE32_OPTIONAL_HEADER_SIZE: usize = 0xe0;
 const PE64_OPTIONAL_HEADER_SIZE: usize = 0xf0;
 const PE32_NT_HEADER_SIZE: usize = 4 + 20 + PE32_OPTIONAL_HEADER_SIZE;
@@ -201,7 +212,7 @@ fn rebuild_pe32_from_sections(
 
     limit(total as u64)?;
     let mut out = vec![0u8; total];
-    write_mz_stub(&mut out, PE_OFFSET)?;
+    write_mz_stub(&mut out)?;
     write_pe32_header(&mut out, output_section_count, rawbase, options)?;
 
     let mut cur_section = PE32_DATA_DIRECTORY_OFFSET
@@ -282,7 +293,7 @@ fn rebuild_pe64_from_sections(
     }
     limit(total as u64)?;
     let mut out = vec![0u8; total];
-    write_mz_stub(&mut out, PE_OFFSET)?;
+    write_mz_stub(&mut out)?;
     write_pe64_header(&mut out, 1, rawbase, options)?;
     write_section_header(
         &mut out,
@@ -467,24 +478,11 @@ fn write_pe64_header(
     Ok(())
 }
 
-pub(crate) fn write_mz_stub(out: &mut [u8], pe_offset: usize) -> Result<(), &'static str> {
-    require_range(out, 0, pe_offset)?;
-    out[0..2].copy_from_slice(b"MZ");
-    write_u16(out, 2, 0x0090);
-    write_u16(out, 4, 0x0002);
-    write_u16(out, 8, 0x0004);
-    write_u16(out, 0x0a, 0x000f);
-    write_u16(out, 0x0c, 0xffff);
-    write_u32(out, 0x10, 0x0000_00b0);
-    write_u16(out, 0x18, 0x0040);
-    write_u16(out, 0x1a, 0x001a);
-    write_u32_checked(out, 0x3c, pe_offset)?;
-    if let Some(message) = out.get_mut(0x40..pe_offset) {
-        const TEXT: &[u8] =
-            b"This file was created by ClamAV for internal use and should not be run.\r\n$";
-        let len = TEXT.len().min(message.len());
-        message[..len].copy_from_slice(&TEXT[..len]);
-    }
+pub(crate) fn write_mz_stub(out: &mut [u8]) -> Result<(), &'static str> {
+    let stub = out
+        .get_mut(..PE_OFFSET)
+        .ok_or("pe_rebuild_range_out_of_bounds")?;
+    stub.copy_from_slice(LEGACY_MZ_STUB);
     Ok(())
 }
 
@@ -585,6 +583,28 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilt_pe_preserves_the_legacy_dos_stub() {
+        use sha2::{Digest, Sha256};
+
+        for arch in [PeRebuildArch::Pe32, PeRebuildArch::Pe64] {
+            let rebuilt = wrap_payload_as_single_section_pe(
+                b"test payload",
+                arch,
+                0x0040_0000,
+                0x1000,
+                0x1000,
+                UNLIMITED_UNPACK,
+            )
+            .expect("rebuilt PE");
+            // SHA-256 of the first 0xd0 bytes of ClamAV's legacy HEADERS template.
+            assert_eq!(
+                format!("{:x}", Sha256::digest(&rebuilt[..0xd0])),
+                "de0e010412f902c2619dff6e8cf948bb6aff9fdd4d53c33f913cbf87d5593bcb"
+            );
+        }
+    }
 
     #[test]
     fn single_section_pe32_rebuild_uses_clamav_layout() {

@@ -858,7 +858,7 @@ fn pe_from_upx(
         .ok_or("upx_rebuild_header_copy_overflow")?;
     limit(foffset as u64)?;
     let mut out = vec![0u8; foffset];
-    rebuild::write_mz_stub(&mut out, 0xd0)?;
+    rebuild::write_mz_stub(&mut out)?;
     out[0xd0..header_end].copy_from_slice(&dst[pehdr..pehdr + header_copy]);
 
     let mut section = pehdr + flavor.section_table_offset();
