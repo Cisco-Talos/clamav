@@ -1,4 +1,4 @@
-//! Startup mount snapshot and privileged open_by_handle_at boundary. Watch
+//! Watched mount registry and privileged open_by_handle_at boundary. Watch
 //! descriptors stay owned until all DDD/extra-scan consumers have stopped.
 #![allow(unsafe_code)]
 use super::resolve::{DirectoryAnchor, HandleResolver, Mount};
@@ -13,11 +13,19 @@ use std::{
         unix::ffi::OsStringExt,
     },
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
+/// Publish a filesystem ID and its open mount anchor under the same lock.
+/// Readers keep just the IDs while resolving an event, never the lock.
+#[derive(Default)]
+struct MountRegistry {
+    anchors: HashMap<u64, (PathBuf, File)>,
+    ids: Arc<Vec<Mount>>,
+}
+
 #[derive(Default)]
 pub struct LinuxHandleResolver {
-    mounts: Mutex<HashMap<u64, (PathBuf, File)>>,
+    mounts: Mutex<MountRegistry>,
     /// The most mounts to keep a descriptor for; no bound until it is set.
     most: std::sync::OnceLock<usize>,
 }
@@ -27,6 +35,29 @@ pub(crate) fn mount_id(fd: &impl AsRawFd) -> io::Result<u64> {
     info.lines()
         .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
         .ok_or_else(|| io::Error::other("fdinfo missing mnt_id"))
+}
+
+fn filesystem_id(fd: &impl AsRawFd) -> Result<[i32; 2], ClamonaccError> {
+    let mut stat = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fd is open for the call; stat is writable, aligned
+    // storage for one statfs. assume_init below runs only after a
+    // successful fstatfs, which fills the whole struct.
+    if unsafe { libc::fstatfs(fd.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
+        return Err(error(
+            "reading mount filesystem ID",
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: fstatfs returned success and initialized the entire struct.
+    let stat = unsafe { stat.assume_init() };
+    // SAFETY: on Linux fsid_t is `{ __val: [c_int; 2] }`, 8 bytes, and
+    // c_int is i32; libc keeps the field private, so its bytes are read
+    // as [i32; 2]. The source is a live, initialized fsid_t; the read
+    // is unaligned-safe and copies. (The size equality is a fact about
+    // libc's definition, not checked here.)
+    Ok(unsafe {
+        std::ptr::read_unaligned((&stat.f_fsid as *const libc::fsid_t).cast::<[i32; 2]>())
+    })
 }
 
 /// The number of mounts a mountinfo file lists.
@@ -142,9 +173,9 @@ impl HandleResolver for LinuxHandleResolver {
             .mounts
             .lock()
             .map_err(|_| error("mount snapshot poisoned", io::Error::other("lock poisoned")))?;
-        if !mounts.contains_key(&(mount_id as u64)) {
+        if !mounts.anchors.contains_key(&(mount_id as u64)) {
             let most = self.most.get().copied().unwrap_or(usize::MAX);
-            if mounts.len() >= most {
+            if mounts.anchors.len() >= most {
                 // One mount's loss, reported and left unwatched: without a
                 // bound mounts would use up what the scans need to open. None
                 // is dropped for it. Watched directories refer to a mount by
@@ -156,7 +187,9 @@ impl HandleResolver for LinuxHandleResolver {
             }
             // FTS_XDEV yields a foreign mountpoint itself. It still receives
             // paired marks, so retain one anchor for that newly encountered
-            // mount, using the already opened directory as mount_fd.
+            // mount. open_by_handle_at can reject an O_PATH mount fd,
+            // so reopen the pinned directory as we do for startup roots.
+            // Duplicating the descriptor would preserve O_PATH.
             let mountinfo = std::fs::read("/proc/self/mountinfo")
                 .map_err(|e| error("reading newly encountered DDD mount", e))?;
             let root = mountinfo_root(&mountinfo, mount_id as u64)
@@ -167,10 +200,14 @@ impl HandleResolver for LinuxHandleResolver {
                     )
                 })?
                 .map_err(|e| error(format!("decoding new directory mount {mount_id}"), e))?;
-            let anchor = fd
-                .try_clone_to_owned()
+            let anchor = File::open(crate::worker::proc_fd(&fd))
                 .map_err(|e| error(format!("retaining directory mount {mount_id}"), e))?;
-            mounts.insert(mount_id as u64, (root, File::from(anchor)));
+            let mount = Mount {
+                fsid: filesystem_id(&anchor)?,
+                mnt_id: mount_id as u64,
+            };
+            mounts.anchors.insert(mount.mnt_id, (root, anchor));
+            Arc::make_mut(&mut mounts.ids).push(mount);
         }
         // SAFETY: size <= 128 was checked above, so 8 + size <= 136 bytes, all
         // inside `storage`, which is initialized (zeroed, then written by the
@@ -196,26 +233,6 @@ impl HandleResolver for LinuxHandleResolver {
                 File::open(root).map_err(|e| error(format!("opening mount anchor {root:?}"), e))?;
             let id =
                 mount_id(&file).map_err(|e| error(format!("reading mount id for {root:?}"), e))?;
-            let mut stat = MaybeUninit::<libc::statfs>::uninit();
-            // SAFETY: file is open for the call; stat is writable, aligned
-            // storage for one statfs. assume_init below runs only after a
-            // successful fstatfs, which fills the whole struct.
-            if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
-                return Err(error(
-                    format!("fstatfs {root:?}"),
-                    io::Error::last_os_error(),
-                ));
-            }
-            // SAFETY: fstatfs returned success and initialized the entire struct.
-            let stat = unsafe { stat.assume_init() };
-            // SAFETY: on Linux fsid_t is `{ __val: [c_int; 2] }`, 8 bytes, and
-            // c_int is i32; libc keeps the field private, so its bytes are read
-            // as [i32; 2]. The source is a live, initialized fsid_t; the read
-            // is unaligned-safe and copies. (The size equality is a fact about
-            // libc's definition, not checked here.)
-            let fsid = unsafe {
-                std::ptr::read_unaligned((&stat.f_fsid as *const libc::fsid_t).cast::<[i32; 2]>())
-            };
             if registered.iter().any(|m| m.mnt_id == id) {
                 continue;
             }
@@ -227,20 +244,34 @@ impl HandleResolver for LinuxHandleResolver {
                     )
                 })?
                 .map_err(|e| error(format!("decoding mount {id}"), e))?;
-            registered.push(Mount { fsid, mnt_id: id });
+            registered.push(Mount {
+                fsid: filesystem_id(&file)?,
+                mnt_id: id,
+            });
             snapshot.insert(id, (root_path, file));
         }
         *self
             .mounts
             .lock()
             .map_err(|_| error("mount snapshot poisoned", io::Error::other("lock poisoned")))? =
-            snapshot;
+            MountRegistry {
+                anchors: snapshot,
+                ids: Arc::new(registered.clone()),
+            };
         Ok(registered)
+    }
+    fn current_mounts(&self) -> Result<Option<Arc<Vec<Mount>>>, ClamonaccError> {
+        let mounts = self
+            .mounts
+            .lock()
+            .map_err(|_| error("mount snapshot poisoned", io::Error::other("lock poisoned")))?;
+        Ok(Some(Arc::clone(&mounts.ids)))
     }
     fn mount_root(&self, id: u64) -> Result<PathBuf, ClamonaccError> {
         self.mounts
             .lock()
             .map_err(|_| error("mount snapshot poisoned", io::Error::other("lock poisoned")))?
+            .anchors
             .get(&id)
             .map(|(p, _)| p.clone())
             .ok_or_else(|| {
@@ -276,7 +307,7 @@ impl HandleResolver for LinuxHandleResolver {
             .mounts
             .lock()
             .map_err(|_| error("mount snapshot poisoned", io::Error::other("lock poisoned")))?;
-        let (_, anchor) = mounts.get(&id).ok_or_else(|| {
+        let (_, anchor) = mounts.anchors.get(&id).ok_or_else(|| {
             error(
                 format!("mount {id} not registered"),
                 io::Error::from_raw_os_error(libc::ESTALE),

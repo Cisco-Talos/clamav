@@ -1811,8 +1811,8 @@ async fn generation<F: Fanotify + 'static, R: HandleResolver + 'static>(
         let extra_patterns = std::sync::Arc::new(ExcludePatterns::compile(&options.exclude_paths)?);
         let extra_queue = sender.clone();
         let extra_resolver = resolver.clone();
-        // The mount snapshot, root list and options are frozen for the process
-        // lifetime: share them by refcount instead of deep-cloning per event.
+        // Share the startup table, roots and options. resolve_dfid consults
+        // the live resolver for mounts discovered while marking directories.
         let extra_roots = std::sync::Arc::new(roots.clone());
         let extra_mounts = std::sync::Arc::new(mounts.clone());
         let extra_options = std::sync::Arc::new(options.clone());

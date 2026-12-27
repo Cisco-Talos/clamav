@@ -69,7 +69,7 @@ fn capture_registers_previously_unlisted_mount_with_one_anchor() {
         assert!(!bytes.is_empty());
         assert!(std::env::temp_dir().starts_with(resolver.mount_root(mnt_id).unwrap()));
     }
-    assert_eq!(resolver.mounts.lock().unwrap().len(), 1);
+    assert_eq!(resolver.mounts.lock().unwrap().anchors.len(), 1);
 }
 
 /// Every mount kept holds a descriptor, so their number is bounded. One too
@@ -85,11 +85,19 @@ fn a_mount_beyond_the_bound_is_refused_and_none_kept_is_dropped() {
         .mounts
         .lock()
         .unwrap()
+        .anchors
         .insert(unmounted, ("/".into(), File::open("/").unwrap()));
     let directory = File::open(std::env::temp_dir()).unwrap();
     let error = resolver.retain_directory(directory.as_fd()).unwrap_err();
     assert_eq!(errno(&error), Some(libc::EOPNOTSUPP), "{error}");
-    let kept: Vec<u64> = resolver.mounts.lock().unwrap().keys().copied().collect();
+    let kept: Vec<u64> = resolver
+        .mounts
+        .lock()
+        .unwrap()
+        .anchors
+        .keys()
+        .copied()
+        .collect();
     assert_eq!(kept, [unmounted]);
 }
 
@@ -153,7 +161,7 @@ fn roots_on_one_mount_are_registered_once_and_a_missing_root_is_loud() {
         .unwrap();
     assert_eq!(mounts.len(), 1, "one mount, one entry");
     let registered = resolver.mounts.lock().unwrap();
-    assert_eq!(registered.len(), 1);
+    assert_eq!(registered.anchors.len(), 1);
     drop(registered);
     let root = resolver.mount_root(mounts[0].mnt_id).unwrap();
     assert!(temp.0.join("b").starts_with(&root), "{root:?}");
@@ -280,7 +288,7 @@ fn a_directory_on_a_filesystem_without_file_handles_is_not_retained() {
             .contains("retaining DDD directory file handle"),
         "{error}"
     );
-    assert!(resolver.mounts.lock().unwrap().is_empty());
+    assert!(resolver.mounts.lock().unwrap().anchors.is_empty());
 }
 
 #[test]
@@ -311,5 +319,55 @@ fn a_handle_lookup_retries_transient_inode_reuse_but_does_not_forgive_oom() {
         });
         assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
         assert_eq!(attempts, 1);
+    }
+}
+
+#[test]
+fn dfid_resolution_sees_a_mount_retained_after_startup() {
+    use crate::fanotify::{
+        decoder::Fid,
+        resolve::{resolve_dfid, MountTable, ResolvedPath},
+    };
+    let temp = Temp::new("late-mount");
+    let path = temp.0.canonicalize().unwrap();
+    let resolver = LinuxHandleResolver::default();
+    let table = MountTable {
+        resolver: &resolver,
+        mounts: resolver.register_roots(&["/proc".into()]).unwrap(),
+        watch_roots: vec![path.clone()],
+    };
+    // Read the event's filesystem ID independently of the resolver under test.
+    let fsid = LinuxHandleResolver::default()
+        .register_roots(std::slice::from_ref(&path))
+        .unwrap()[0]
+        .fsid;
+    // DDD marks directories through O_PATH descriptors. A regular File
+    // here would hide kernels that reject an O_PATH mount descriptor.
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&path)
+        .unwrap();
+    let DirectoryAnchor::Handle { bytes, .. } =
+        resolver.retain_directory(directory.as_fd()).unwrap()
+    else {
+        panic!("expected a Linux directory handle");
+    };
+    let fid = Fid {
+        fsid,
+        handle_type: i32::from_ne_bytes(bytes[4..8].try_into().unwrap()),
+        handle: bytes[8..].to_vec(),
+        name: Some("child".into()),
+    };
+    let result = resolve_dfid(2, &fid, &table);
+    if may_open_by_handle() {
+        assert_eq!(result.unwrap(), ResolvedPath::Found(path.join("child")));
+    } else {
+        // Without the capability we must still reach the handle lookup.
+        assert!(
+            matches!(result, Err(ClamonaccError::FidResolution { source, .. })
+            if source.raw_os_error() == Some(libc::EPERM))
+        );
     }
 }

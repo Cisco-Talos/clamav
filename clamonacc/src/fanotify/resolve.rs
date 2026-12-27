@@ -9,6 +9,7 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -51,6 +52,11 @@ pub trait HandleResolver: Send + Sync {
     fn register_roots(&self, _roots: &[PathBuf]) -> Result<Vec<Mount>, ClamonaccError> {
         Ok(Vec::new())
     }
+    /// Resolvers that discover mounts after registration publish their
+    /// current table here. Static resolvers use the supplied startup table.
+    fn current_mounts(&self) -> Result<Option<Arc<Vec<Mount>>>, ClamonaccError> {
+        Ok(None)
+    }
     /// Keep descriptors for at most this many mounts, those of the roots included.
     fn bound_mounts(&self, _most: usize) {}
     /// `handle` is a native-endian Linux file_handle: u32 length, i32 type,
@@ -92,7 +98,11 @@ pub fn resolve_dfid(
     fid: &Fid,
     mounts: &MountTable<'_>,
 ) -> Result<ResolvedPath, ClamonaccError> {
-    let mut matching = mounts.mounts.iter().filter(|m| m.fsid == fid.fsid);
+    // DDD and catch-up share the resolver. Either can see a directory
+    // retained after the startup walk, including on another filesystem.
+    let current = mounts.resolver.current_mounts()?;
+    let registered = current.as_deref().unwrap_or(&mounts.mounts);
+    let mut matching = registered.iter().filter(|m| m.fsid == fid.fsid);
     let mount = matching.next();
     let mnt_id = mount.map_or(0, |m| m.mnt_id);
     let invalid = |reason: &str| {
