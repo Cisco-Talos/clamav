@@ -110,6 +110,23 @@ fn defaults_are_table_defaults_not_suggested_examples() {
     );
 }
 
+/// The invariant the loader and the C table share: the names clamonacc accepts
+/// in clamonacc.conf are exactly the named rows that carry OPT_CLAMONACC.
+#[test]
+fn clamonacc_keys_are_exactly_the_option_tables_opt_clamonacc_rows() {
+    let table: std::collections::BTreeSet<String> = OPTION_TABLE
+        .lines()
+        .filter_map(|row| {
+            let rest = row.trim_start().strip_prefix("{\"")?;
+            let (name, _) = rest.split_once('"')?;
+            carries(row, "OPT_CLAMONACC").then(|| name.to_owned())
+        })
+        .collect();
+    assert_eq!(
+        table,
+        CLAMONACC_KEYS.iter().map(|k| k.to_string()).collect()
+    );
+}
 #[test]
 fn the_key_list_is_clamd_config_log_file_and_the_onaccess_names() {
     // Evaluated here as a function, not folded into the constant above.
@@ -142,6 +159,29 @@ fn a_lone_double_dash_ends_the_options_and_nothing_may_follow_it() {
         "{error}"
     );
 }
+#[test]
+fn clamd_settings_and_every_onaccess_tombstone_belong_to_clamd_in_the_table() {
+    for name in CLAMD_SETTINGS {
+        assert!(table_owns(name, "OPT_CLAMD"), "{name}");
+        assert!(!table_owns(name, "OPT_CLAMONACC"), "{name}");
+    }
+    // clamd accepts an OnAccess* line left in its file and warns: each one
+    // needs a deprecated OPT_CLAMD row as well as clamonacc's live row.
+    for name in ONACCESS_KEYS {
+        assert!(table_owns(name, "OPT_CLAMD"), "{name}");
+        assert!(table_owns(name, "OPT_CLAMONACC"), "{name}");
+    }
+    // Owners are whole words: a clamdscan-only row is not a clamd setting.
+    assert!(carries(
+        "{\"X\", NULL, 0, 0, NULL, 0, NULL, 0, OPT_CLAMD | OPT_DEPRECATED}",
+        "OPT_CLAMD"
+    ));
+    assert!(!carries(
+        "{\"X\", NULL, 0, 0, NULL, 0, NULL, 0, OPT_CLAMDSCAN}",
+        "OPT_CLAMD"
+    ));
+}
+
 #[test]
 fn unknown_onaccess_option_is_fatal_in_either_file_and_clamds_own_lines_are_tolerated() {
     for text in [

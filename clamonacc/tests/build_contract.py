@@ -112,6 +112,12 @@ class BuildContract(unittest.TestCase):
         self.assertIn('NAME clamonacc_build_contract', tests)
         self.assertIn('NAME clamonacc_rust', tests)
         self.assertRegex((ROOT / 'Cargo.toml').read_text(), r'resolver\s*=\s*"2"')
+        # Only install the scanner sample where the scanner is built.
+        etc = (ROOT / 'etc/CMakeLists.txt').read_text()
+        self.assertIn('if(C_LINUX AND ENABLE_CLAMONACC)', etc)
+        self.assertIn('${CMAKE_CURRENT_SOURCE_DIR}/clamonacc.conf.sample', etc)
+        self.assertEqual((ROOT / 'etc/clamonacc.conf.sample').read_text().count('\nExample\n'), 1)
+        self.assertNotRegex((ROOT / 'etc/clamd.conf.sample').read_text(), r'(?m)^#?OnAccess')
 
     @unittest.skipUnless(ARGS.binary, 'artifact checks run from CTest after build')
     def test_cargo_artifact_and_rootless_modes(self):

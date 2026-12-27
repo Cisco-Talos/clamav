@@ -288,7 +288,9 @@ fn usage_diagnostic(error: &ClamonaccError) -> String {
     };
     format!("{detail}\nERROR: Clamonacc: can't parse command line options")
 }
-/// Check the directive against the names accepted by the scanner parser.
+/// clamonacc owns clamonacc.conf, so every line in it has to be a directive
+/// the option table gives clamonacc. The table (`common/optparser.c`) is read
+/// at compile time rather than maintained a second time.
 fn unknown_config_directive(clamonacc_conf: &str) -> Option<(usize, &str)> {
     clamonacc_conf.lines().enumerate().find_map(|(line, text)| {
         let text = text.trim();
@@ -296,7 +298,7 @@ fn unknown_config_directive(clamonacc_conf: &str) -> Option<(usize, &str)> {
             return None;
         }
         let name = text.split_whitespace().next()?;
-        (!crate::options::CLAMONACC_KEYS.contains(&name)).then_some((line + 1, name))
+        (!crate::options::table_owns(name, "OPT_CLAMONACC")).then_some((line + 1, name))
     })
 }
 /// A clamd.conf directive put in clamonacc.conf gets a hint naming ClamdConfig;
