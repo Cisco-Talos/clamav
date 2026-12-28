@@ -267,6 +267,7 @@ void help(void)
     mprintf(LOGG_INFO, "    --suppress-ok-results -o             Skip printing OK files.\n");
     mprintf(LOGG_INFO, "    --bell                               Sound bell on virus detection.\n");
     mprintf(LOGG_INFO, "\n");
+    mprintf(LOGG_INFO, "    --sandbox[=yes(*)/no]                Give up access that is not needed to scan files (Linux).\n");
     mprintf(LOGG_INFO, "    --tempdir=DIRECTORY                  Create temporary files in DIRECTORY.\n");
     mprintf(LOGG_INFO, "    --leave-temps[=yes/no(*)]            Do not remove temporary files.\n");
     mprintf(LOGG_INFO, "    --force-to-disk[=yes/no(*)]          Create temporary files for nested file scans that would otherwise be in-memory only.\n");

@@ -45,6 +45,9 @@ Skip printing OK files
 \fB\-\-bell\fR
 Sound bell on virus detection.
 .TP
+\fB\-\-sandbox[=yes(*)/no]\fR
+Give up access that is not needed to scan files, to limit what a malicious file can do if it exploits a bug in a parser. Files can still be read, but clamscan can't run programs, open TCP connections, or write to files other than the temporary directory and the log file. With \-\-move, \-\-copy, or \-\-remove, writing to files is not restricted. This requires Linux 5.13 or newer. Some restrictions require a newer kernel.
+.TP
 \fB\-\-tempdir=DIRECTORY\fR
 Create temporary files in DIRECTORY. Directory must be writable for the '@CLAMAV_USER@' user or unprivileged user running clamscan.
 .TP

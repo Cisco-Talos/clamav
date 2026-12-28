@@ -86,6 +86,9 @@
 /* Have sys/fanotify.h */
 #cmakedefine HAVE_SYS_FANOTIFY_H 1
 
+/* Have linux/landlock.h */
+#cmakedefine HAVE_LINUX_LANDLOCK_H 1
+
 /* whether _XOPEN_SOURCE needs to be defined for fd passing to work */
 #cmakedefine FDPASS_NEED_XOPEN 1
 

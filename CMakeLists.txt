@@ -679,6 +679,7 @@ check_include_file("termios.h"          HAVE_TERMIOS_H)
 check_include_file("time.h"             HAVE_TIME_H)
 check_include_file("unistd.h"           HAVE_UNISTD_H)
 check_include_file("sys/fanotify.h"     HAVE_SYS_FANOTIFY_H)
+check_include_file("linux/landlock.h"   HAVE_LINUX_LANDLOCK_H)
 
 if(WIN32)
     set(HAVE_RESOLV_H 1)

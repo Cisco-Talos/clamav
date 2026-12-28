@@ -96,6 +96,13 @@ if(ENABLE_APP)
     endif()
     target_include_directories(check_clamd PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/libclamav ${CMAKE_BINARY_DIR})
     target_compile_definitions(check_clamd PUBLIC OBJDIR="${OBJDIR}" SRCDIR="${SRCDIR}")
+
+    if(C_LINUX)
+        add_executable(check_sandbox check_sandbox.c)
+        target_link_libraries(check_sandbox PRIVATE ClamAV::common)
+        target_include_directories(check_sandbox PRIVATE ${CMAKE_BINARY_DIR})
+        target_compile_definitions(check_sandbox PRIVATE HAVE_CONFIG_H=1)
+    endif()
 endif()
 
 #
@@ -427,6 +434,12 @@ if(ENABLE_APP)
     add_test(NAME clamsubmit COMMAND ${PythonTest_COMMAND};clamsubmit_test.py
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_property(TEST clamsubmit PROPERTY ENVIRONMENT ${ENVIRONMENT})
+
+    if(TARGET check_sandbox)
+        add_test(NAME sandbox COMMAND $<TARGET_FILE:check_sandbox>)
+        set_property(TEST sandbox PROPERTY ENVIRONMENT ${ENVIRONMENT})
+        set_property(TEST sandbox PROPERTY SKIP_RETURN_CODE 77)
+    endif()
 
     add_test(NAME clamscan COMMAND ${PythonTest_COMMAND};clamscan
         WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

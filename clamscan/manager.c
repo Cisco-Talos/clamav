@@ -63,6 +63,7 @@
 #include "actions.h"
 #include "output.h"
 #include "misc.h"
+#include "sandbox.h"
 
 #include "manager.h"
 #include "global.h"
@@ -1329,6 +1330,35 @@ static int scan_files(struct cl_engine *engine, const struct optstruct *opts, st
     return ret;
 }
 
+#ifndef _WIN32
+/**
+ * @brief Give up access that is not needed for the scan.
+ *
+ * @param engine The compiled engine.
+ * @param opts   The command line options.
+ */
+static void enter_sandbox(const struct cl_engine *engine, const struct optstruct *opts)
+{
+    const char *tmpdir;
+    unsigned int flags = 0;
+
+    tmpdir = cl_engine_get_str(engine, CL_ENGINE_TMPDIR, NULL);
+    if (NULL == tmpdir) {
+        tmpdir = cli_gettmpdir();
+    }
+
+    const char *writable[] = {tmpdir, optget(opts, "log")->strarg, "/dev/null"};
+
+    if (optget(opts, "move")->enabled || optget(opts, "copy")->enabled || optget(opts, "remove")->enabled) {
+        flags |= SANDBOX_WRITE_ANYWHERE;
+    }
+
+    if (sandbox_enter(writable, sizeof(writable) / sizeof(writable[0]), flags) < 0) {
+        logg(LOGG_WARNING, "Can't restrict the process: %s\n", strerror(errno));
+    }
+}
+#endif
+
 int scanmanager(const struct optstruct *opts)
 {
     int ret = 0;
@@ -1985,6 +2015,12 @@ int scanmanager(const struct optstruct *opts)
     procdev = (dev_t)0;
     if (CLAMSTAT("/proc", &sb) != -1 && !sb.st_size) {
         procdev = sb.st_dev;
+    }
+#endif
+
+#ifndef _WIN32
+    if (optget(opts, "sandbox")->enabled) {
+        enter_sandbox(engine, opts);
     }
 #endif
 

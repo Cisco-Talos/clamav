@@ -13,6 +13,16 @@ ClamAV 1.6.0 includes the following improvements and changes:
   the discontinued clamintel service. This removes the related libclamav stats
   callback API.
 
+- ClamD and ClamScan on Linux now give up access that is not needed to scan
+  files, to limit what a malicious file can do if it exploits a bug in a parser.
+  They can still read files, but they can't run programs, open TCP connections,
+  or write to files other than the temporary, log, PID, and socket files.
+  This uses Landlock, which requires Linux 5.13 or newer.
+  ClamD does not use it if `VirusEvent` is set. ClamScan can write to all files
+  if `--move`, `--copy`, or `--remove` is used.
+  The `clamd.conf` option to disable it is `Sandbox no`. The ClamScan
+  command-line option is `--sandbox=no`.
+
 ### Other improvements
 
 ### Bug fixes

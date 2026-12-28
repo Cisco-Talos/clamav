@@ -371,6 +371,8 @@ const struct clam_option __clam_options[] = {
 
     {"VirusEvent", NULL, 0, CLOPT_TYPE_STRING, NULL, -1, NULL, 0, OPT_CLAMD, "Execute a command when virus is found.\nUse the following environment variables to identify the file and virus names:\n- $CLAM_VIRUSEVENT_FILENAME\n- $CLAM_VIRUSEVENT_VIRUSNAME\nNote: The '%v' virus name and '%f' filename format characters have been\ndisabled and will no longer be replaced with the virus or file name, due to\ncommand injection security concerns. Use the environment variables listed\nabove instead.\nFor the same reason, you should NOT use the environment variables directly\nin the command, but should use them carefully from your executed script.", "/opt/send_virus_alert_sms.sh"},
 
+    {"Sandbox", "sandbox", 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 1, NULL, 0, OPT_CLAMD | OPT_CLAMSCAN, "Give up access that is not needed to scan files, to limit what a malicious file\ncan do if it exploits a bug in a parser. Files can still be read, but clamd can't\nrun programs, open TCP connections, or write to files outside of the directories\nof TemporaryDirectory, LogFile, PidFile, and LocalSocket.\nThis requires Linux 5.13 or newer. Some restrictions require a newer kernel.\nIt is not used if VirusEvent is set, because the command would be restricted too.\nRestart clamd if you replace one of the directories or mount a file system on it.", "yes"},
+
     {"ExitOnOOM", NULL, 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 0, NULL, 0, OPT_CLAMD, "Stop the daemon when libclamav reports an out of memory condition.", "yes"},
 
     {"AllowAllMatchScan", NULL, 0, CLOPT_TYPE_BOOL, MATCH_BOOL, 1, NULL, 0, OPT_CLAMD, "Permit use of the ALLMATCHSCAN command.", "yes"},
