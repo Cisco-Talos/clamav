@@ -182,6 +182,9 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
             ..PeAnalysisOptions::default()
         },
     );
+    let may_unpack = pe::may_unpack(&bytes, &analysis, |packer| {
+        pe_unpacker_enabled(dconf_pe, packer)
+    });
     drop(bytes);
     debug!(
         "Rust PE parser found {} sections, {} resource children, {} overlay children",
@@ -303,42 +306,43 @@ pub unsafe fn scan_pe(ctx: *mut cli_ctx) -> cl_error_t {
         }
     }
 
-    let Some(bytes) = full_fmap_bytes(&fmap, "unpack_pe") else {
-        return cl_error_t_CL_ERROR;
-    };
     let timed_out = Cell::new(false);
     let mut scan_result = cl_error_t_CL_SUCCESS;
-    pe::unpack(
-        &bytes,
-        &mut analysis,
-        &|size| check_unpack_limit(ctx, size, &timed_out),
-        |packer| pe_unpacker_enabled(dconf_pe, packer),
-        |child| {
-            if child.skip_reason
-                == Some(crate::format_parsers::executable::UPX_PACKHEADER_PROBE_LIMIT)
-            {
-                report_embedded_limits(ctx, std::iter::once(child.skip_reason));
-            }
-            if timed_out.get() {
-                scan_result = cl_error_t_CL_ETIMEOUT;
-                return false;
-            }
-            if let Some(bytes) = child.bytes.take() {
-                let previous_corrupted_input = unsafe { (*ctx).corrupted_input };
-                unsafe { (*ctx).corrupted_input = 2 };
-                scan_result = unsafe {
-                    scan_generated_bytes(
-                        ctx,
-                        &bytes,
-                        Some(&format!("{}-unpacked-{}.exe", child.packer, child.index)),
-                    )
-                };
-                unsafe { (*ctx).corrupted_input = previous_corrupted_input };
-            }
-            scan_result == cl_error_t_CL_SUCCESS
-        },
-    );
-    drop(bytes);
+    if may_unpack {
+        let Some(bytes) = full_fmap_bytes(&fmap, "unpack_pe") else {
+            return cl_error_t_CL_ERROR;
+        };
+        pe::unpack(
+            &bytes,
+            &mut analysis,
+            &|size| check_unpack_limit(ctx, size, &timed_out),
+            |packer| pe_unpacker_enabled(dconf_pe, packer),
+            |child| {
+                if child.skip_reason
+                    == Some(crate::format_parsers::executable::UPX_PACKHEADER_PROBE_LIMIT)
+                {
+                    report_embedded_limits(ctx, std::iter::once(child.skip_reason));
+                }
+                if timed_out.get() {
+                    scan_result = cl_error_t_CL_ETIMEOUT;
+                    return false;
+                }
+                if let Some(bytes) = child.bytes.take() {
+                    let previous_corrupted_input = unsafe { (*ctx).corrupted_input };
+                    unsafe { (*ctx).corrupted_input = 2 };
+                    scan_result = unsafe {
+                        scan_generated_bytes(
+                            ctx,
+                            &bytes,
+                            Some(&format!("{}-unpacked-{}.exe", child.packer, child.index)),
+                        )
+                    };
+                    unsafe { (*ctx).corrupted_input = previous_corrupted_input };
+                }
+                scan_result == cl_error_t_CL_SUCCESS
+            },
+        );
+    }
     if let Some(root) = unsafe { current_metadata_json(ctx) }
         && let Some(packer) = successful_pe_packer_name(&analysis)
         && let Some(pe_json) = root.object("PE")
@@ -401,28 +405,27 @@ pub unsafe fn populate_pe_target_info(ctx: *mut cli_ctx, exe_info: *mut c_void) 
     let Some(fmap) = (unsafe { current_fmap(ctx, "populate_pe_target_info") }) else {
         return cl_error_t_CL_ERROR;
     };
-    let Some(bytes) = full_fmap_bytes(&fmap, "populate_pe_target_info") else {
-        return cl_error_t_CL_ERROR;
+    let read_failed = Cell::new(false);
+    let read = |offset, size| match fmap.need_off(offset, size) {
+        Ok(range) => Some(range),
+        Err(error) => {
+            debug!("populate_pe_target_info: failed to read {size} bytes at {offset}: {error}");
+            read_failed.set(true);
+            None
+        }
     };
-    if !pe::has_dos_magic(&bytes) {
-        return cl_error_t_CL_EFORMAT;
+    let Some(analysis) = pe::analyze_target_info(fmap.len(), read) else {
+        return if read_failed.get() {
+            cl_error_t_CL_ERROR
+        } else {
+            cl_error_t_CL_EFORMAT
+        };
+    };
+    let version_offsets = pe_version_info_string_offsets(fmap.len(), &analysis, read);
+    if read_failed.get() {
+        return cl_error_t_CL_ERROR;
     }
-    let analysis = pe::analyze_with_options(
-        &bytes,
-        PeAnalysisOptions {
-            probe_embedded_children: false,
-            calculate_checksum: false,
-            section_hashes: pe::PeHashAlgorithmSet::default(),
-            import_table_hashes: pe::PeHashAlgorithmSet::default(),
-            calculate_imphash: false,
-            collect_imports: false,
-            remove_missing_sections: false,
-        },
-    );
-    if !analysis.is_pe {
-        return cl_error_t_CL_EFORMAT;
-    }
-    let Some(target) = pe_target_info_input(&bytes, &analysis) else {
+    let Some(target) = pe_target_info_input(fmap.len(), &analysis, version_offsets) else {
         return cl_error_t_CL_EFORMAT;
     };
     unsafe {
@@ -1618,9 +1621,13 @@ struct PeTargetInfoInput {
     version_offsets: Vec<u32>,
 }
 
-fn pe_target_info_input(bytes: &[u8], analysis: &pe::PeAnalysis) -> Option<PeTargetInfoInput> {
+fn pe_target_info_input(
+    file_len: usize,
+    analysis: &pe::PeAnalysis,
+    version_offsets: Vec<u32>,
+) -> Option<PeTargetInfoInput> {
     let ep = u32::try_from(analysis.entrypoint_offset?).ok()?;
-    let sections = pe_target_sections(analysis, bytes.len());
+    let sections = pe_target_sections(analysis, file_len);
     let mut dirs = [CliPeImageDataDir::default(); 16];
     for directory in &analysis.data_directories {
         if directory.index < dirs.len() {
@@ -1670,7 +1677,7 @@ fn pe_target_info_input(bytes: &[u8], analysis: &pe::PeAnalysis) -> Option<PeTar
             .and_then(|overlay| u32::try_from(overlay.size).ok())
             .unwrap_or_default(),
         dirs,
-        version_offsets: pe_version_info_string_offsets(bytes, analysis),
+        version_offsets,
     })
 }
 
@@ -2389,19 +2396,34 @@ fn pe_hash_for_type<'a>(
     }
 }
 
-fn pe_version_info_string_offsets(bytes: &[u8], analysis: &pe::PeAnalysis) -> Vec<u32> {
-    // The resource walk is bounded and each version structure has a 16-bit
-    // length. Keep every string key offset within those bounds for VI matching.
+fn pe_version_info_string_offsets<B: AsRef<[u8]>>(
+    file_len: usize,
+    analysis: &pe::PeAnalysis,
+    read: impl Fn(usize, usize) -> Option<B>,
+) -> Vec<u32> {
+    // A VS_VERSION_INFO record's own length is a u16. The resource can
+    // declare more bytes, but its tail cannot contribute VI match offsets.
     let mut offsets = Vec::new();
-    for resource in pe::version_info_resource_ranges(bytes, analysis) {
-        parse_version_info_resource(bytes, resource.start, resource.len(), &mut offsets);
+    for resource in pe::version_info_resource_ranges(file_len, analysis, &read) {
+        let Some(bytes) = read(resource.start, resource.len().min(usize::from(u16::MAX))) else {
+            continue;
+        };
+        let first = offsets.len();
+        parse_version_info_resource(bytes.as_ref(), &mut offsets);
+        offsets[first..].iter_mut().for_each(|offset| {
+            *offset = u32::try_from(resource.start)
+                .ok()
+                .and_then(|start| start.checked_add(*offset))
+                .unwrap_or_default()
+        });
     }
+    offsets.retain(|offset| *offset != 0);
     offsets
 }
 
-fn parse_version_info_resource(bytes: &[u8], start: usize, size: usize, offsets: &mut Vec<u32>) {
-    let end = start.saturating_add(size).min(bytes.len());
-    let cursor = start;
+fn parse_version_info_resource(bytes: &[u8], offsets: &mut Vec<u32>) {
+    let end = bytes.len();
+    let cursor = 0;
     if end.saturating_sub(cursor) <= 4 {
         return;
     }
@@ -2732,7 +2754,7 @@ mod tests {
         };
 
         let (_, hook_sections) = pe_clamav_services_input(&analysis, bytes.len()).unwrap();
-        let target = pe_target_info_input(&bytes, &analysis).unwrap();
+        let target = pe_target_info_input(bytes.len(), &analysis, Vec::new()).unwrap();
         for sections in [&hook_sections, &target.sections] {
             assert_eq!(sections[0].rsz, 0x8000);
             assert_eq!(sections[0].ursz, 0x7ff0);
@@ -2755,7 +2777,7 @@ mod tests {
             };
 
             let (hook, _) = pe_clamav_services_input(&analysis, 0).expect("PE hook");
-            let target = pe_target_info_input(&[], &analysis).expect("PE target info");
+            let target = pe_target_info_input(0, &analysis, Vec::new()).expect("PE target info");
             assert_eq!(hook.hdr_size, 0x1000);
             assert_eq!(target.hdr_size, 0x1000);
             assert_eq!(target.ep, 0);

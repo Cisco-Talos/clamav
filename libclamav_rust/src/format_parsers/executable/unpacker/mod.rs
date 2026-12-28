@@ -96,6 +96,57 @@ pub(super) fn pe_entrypoint_sample<'a>(bytes: &'a [u8], analysis: &PeAnalysis) -
     &bytes[range.start..range.start + range.len().min(MAX_PE_ENTRYPOINT_SAMPLE)]
 }
 
+/// Leave named candidates to their unpackers. For unnamed structural
+/// fallbacks, rule out only layouts the unpacker itself cannot accept.
+pub(super) fn may_unpack_pe(
+    bytes: &[u8],
+    analysis: &PeAnalysis,
+    enabled: impl Fn(&str) -> bool,
+) -> bool {
+    if analysis.packers.iter().any(|packer| enabled(packer.name))
+        || (analysis.upx_layout_candidate && enabled("upx"))
+    {
+        return true;
+    }
+    if analysis.is_64bit || analysis.sections.is_empty() {
+        return false;
+    }
+    let ep = pe_entrypoint_sample(bytes, analysis);
+    let count = analysis.sections.len();
+    OTHER_PE_PACKERS
+        .iter()
+        .filter(|name| enabled(name))
+        .any(|name| match *name {
+            "fsg" => fsg_layout_candidate(analysis, ep),
+            "mew" => count >= 2 && ep.len() >= 16 && ep.first() == Some(&0xe9),
+            "upack" => {
+                ep.len() >= 168
+                    && matches!(
+                        (count, ep.first()),
+                        (2, Some(0x60 | 0xbe)) | (3, Some(0xbe))
+                    )
+            }
+            "petite" => count >= 2 && ep.len() >= 200 && ep.first() == Some(&0xb8),
+            "pespin" => {
+                count >= 2
+                    && ep.get(4..14) == Some(&[0xe8, 0, 0, 0, 0, 0x8b, 0x1c, 0x24, 0x83, 0xc3])
+            }
+            "yc" => {
+                count >= 2
+                    && analysis.entrypoint_rva
+                        == analysis
+                            .sections
+                            .last()
+                            .map(|section| section.virtual_address.saturating_add(0x60))
+            }
+            "wwpack" => count >= 2 && ep.first() == Some(&0x53),
+            "aspack" => ep.len() >= 0x3bf && ep.first() == Some(&0x60),
+            // NsPack can jump to its actual stub.
+            "nspack" => matches!(ep.first(), Some(0x9c | 0xe9)),
+            _ => true,
+        })
+}
+
 pub(super) fn unpack_pe(
     bytes: &[u8],
     analysis: &PeAnalysis,
