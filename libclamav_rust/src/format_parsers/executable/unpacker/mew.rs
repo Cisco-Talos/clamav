@@ -13,8 +13,9 @@
 //!     -> reconstructed section set -> ClamAV-style PE rebuild
 //! ```
 //!
-//! Segment counts, temporary buffers, decoded bytes, and PE64 dispatch are
-//! bounded to match the legacy scanner behavior without unbounded allocation.
+//! The LZMA variant uses part of the packed section as scratch space before
+//! processing its length-framed raw streams. The rebuilt PE contains only the
+//! final image, excluding the scratch area.
 
 #[cfg(test)]
 use super::super::UNLIMITED_UNPACK;
@@ -29,6 +30,11 @@ use crate::format_parsers::executable::{
 
 const MAX_MEW_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MEW_SEGMENTS: usize = 64;
+const MEW_LZMA_WORKSPACE_BYTES: usize = 0x6e6c;
+const MEW_LZMA_RECORD_HEADER_BYTES: usize = 13;
+// Leave room for the range decoder and probability tables under the 64 MiB
+// decoder memory limit.
+const MEW_LZMA_MAX_DICTIONARY_BYTES: u32 = (64 * 1024 - 128) * 1024;
 
 pub(crate) type MewUnpacked = UnpackedArtifact;
 
@@ -120,6 +126,22 @@ pub(crate) fn unpack_pe(
     .and_then(|value| value.checked_sub(image_base))
     .ok_or("mew_entrypoint_invalid")?;
     let payload = if tbuff.get(0x7b) == Some(&0xe8) {
+        let displacement = read_u32_le(tbuff, 0x7c).ok_or("mew_lzma_call_missing")?;
+        let target = fileoffset.wrapping_add(0x80).wrapping_add(displacement);
+        if target
+            .checked_sub(packed.virtual_address)
+            .and_then(|offset| offset.checked_add(4))
+            .is_none_or(|end| end > ssize)
+        {
+            return Err("mew_lzma_call_out_of_bounds");
+        }
+        // The special-variant opcode is in the mapped unpacking routine,
+        // which the first-stage decoder can populate.
+        let marker = target
+            .checked_sub(empty.virtual_address)
+            .and_then(|offset| offset.checked_add(8))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or("mew_lzma_call_out_of_bounds")?;
         unmew11_lzma(
             &mut src,
             offdiff,
@@ -127,7 +149,7 @@ pub(crate) fn unpack_pe(
             dsize,
             image_base,
             empty.virtual_address,
-            tbuff,
+            marker,
         )?
     } else {
         unmew11_non_lzma(
@@ -266,15 +288,15 @@ fn unmew11_non_lzma(
     clippy::similar_names,
     reason = "local names mirror unpacker x86 register names"
 )]
-fn unmew11_lzma<'a>(
-    src: &'a mut [u8],
+fn unmew11_lzma(
+    src: &mut [u8],
     off: u32,
     ssize: u32,
     dsize: u32,
     base: u32,
     vadd: u32,
-    tbuff: &[u8],
-) -> Result<&'a [u8], &'static str> {
+    marker: usize,
+) -> Result<&[u8], &'static str> {
     let vma = base.checked_add(vadd).ok_or("mew_vma_overflow")?;
     let size_sum = ssize.checked_add(dsize).ok_or("mew_size_sum_overflow")?;
     let off = usize::try_from(off).map_err(|_| "mew_offset_overflow")?;
@@ -315,7 +337,7 @@ fn unmew11_lzma<'a>(
         {
             return Err("mew_segment_out_of_bounds");
         }
-        let (consumed, written) = unmew_into(src, lesi, loc_ss, ledi, loc_ds)?;
+        let (consumed, _) = unmew_into(src, lesi, loc_ss, ledi, loc_ds)?;
         let f1 = lesi
             .checked_add(consumed)
             .ok_or("mew_source_offset_overflow")?;
@@ -323,23 +345,13 @@ fn unmew11_lzma<'a>(
             return Err("mew_next_section_out_of_bounds");
         }
         let next_va = read_u32_le(src, f1).ok_or("mew_next_section_missing")?;
-        let f2 = ledi
-            .checked_add(written)
-            .ok_or("mew_destination_offset_overflow")?;
-        if f2 > dsize_usize {
-            return Err("mew_unpacked_payload_out_of_bounds");
-        }
         loc_ss = loc_ss
             .checked_sub(consumed.checked_add(4).ok_or("mew_source_size_underflow")?)
             .ok_or("mew_source_size_underflow")?;
         lesi = f1.checked_add(4).ok_or("mew_source_offset_overflow")?;
         if next_va == 0 {
-            let special = tbuff.get(0x83) == Some(&0x50);
-            let lzma_source = parse_mew_lzma_payload(src, lesi, dsize_usize, vma, special)?;
-            let decoded =
-                try_mew_lzma_standard(lzma_source, dsize_usize).ok_or("mew_lzma_decode_failed")?;
-            let copy_len = decoded.len().min(dsize_usize);
-            src[..copy_len].copy_from_slice(&decoded[..copy_len]);
+            let special = *src.get(marker).ok_or("mew_lzma_call_out_of_bounds")? == 0x50;
+            decode_mew_lzma_records(src, lesi, vma, special)?;
             return Ok(&src[..dsize_usize]);
         }
         let next = usize::try_from(
@@ -363,64 +375,106 @@ fn unmew11_lzma<'a>(
     Err("mew_segment_limit_exceeded")
 }
 
-fn parse_mew_lzma_payload(
-    src: &[u8],
+fn decode_mew_lzma_records(
+    src: &mut [u8],
     offset: usize,
-    dsize: usize,
     vma: u32,
     special: bool,
-) -> Result<&[u8], &'static str> {
+) -> Result<(), &'static str> {
     let mut cursor = offset;
-    if special {
-        cursor = cursor.checked_add(4).ok_or("mew_lzma_offset_overflow")?;
-    }
-    let prob_base = read_u32_le(src, cursor)
-        .and_then(|value| value.checked_sub(vma))
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or("mew_lzma_probability_base_invalid")?;
-    cursor = cursor.checked_add(4).ok_or("mew_lzma_offset_overflow")?;
-    if prob_base
-        .checked_add(0x6e6c)
-        .is_none_or(|end| end > dsize || end > src.len())
+    let fixup_size = if special {
+        let size = read_u32_le(src, cursor).ok_or("mew_lzma_fixup_size_missing")?;
+        cursor += 4;
+        Some(size as usize)
+    } else {
+        None
+    };
+    let workspace = read_u32_le(src, cursor)
+        .and_then(|address| address.checked_sub(vma))
+        .ok_or("mew_lzma_probability_base_invalid")? as usize;
+    if workspace
+        .checked_add(MEW_LZMA_WORKSPACE_BYTES)
+        .is_none_or(|end| end > src.len())
     {
         return Err("mew_lzma_probability_base_out_of_bounds");
     }
-    let output_size = read_u32_le(src, cursor).ok_or("mew_lzma_output_size_missing")?;
-    cursor = cursor.checked_add(4).ok_or("mew_lzma_offset_overflow")?;
-    let dest = read_u32_le(src, cursor)
-        .and_then(|value| value.checked_sub(vma))
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or("mew_lzma_destination_invalid")?;
-    cursor = cursor.checked_add(4).ok_or("mew_lzma_offset_overflow")?;
-    let compressed_size = usize::try_from(read_u32_le(src, cursor).ok_or("mew_lzma_size_missing")?)
-        .map_err(|_| "mew_lzma_size_overflow")?;
-    cursor = cursor.checked_add(5).ok_or("mew_lzma_offset_overflow")?;
-    if output_size == 0 || dest >= dsize {
-        return Err("mew_lzma_destination_out_of_bounds");
+    cursor += 4;
+
+    // Bound aggregate decode work even if records target overlapping ranges.
+    let mut output_budget = src.len();
+    for _ in 0..MAX_MEW_SEGMENTS {
+        let output_size = read_u32_le(src, cursor).ok_or("mew_lzma_output_size_missing")? as usize;
+        if output_size == 0 {
+            return if special || output_budget == src.len() {
+                Err("mew_lzma_empty_output")
+            } else {
+                Ok(())
+            };
+        }
+        let header = src
+            .get(cursor..)
+            .and_then(|remaining| remaining.get(..MEW_LZMA_RECORD_HEADER_BYTES))
+            .ok_or("mew_lzma_record_truncated")?;
+        let destination = read_u32_le(header, 4)
+            .and_then(|address| address.checked_sub(vma))
+            .ok_or("mew_lzma_destination_invalid")? as usize;
+        let output_end = destination
+            .checked_add(output_size)
+            .filter(|&end| end <= src.len())
+            .ok_or("mew_lzma_destination_out_of_bounds")?;
+        let compressed_size = read_u32_le(header, 8).ok_or("mew_lzma_size_missing")? as usize;
+        cursor += MEW_LZMA_RECORD_HEADER_BYTES;
+        let source_end = cursor
+            .checked_add(compressed_size)
+            .filter(|&end| end <= src.len())
+            .ok_or("mew_lzma_source_out_of_bounds")?;
+        output_budget = output_budget
+            .checked_sub(output_size)
+            .ok_or("mew_lzma_output_limit_exceeded")?;
+
+        // MEW supplies lc=4, lp=0 and pb=2 in its stub. The record starts
+        // directly at the range coder, with no LZMA properties header.
+        let dictionary_size = u32::try_from(output_size)
+            .unwrap_or(u32::MAX)
+            .clamp(lzma_rust2::DICT_SIZE_MIN, MEW_LZMA_MAX_DICTIONARY_BYTES);
+        let decoded = super::decode_lzma_exact(
+            &src[cursor..source_end],
+            output_size,
+            4,
+            0,
+            2,
+            dictionary_size,
+        )
+        .ok_or("mew_lzma_decode_failed")?;
+        src[destination..output_end].copy_from_slice(&decoded);
+
+        if let Some(size) = fixup_size {
+            if let Some(bytes) = src.get_mut(destination..destination.saturating_add(size)) {
+                restore_mew_call_offsets(bytes);
+            }
+            return Ok(());
+        }
+        cursor = source_end;
     }
-    src.get(
-        cursor
-            ..cursor
-                .checked_add(compressed_size)
-                .ok_or("mew_lzma_source_overflow")?,
-    )
-    .ok_or("mew_lzma_source_out_of_bounds")
+    if read_u32_le(src, cursor) == Some(0) {
+        return Ok(());
+    }
+    Err("mew_lzma_record_limit_exceeded")
 }
 
-fn try_mew_lzma_standard(source: &[u8], output_size: usize) -> Option<Vec<u8>> {
-    if source.len() < 6 || output_size == 0 {
-        return None;
+fn restore_mew_call_offsets(bytes: &mut [u8]) {
+    let mut offset = 0;
+    while offset < bytes.len().saturating_sub(5) {
+        if matches!(bytes[offset], 0xe8 | 0xe9) {
+            let operand = &mut bytes[offset + 1..offset + 5];
+            let address = u32::from_be_bytes([operand[0], operand[1], operand[2], operand[3]]);
+            let next = u32::try_from(offset + 1).unwrap_or(u32::MAX);
+            operand.copy_from_slice(&address.wrapping_sub(next).to_le_bytes());
+            offset += 5;
+        } else {
+            offset += 1;
+        }
     }
-    let props = *source.first()?;
-    let lc = u32::from(props % 9);
-    let remainder = u32::from(props / 9);
-    let lp = remainder % 5;
-    let pb = remainder / 5;
-    if lc >= 9 || lp >= 5 || pb >= 5 {
-        return None;
-    }
-    let dict_size = read_u32_le(source, 1)?.max(lzma_rust2::DICT_SIZE_MIN);
-    super::decode_lzma_exact(&source[5..], output_size, lc, lp, pb, dict_size)
 }
 
 fn unmew_into(
@@ -668,6 +722,72 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Raw LZMA1 with lc=4, lp=0, pb=2, followed by its end marker.
+    const RECORD_DATA: &[u8] = b"\xe8\x00\x00\x00\x19Harmless MEW record. ";
+    const RAW_RECORD: &[u8] = &[
+        0x00, 0x74, 0x00, 0x30, 0x03, 0x24, 0x83, 0x09, 0xc8, 0xe1, 0x44, 0xd6, 0x2b, 0x47, 0xf5,
+        0x65, 0x1b, 0x3f, 0xc2, 0xcb, 0x58, 0xda, 0xc7, 0x35, 0xf5, 0x54, 0x28, 0x92, 0xde, 0xbf,
+        0xc2, 0xff, 0xff, 0x7a, 0xdc, 0x00, 0x00,
+    ];
+    const TEST_VMA: u32 = 0x0040_1000;
+
+    fn append_record(table: &mut Vec<u8>, destination: u32) {
+        table.extend_from_slice(&u32::try_from(RECORD_DATA.len()).unwrap().to_le_bytes());
+        table.extend_from_slice(&(TEST_VMA + destination).to_le_bytes());
+        table.extend_from_slice(&u32::try_from(RAW_RECORD.len()).unwrap().to_le_bytes());
+        table.push(0);
+        table.extend_from_slice(RAW_RECORD);
+    }
+
+    #[test]
+    fn lzma_records_write_to_declared_offsets_and_stop_at_terminator() {
+        let mut buffer = vec![0_u8; 0x8000];
+        let mut table = (TEST_VMA + 0x1000).to_le_bytes().to_vec();
+        append_record(&mut table, 32);
+        append_record(&mut table, 96);
+        table.extend_from_slice(&0_u32.to_le_bytes());
+        buffer[0x100..0x100 + table.len()].copy_from_slice(&table);
+        decode_mew_lzma_records(&mut buffer, 0x100, TEST_VMA, false).unwrap();
+        assert_eq!(&buffer[..32], &[0; 32]);
+        assert_eq!(&buffer[32..32 + RECORD_DATA.len()], RECORD_DATA);
+        assert_eq!(&buffer[96..96 + RECORD_DATA.len()], RECORD_DATA);
+    }
+
+    #[test]
+    fn lzma_special_record_restores_relative_calls() {
+        let mut buffer = vec![0_u8; 0x8000];
+        let mut table = u32::try_from(RECORD_DATA.len())
+            .unwrap()
+            .to_le_bytes()
+            .to_vec();
+        table.extend_from_slice(&(TEST_VMA + 0x1000).to_le_bytes());
+        append_record(&mut table, 32);
+        buffer[0x100..0x100 + table.len()].copy_from_slice(&table);
+        decode_mew_lzma_records(&mut buffer, 0x100, TEST_VMA, true).unwrap();
+        assert_eq!(&buffer[32..37], &[0xe8, 24, 0, 0, 0]);
+        assert_eq!(&buffer[37..32 + RECORD_DATA.len()], &RECORD_DATA[5..]);
+    }
+
+    #[test]
+    fn lzma_rejects_a_record_that_runs_past_the_working_buffer() {
+        let mut buffer = vec![0_u8; 0x8000];
+        let mut table = (TEST_VMA + 0x1000).to_le_bytes().to_vec();
+        append_record(&mut table, 0x7ff0);
+        buffer[0x100..0x100 + table.len()].copy_from_slice(&table);
+        assert_eq!(
+            decode_mew_lzma_records(&mut buffer, 0x100, TEST_VMA, false),
+            Err("mew_lzma_destination_out_of_bounds"),
+        );
+        table.truncate(4);
+        append_record(&mut table, 32);
+        let truncated = buffer.len() - 22;
+        buffer[truncated..].copy_from_slice(&table[..22]);
+        assert_eq!(
+            decode_mew_lzma_records(&mut buffer, truncated, TEST_VMA, false),
+            Err("mew_lzma_source_out_of_bounds"),
+        );
+    }
 
     #[test]
     fn zero_literal_cannot_write_past_the_declared_output() {
