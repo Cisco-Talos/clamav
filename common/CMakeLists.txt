@@ -22,6 +22,7 @@ target_sources( common
         misc.c
         optparser.c
         output.c
+        sandbox.c
         tar.c
     PUBLIC
         cert_util.h
@@ -33,6 +34,7 @@ target_sources( common
         misc.h
         optparser.h
         output.h
+        sandbox.h
         tar.h )
 
 target_include_directories( common

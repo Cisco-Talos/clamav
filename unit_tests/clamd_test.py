@@ -667,6 +667,41 @@ class TC(testcase.TestCase):
         self.run_clamdscan('{}'.format(TC.path_build / 'unit_tests' / 'input' / 'clamav_hdb_scanfiles' / 'clam.exe_and_mail.tar.gz'),
             expected_ec=1, expected_out=['Heuristics.Phishing.Email.SpoofedDomain'])
 
+    @unittest.skipIf(operating_system != 'linux', 'The sandbox is only supported on Linux.')
+    def test_clamd_07a_sandbox(self):
+        '''
+        Test that clamd uses the sandbox by default, but not if it is disabled or if VirusEvent is set
+        '''
+        self.step_name('Testing clamd w/ Sandbox')
+
+        log_file = TC.path_tmp / 'clamd-sandbox.log'
+        testfile = TC.path_build / 'unit_tests' / 'input' / 'clamav_hdb_scanfiles' / 'clam.exe'
+
+        sandbox_config = TC.path_tmp / 'clamd-sandbox.conf'
+        config_text = TC.clamd_config.read_text() + 'LogFile {}\n'.format(log_file)
+
+        # One of these is expected, because the kernel might not support the sandbox.
+        started = ('Sandbox: Enabled.', 'Sandbox: Not supported on this system.')
+
+        for extra_config, is_expected in (
+            ('', lambda log: any(message in log for message in started)),
+            ('Sandbox no\n', lambda log: 'Sandbox:' not in log),
+            ('VirusEvent /bin/true\n', lambda log: 'Sandbox: Not used because VirusEvent is set.' in log),
+        ):
+            sandbox_config.write_text(config_text + extra_config)
+            log_file.write_text('')
+
+            self.start_clamd(use_valgrind=False, clamd_config=sandbox_config)
+            self.run_clamdscan_file_only('{}'.format(testfile), expected_ec=1)
+
+            self.proc.terminate()
+            self.proc.wait(timeout=120)
+            self.proc = None
+
+            log = log_file.read_text()
+            assert is_expected(log), 'Unexpected log with "{}":\n{}'.format(extra_config.strip(), log)
+            assert "Can't unlink" not in log, 'clamd could not remove its files:\n{}'.format(log)
+
     @unittest.skipIf(operating_system == 'windows', 'This test uses a shell script to test virus-action. TODO: add Windows support to this test.')
     def test_clamd_08_VirusEvent(self):
         '''

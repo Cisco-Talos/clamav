@@ -67,6 +67,7 @@
 #include "output.h"
 #include "optparser.h"
 #include "misc.h"
+#include "sandbox.h"
 
 #include "server.h"
 #include "tcpserver.h"
@@ -140,6 +141,84 @@ static void free_engine(void)
         gengine = NULL;
     }
 }
+
+#ifndef _WIN32
+/**
+ * @brief Get the directory of the file in a config option.
+ *
+ * @param name     The name of the option.
+ * @return char*   The directory, which the caller must free. NULL if the option isn't set, or if out of memory.
+ */
+static char *option_directory(const char *name)
+{
+    const struct optstruct *opt = optget(opts, name);
+    char *directory;
+    char *slash;
+
+    if (!opt->enabled || NULL == opt->strarg) {
+        return NULL;
+    }
+
+    directory = strdup(opt->strarg);
+    if (NULL != directory) {
+        slash = strrchr(directory, '/');
+        if (NULL == slash) {
+            strcpy(directory, ".");
+        } else if (slash == directory) {
+            slash[1] = '\0';
+        } else {
+            slash[0] = '\0';
+        }
+    }
+
+    return directory;
+}
+
+static void enter_sandbox(const struct cl_engine *engine)
+{
+    /* The log file can be rotated. The other two files are removed on exit. */
+    char *log_directory    = NULL;
+    char *pid_directory    = NULL;
+    char *socket_directory = NULL;
+    const char *tmpdir;
+    unsigned int flags = 0;
+
+    if (optget(opts, "VirusEvent")->enabled) {
+        logg(LOGG_INFO_NF, "Sandbox: Not used because VirusEvent is set.\n");
+        return;
+    }
+
+    tmpdir = cl_engine_get_str(engine, CL_ENGINE_TMPDIR, NULL);
+    if (NULL == tmpdir) {
+        tmpdir = cli_gettmpdir();
+    }
+    log_directory    = option_directory("LogFile");
+    pid_directory    = option_directory("PidFile");
+    socket_directory = option_directory("LocalSocket");
+
+    const char *writable[] = {tmpdir, log_directory, pid_directory, socket_directory, "/dev/null"};
+
+    if (optget(opts, "PreludeEnable")->enabled) {
+        flags |= SANDBOX_CONNECT_TCP;
+    }
+
+    switch (sandbox_enter(writable, sizeof(writable) / sizeof(writable[0]), flags)) {
+        case 1:
+            logg(LOGG_INFO_NF, "Sandbox: Enabled.\n");
+            break;
+        case 0:
+            logg(LOGG_INFO_NF, "Sandbox: Not supported on this system.\n");
+            break;
+        default:
+            logg(LOGG_WARNING, "Sandbox: Can't restrict the process: %s\n", strerror(errno));
+            break;
+    }
+
+    free(log_directory);
+    free(pid_directory);
+    free(socket_directory);
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -895,6 +974,13 @@ int main(int argc, char **argv)
             ret = 1;
             break;
         }
+
+#ifndef _WIN32
+        /* Do this before recvloop() creates threads, because they inherit the restrictions. */
+        if (optget(opts, "Sandbox")->enabled) {
+            enter_sandbox(engine);
+        }
+#endif
 
         ret = recvloop(lsockets, nlsockets, engine, dboptions, opts);
 
