@@ -44,7 +44,7 @@
  * This uses Landlock and does nothing on other systems than Linux. Older
  * kernels support only a part of the restrictions. The remaining ones are used.
  *
- * @param writable       Files, and directories with everything in them, that may still be changed. NULL entries are ignored.
+ * @param writable       Files, and directories with everything in them, that may still be changed. NULL and the root directory are ignored.
  * @param writable_count The number of entries in writable.
  * @param flags          SANDBOX_* flags for access that is still needed.
  * @return int           1 on success, 0 if the system doesn't support this, -1 on error, with errno set.

@@ -306,6 +306,7 @@ Default: disabled
 .TP
 \fBSandbox BOOL\fR
 Give up access that is not needed to scan files, to limit what a malicious file can do if it exploits a bug in a parser. Files can still be read, but clamd can't run programs, open TCP connections, or write to files outside of the directories of TemporaryDirectory, LogFile, PidFile, and LocalSocket.
+Don't use the root directory for these files: clamd can't write there.
 This requires Linux 5.13 or newer. Some restrictions require a newer kernel: 6.2 to protect existing files from being truncated, 6.7 for TCP connections, and 6.12 for signals.
 It is not used if VirusEvent is set, because the command would be restricted too.
 Restart clamd if you replace one of the directories or mount a file system on it.

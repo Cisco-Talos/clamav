@@ -33,6 +33,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -101,6 +102,15 @@ static int allow_path(int ruleset, const char *path, uint64_t access)
     return ret;
 }
 
+static bool is_root_directory(const char *path)
+{
+    struct stat root;
+    struct stat sb;
+
+    return 0 == stat("/", &root) && 0 == stat(path, &sb) &&
+           root.st_dev == sb.st_dev && root.st_ino == sb.st_ino;
+}
+
 int sandbox_enter(const char *const *writable, size_t writable_count, unsigned int flags)
 {
     struct ruleset_attr attr;
@@ -151,8 +161,9 @@ int sandbox_enter(const char *const *writable, size_t writable_count, unsigned i
         }
     } else {
         for (i = 0; i < writable_count; i++) {
-            /* A path that doesn't exist needs no rule. */
-            if (NULL != writable[i] &&
+            /* A path that doesn't exist needs no rule. A rule for the root
+             * directory would allow to write everywhere. */
+            if (NULL != writable[i] && !is_root_directory(writable[i]) &&
                 allow_path(ruleset, writable[i], WRITE_ACCESS & attr.handled_access_fs) < 0 &&
                 ENOENT != errno) {
                 goto done;

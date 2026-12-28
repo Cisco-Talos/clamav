@@ -122,7 +122,7 @@ static bool can_connect(void)
 /* Run the checks in a child, because the restrictions can't be removed. */
 static void check_sandbox(const char *name, int abi, unsigned int flags)
 {
-    const char *const writable[] = {writable_dir, NULL, "/dev/null", "/nonexistent/directory"};
+    const char *const writable[] = {writable_dir, NULL, "/", "/dev/null", "/nonexistent/directory"};
     const bool anywhere          = 0 != (flags & SANDBOX_WRITE_ANYWHERE);
     const int expected           = (abi < 1 || (anywhere && abi < 2)) ? 0 : 1;
     const bool open_access       = !expected;
