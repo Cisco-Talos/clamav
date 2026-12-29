@@ -125,7 +125,7 @@ pub(crate) fn unpack_pe(
     )
     .and_then(|value| value.checked_sub(image_base))
     .ok_or("mew_entrypoint_invalid")?;
-    let payload = if tbuff.get(0x7b) == Some(&0xe8) {
+    let sections = if tbuff.get(0x7b) == Some(&0xe8) {
         let displacement = read_u32_le(tbuff, 0x7c).ok_or("mew_lzma_call_missing")?;
         let target = fileoffset.wrapping_add(0x80).wrapping_add(displacement);
         if target
@@ -150,7 +150,13 @@ pub(crate) fn unpack_pe(
             image_base,
             empty.virtual_address,
             marker,
-        )?
+        )?;
+        vec![RebuildSection {
+            source_offset: 0,
+            rva: empty.virtual_address,
+            virtual_size: dsize,
+            raw_size: dsize,
+        }]
     } else {
         unmew11_non_lzma(
             &mut src,
@@ -162,13 +168,8 @@ pub(crate) fn unpack_pe(
         )?
     };
     let bytes = rebuild::rebuild_pe_from_sections(
-        payload,
-        &[RebuildSection {
-            source_offset: 0,
-            rva: empty.virtual_address,
-            virtual_size: dsize,
-            raw_size: u32::try_from(payload.len()).map_err(|_| "mew_payload_size_overflow")?,
-        }],
+        &src[..dsize_usize],
+        &sections,
         RebuildOptions {
             section_alignment_override: Some(0x1000),
             ..RebuildOptions::legacy_pe32(image_base, old_ep)
@@ -201,7 +202,7 @@ fn unmew11_non_lzma(
     dsize: u32,
     base: u32,
     vadd: u32,
-) -> Result<&[u8], &'static str> {
+) -> Result<Vec<RebuildSection>, &'static str> {
     let vma = base.checked_add(vadd).ok_or("mew_vma_overflow")?;
     let size_sum = ssize.checked_add(dsize).ok_or("mew_size_sum_overflow")?;
     let off = usize::try_from(off).map_err(|_| "mew_offset_overflow")?;
@@ -236,6 +237,8 @@ fn unmew11_non_lzma(
         .and_then(|value| value.checked_sub(off))
         .ok_or("mew_source_size_underflow")?;
 
+    let mut sections = Vec::new();
+    let mut section_start = 0u32;
     for _ in 0..MAX_MEW_SEGMENTS {
         if lesi.checked_add(loc_ss).is_none_or(|end| end > src.len())
             || ledi.checked_add(loc_ds).is_none_or(|end| end > src.len())
@@ -253,15 +256,31 @@ fn unmew11_non_lzma(
         let f2 = ledi
             .checked_add(written)
             .ok_or("mew_destination_offset_overflow")?;
-        if f2 > dsize_usize {
-            return Err("mew_unpacked_payload_out_of_bounds");
-        }
+        // The base MEW format reconstructs a section at each page-aligned
+        // stream end. The destination buffer already contains the padding.
+        let section_end = f2
+            .checked_add(0xfff)
+            .and_then(|end| u32::try_from(end & !0xfff).ok())
+            .filter(|&end| end <= dsize)
+            .ok_or("mew_unpacked_payload_out_of_bounds")?;
+        let section_size = section_end
+            .checked_sub(section_start)
+            .ok_or("mew_section_boundaries_not_ordered")?;
+        sections.push(RebuildSection {
+            source_offset: section_start,
+            rva: vadd
+                .checked_add(section_start)
+                .ok_or("mew_section_rva_overflow")?,
+            virtual_size: section_size,
+            raw_size: section_size,
+        });
+        section_start = section_end;
         loc_ss = loc_ss
             .checked_sub(consumed.checked_add(4).ok_or("mew_source_size_underflow")?)
             .ok_or("mew_source_size_underflow")?;
         lesi = f1.checked_add(4).ok_or("mew_source_offset_overflow")?;
         if next_va == 0 {
-            return Ok(&src[..dsize_usize]);
+            return Ok(sections);
         }
         let next = usize::try_from(
             next_va
@@ -296,7 +315,7 @@ fn unmew11_lzma(
     base: u32,
     vadd: u32,
     marker: usize,
-) -> Result<&[u8], &'static str> {
+) -> Result<(), &'static str> {
     let vma = base.checked_add(vadd).ok_or("mew_vma_overflow")?;
     let size_sum = ssize.checked_add(dsize).ok_or("mew_size_sum_overflow")?;
     let off = usize::try_from(off).map_err(|_| "mew_offset_overflow")?;
@@ -352,7 +371,7 @@ fn unmew11_lzma(
         if next_va == 0 {
             let special = *src.get(marker).ok_or("mew_lzma_call_out_of_bounds")? == 0x50;
             decode_mew_lzma_records(src, lesi, vma, special)?;
-            return Ok(&src[..dsize_usize]);
+            return Ok(());
         }
         let next = usize::try_from(
             next_va
@@ -797,6 +816,39 @@ mod tests {
             Err("mew_output_out_of_bounds")
         );
         assert_eq!(&image[4..], b"AX");
+    }
+
+    #[test]
+    fn non_lzma_mew_keeps_the_page_aligned_boundary_of_each_stream() {
+        let mut image = vec![0; 0x3000];
+        let base = 0x0040_0000u32;
+        let vadd = 0x1000;
+        image[0x2004..0x2008].copy_from_slice(&(base + vadd).to_le_bytes());
+        image[0x2008..0x200c].copy_from_slice(&(base + vadd).to_le_bytes());
+        image[0x200c..0x200f].copy_from_slice(b"A\xc0\0");
+        image[0x200f..0x2013].copy_from_slice(&(base + vadd + 0x1000).to_le_bytes());
+        image[0x2013..0x2016].copy_from_slice(b"B\xc0\0");
+
+        let sections = unmew11_non_lzma(&mut image, 0, 0x1000, 0x2000, base, vadd).unwrap();
+        assert_eq!(
+            sections,
+            [
+                RebuildSection {
+                    source_offset: 0,
+                    rva: 0x1000,
+                    virtual_size: 0x1000,
+                    raw_size: 0x1000
+                },
+                RebuildSection {
+                    source_offset: 0x1000,
+                    rva: 0x2000,
+                    virtual_size: 0x1000,
+                    raw_size: 0x1000
+                },
+            ]
+        );
+        assert_eq!(image[0], b'A');
+        assert_eq!(image[0x1000], b'B');
     }
 
     #[test]
