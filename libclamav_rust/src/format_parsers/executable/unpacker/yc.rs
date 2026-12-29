@@ -210,8 +210,29 @@ fn yc_decrypt(
     let section_decryptor = ycsect
         .checked_add(section_decryptor_delta)
         .ok_or("yc_offset_overflow")?;
+    let pe = read_u32_le(fbuf, 0x3c)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or("yc_pe_offset_missing")?;
+    let section_table = pe
+        .checked_add(20)
+        .and_then(|offset| read_u16_le(fbuf, offset))
+        .and_then(|size| pe.checked_add(24)?.checked_add(usize::from(size)))
+        .ok_or("yc_section_table_invalid")?;
     for section in &sections[..last_index] {
-        if section.raw_offset == 0 || section.raw_size == 0 || should_skip_section(&section.name) {
+        if section.raw_offset == 0 || section.raw_size == 0 {
+            continue;
+        }
+        let name_offset = section
+            .index
+            .checked_sub(1)
+            .and_then(|index| index.checked_mul(40))
+            .and_then(|relative| section_table.checked_add(relative))
+            .ok_or("yc_section_name_out_of_bounds")?;
+        let name = name_offset
+            .checked_add(4)
+            .and_then(|end| fbuf.get(name_offset..end))
+            .ok_or("yc_section_name_out_of_bounds")?;
+        if should_skip_section(name) {
             continue;
         }
         let code = usize::try_from(section.raw_offset).map_err(|_| "yc_section_offset_overflow")?;
@@ -222,9 +243,6 @@ fn yc_decrypt(
         yc_poly_emulator(fbuf, section_decryptor, code, raw_size, max_emu)?;
     }
 
-    let pe = read_u32_le(fbuf, 0x3c)
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or("yc_pe_offset_missing")?;
     write_u16(
         fbuf,
         pe + 6,
@@ -368,18 +386,13 @@ fn yc_poly_emulator(
     Ok(())
 }
 
-fn should_skip_section(name: &str) -> bool {
-    const SKIPPED_SECTION_NAMES: &[&str] = &[
-        "rsrc", ".rsr", "relo", ".rel", ".eda", ".rda", ".ida", ".tls",
-    ];
-
-    SKIPPED_SECTION_NAMES
-        .iter()
-        .any(|skip| name.eq_ignore_ascii_case(skip))
-        || name
-            .as_bytes()
-            .get(..2)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"yc"))
+fn should_skip_section(name: &[u8]) -> bool {
+    // The original loader uses the first four on-disk bytes, without
+    // normalizing case or trimming whitespace.
+    matches!(
+        name.get(..4),
+        Some(b"rsrc" | b".rsr" | b"relo" | b".rel" | b".eda" | b".rda" | b".ida" | b".tls")
+    ) || name.starts_with(b"yC")
 }
 
 fn section_offset_with_delta(section: &PeSection, delta: i16) -> Result<usize, &'static str> {
@@ -453,10 +466,15 @@ mod tests {
     }
 
     #[test]
-    fn skip_section_match_is_ascii_case_insensitive_without_allocation() {
-        assert!(should_skip_section(".TLS"));
-        assert!(should_skip_section("Yc0"));
-        assert!(!should_skip_section(".text"));
+    fn skip_section_uses_the_legacy_raw_name_prefixes() {
+        for name in [
+            ".rsrc", "rsrc.ext", ".reloc", "reloc", ".edata", ".rdata", ".idata", ".tls", "yC01",
+        ] {
+            assert!(should_skip_section(name.as_bytes()), "{name}");
+        }
+        for name in [".text", ".RSRC", " .rsrc", "Yc01"] {
+            assert!(!should_skip_section(name.as_bytes()), "{name}");
+        }
     }
 
     #[test]
