@@ -472,7 +472,7 @@ pub(crate) fn analyze_with_options(bytes: &[u8], options: PeAnalysisOptions) -> 
 /// Header and section facts needed for executable-relative signature matching.
 pub(crate) fn analyze_target_info<B: AsRef<[u8]>>(
     file_len: usize,
-    read: impl Fn(usize, usize) -> Option<B>,
+    mut read: impl FnMut(usize, usize) -> Option<B>,
 ) -> Option<PeAnalysis> {
     if file_len < DOS_HEADER_SIZE {
         return None;
@@ -597,48 +597,35 @@ pub(crate) fn broken_headers(analysis: &PeAnalysis) -> bool {
     false
 }
 
-/// Check the PE identity with two reads, independent of the candidate's size
-/// and the location of its COFF header. Section damage is left to the parser.
+/// Check a raw embedded candidate before reserving a nested scan. Read only
+/// the DOS, NT and bounded section headers, even when the candidate is large.
 pub(crate) fn probe_header<B: AsRef<[u8]>, E>(
     len: usize,
     mut read: impl FnMut(usize, usize) -> Result<B, E>,
 ) -> Result<bool, E> {
-    if len < DOS_HEADER_SIZE {
-        return Ok(false);
-    }
-    let pe_offset = {
-        let dos = read(0, DOS_HEADER_SIZE)?;
-        let dos = dos.as_ref();
-        if !has_dos_magic(dos) {
-            return Ok(false);
+    let mut read_error = None;
+    let analysis = analyze_target_info(len, |offset, size| match read(offset, size) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            read_error = Some(error);
+            None
         }
-        let Some(offset) = read_u32_le(dos, 0x3c).and_then(|offset| usize::try_from(offset).ok())
-        else {
-            return Ok(false);
-        };
-        offset
-    };
-    let header_size = PE_COFF_HEADER_SIZE + 2;
-    let Some(remaining) = len
-        .checked_sub(pe_offset)
-        .filter(|&size| size >= header_size)
-    else {
-        return Ok(false);
-    };
-    let header = read(pe_offset, header_size)?;
-    let header = header.as_ref();
-    if header.get(..PE_SIGNATURE.len()) != Some(PE_SIGNATURE) {
-        return Ok(false);
+    });
+    if let Some(error) = read_error {
+        return Err(error);
     }
-    let Some(optional_size) = read_u16_le(header, 20).map(usize::from) else {
-        return Ok(false);
-    };
-    let Some(minimum_size) =
-        read_u16_le(header, PE_COFF_HEADER_SIZE).and_then(minimum_optional_header_size)
-    else {
-        return Ok(false);
-    };
-    Ok((minimum_size..=remaining - PE_COFF_HEADER_SIZE).contains(&optional_size))
+    Ok(analysis.is_some_and(|analysis| {
+        !analysis.sections.is_empty()
+            && analysis.entrypoint_offset.is_some()
+            && !analysis.parse_errors.iter().any(|error| {
+                matches!(
+                    error.as_str(),
+                    "section_count_exceeded"
+                        | "section_table_truncated"
+                        | "section_record_truncated"
+                )
+            })
+    }))
 }
 
 fn minimum_optional_header_size(magic: u16) -> Option<usize> {
@@ -1115,19 +1102,18 @@ fn parse_imports(
         return;
     };
     let mut rvas = PeRvaMapper::new(&analysis.sections, analysis.rva_header_size(), bytes.len());
-    let Some(backing) = rvas.file_range(directory.rva) else {
+    let Some(directory_range) = rvas.contiguous_prefix(directory.rva, directory.size as usize)
+    else {
         push_error(&mut analysis.parse_errors, "import_directory_unmapped");
         return;
     };
-    let descriptor_size = 20;
-    let mut descriptor_offset = backing.start;
-    let Some(directory_end) = descriptor_offset
-        .checked_add(directory.size as usize)
-        .filter(|end| *end <= backing.end)
-    else {
+    if directory_range.len() != directory.size as usize {
         push_error(&mut analysis.parse_errors, "import_directory_truncated");
         return;
-    };
+    }
+    let descriptor_size = 20;
+    let mut descriptor_offset = directory_range.start;
+    let directory_end = directory_range.end;
     let mut descriptor_count = 0usize;
     let mut remaining_thunks = MAX_IMPORT_THUNKS;
     let mut legacy_hash_active = true;
@@ -1154,9 +1140,10 @@ fn parse_imports(
         }
         let dll = read_rva_c_string_cached(bytes, name_rva, &mut rvas);
         let thunk_width = if is_64bit { 8 } else { 4 };
+        let max_thunk_bytes = (remaining_thunks + 1) * thunk_width;
         let mut map_thunk = |rva| {
             (rva != 0)
-                .then(|| rvas.file_range(rva))
+                .then(|| rvas.contiguous_prefix(rva, max_thunk_bytes))
                 .flatten()
                 .filter(|range| range.start != 0 && range.len() >= thunk_width)
         };
@@ -1182,7 +1169,7 @@ fn parse_imports(
                 hasher.add_legacy_import(dll, library, import);
             }
         };
-        let (imports, imports_omitted, work_exhausted) = parse_import_thunks(
+        let (imports, imports_omitted, thunk_status) = parse_import_thunks(
             bytes,
             thunk_range,
             is_64bit,
@@ -1215,11 +1202,13 @@ fn parse_imports(
                 imports_omitted,
             });
         }
-        if work_exhausted {
+        if thunk_status != ImportThunkStatus::Complete {
             if legacy_hash_active && let Some(hasher) = &mut hasher {
                 hasher.imports_omitted = true;
             }
-            break;
+            if thunk_status == ImportThunkStatus::WorkExhausted {
+                break;
+            }
         }
         descriptor_offset += descriptor_size;
     }
@@ -1235,6 +1224,13 @@ struct PeImportWalk<'a> {
     emit: Option<&'a mut dyn FnMut(&PeImport)>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ImportThunkStatus {
+    Complete,
+    Incomplete,
+    WorkExhausted,
+}
+
 fn parse_import_thunks(
     bytes: &[u8],
     thunk_range: Option<Range<usize>>,
@@ -1242,10 +1238,10 @@ fn parse_import_thunks(
     rvas: &mut PeRvaMapper<'_>,
     parse_errors: &mut Vec<String>,
     mut walk: PeImportWalk<'_>,
-) -> (Vec<PeImport>, usize, bool) {
+) -> (Vec<PeImport>, usize, ImportThunkStatus) {
     let Some(backing) = thunk_range else {
         push_error(parse_errors, "import_thunk_unmapped");
-        return (Vec::new(), 0, false);
+        return (Vec::new(), 0, ImportThunkStatus::Incomplete);
     };
     let mut thunk_offset = backing.start;
     let thunk_size = if is_64bit { 8 } else { 4 };
@@ -1261,13 +1257,13 @@ fn parse_import_thunks(
     };
     let mut imports = Vec::new();
     let mut omitted = 0usize;
-    loop {
+    let status = loop {
         if thunk_offset
             .checked_add(thunk_size)
             .is_none_or(|end| end > backing.end)
         {
             push_error(parse_errors, "import_thunk_truncated");
-            break;
+            break ImportThunkStatus::Incomplete;
         }
         let thunk = if is_64bit {
             read_u64_le(bytes, thunk_offset).unwrap_or_default()
@@ -1275,20 +1271,20 @@ fn parse_import_thunks(
             u64::from(read_u32_le(bytes, thunk_offset).unwrap_or_default())
         };
         if thunk == 0 {
-            break;
+            break ImportThunkStatus::Complete;
         }
         if imports.len() == walk.retained_limit && walk.emit.is_none() {
             push_error(parse_errors, "import_thunks_omitted");
-            return (imports, 1, false);
+            return (imports, 1, ImportThunkStatus::Incomplete);
         }
         if *walk.remaining_thunks == 0 {
             push_error(parse_errors, "import_thunk_work_limit");
-            return (imports, omitted, true);
+            return (imports, omitted, ImportThunkStatus::WorkExhausted);
         }
         *walk.remaining_thunks -= 1;
         let Some(next_thunk_offset) = thunk_offset.checked_add(thunk_size) else {
             push_error(parse_errors, "import_thunk_offset_overflow");
-            break;
+            break ImportThunkStatus::Incomplete;
         };
         thunk_offset = next_thunk_offset;
         let import = if thunk & ordinal_mask != 0 {
@@ -1296,7 +1292,10 @@ fn parse_import_thunks(
         } else {
             let name_rva_raw = thunk & rva_mask;
             if let Ok(name_rva) = u32::try_from(name_rva_raw) {
-                if let Some(backing) = rvas.file_range(name_rva).filter(|range| range.len() > 2) {
+                if let Some(backing) = rvas
+                    .contiguous_prefix(name_rva, 2 + MAX_PE_C_STRING_BYTES)
+                    .filter(|range| range.len() > 2)
+                {
                     let hint = read_u16_le(bytes, backing.start).unwrap_or_default();
                     let name = read_c_string(bytes, backing.start + 2..backing.end);
                     PeImport::Name {
@@ -1328,11 +1327,11 @@ fn parse_import_thunks(
         } else {
             omitted += 1;
         }
-    }
+    };
     if omitted != 0 && walk.retained_limit != 0 {
         push_error(parse_errors, "import_thunks_omitted");
     }
-    (imports, omitted, false)
+    (imports, omitted, status)
 }
 
 fn parse_exports(bytes: &[u8], directory: &PeDataDirectory, analysis: &mut PeAnalysis) {
@@ -2348,6 +2347,27 @@ impl<'a> PeRvaMapper<'a> {
         map_section_rva(rva, self.sections, self.file_len, &mut self.cache)
     }
 
+    /// Extends a file-backed range only while both coordinate spaces are
+    /// contiguous. The caller bounds how much of a directory or table is needed.
+    fn contiguous_prefix(&mut self, rva: u32, limit: usize) -> Option<Range<usize>> {
+        let mut range = self.file_range(rva)?;
+        while range.len() < limit {
+            let Some(next) = u32::try_from(range.len())
+                .ok()
+                .and_then(|size| rva.checked_add(size))
+                .and_then(|next_rva| self.file_range(next_rva))
+            else {
+                break;
+            };
+            if next.start != range.end || next.is_empty() {
+                break;
+            }
+            range.end = next.end;
+        }
+        range.end = range.start + range.len().min(limit);
+        Some(range)
+    }
+
     fn data_range(&mut self, rva: u32, size: u32) -> Option<Range<usize>> {
         if rva == 0 {
             return None;
@@ -2424,7 +2444,7 @@ fn read_rva_c_string_cached(bytes: &[u8], rva: u32, rvas: &mut PeRvaMapper<'_>) 
     if rva == 0 {
         return None;
     }
-    read_c_string(bytes, rvas.file_range(rva)?)
+    read_c_string(bytes, rvas.contiguous_prefix(rva, MAX_PE_C_STRING_BYTES)?)
 }
 
 fn read_c_string(bytes: &[u8], range: Range<usize>) -> Option<String> {
@@ -2860,57 +2880,54 @@ mod tests {
     }
 
     #[test]
-    fn header_probe_agrees_with_the_parser_at_structural_boundaries() {
-        let same_as_parser = |bytes: &[u8]| {
-            let probed = probe_header(bytes.len(), |at, size| {
+    fn embedded_pe_header_probe_rejects_structural_errors() {
+        let probe = |bytes: &[u8]| {
+            probe_header(bytes.len(), |at, size| {
                 Ok::<_, std::convert::Infallible>(&bytes[at..at + size])
             })
-            .unwrap();
-            assert_eq!(
-                probed,
-                parse_headers(bytes, &mut PeAnalysis::default()).is_some()
-            );
+            .unwrap()
         };
-
         let mut bytes = minimal_pe();
-        for magic in [
-            IMAGE_NT_OPTIONAL_HDR32_MAGIC,
-            IMAGE_NT_OPTIONAL_HDR64_MAGIC,
-            0,
-        ] {
-            bytes[0x98..0x9a].copy_from_slice(&magic.to_le_bytes());
-            for len in [0, 63, 64, 0x97, 0x99, 0x177, 0x178, 0x179, bytes.len()] {
-                same_as_parser(&bytes[..len]);
-            }
-            for size in [0, 95, 96, 111, 112, u16::MAX] {
-                bytes[0x94..0x96].copy_from_slice(&size.to_le_bytes());
-                same_as_parser(&bytes);
-            }
-            bytes[0x94..0x96].copy_from_slice(&0xe0u16.to_le_bytes());
-        }
-        bytes[0x98..0x9a].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR32_MAGIC.to_le_bytes());
-        bytes[0x80] = 0;
-        same_as_parser(&bytes);
-        bytes[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
-        same_as_parser(&bytes);
+        assert!(probe(&bytes));
+        assert!(!probe(&bytes[..0x180]));
+        bytes[0x86..0x88].fill(0);
+        assert!(!probe(&bytes));
+        bytes[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        bytes[0xa8..0xac].copy_from_slice(&0x2800u32.to_le_bytes());
+        assert!(!probe(&bytes));
+        bytes[0xa8..0xac].fill(0);
+        assert!(probe(&bytes));
     }
 
     #[test]
-    fn header_probe_reads_only_identity_at_a_distant_pe_offset() {
+    fn header_probe_reads_only_bounded_headers_at_a_distant_pe_offset() {
         let mut bytes = minimal_pe();
         let pe_offset = 0x4000_0000;
         bytes[0x3c..0x40].copy_from_slice(&0x4000_0000u32.to_le_bytes());
         let mut reads = Vec::new();
         let probed = probe_header(pe_offset + 0x1000_0000, |at, size| {
             reads.push((at, size));
-            match (at, size) {
-                (0, 0x40) => Ok(&bytes[..0x40]),
-                (offset, 26) if offset == pe_offset => Ok(&bytes[0x80..0x9a]),
-                _ => Err("probe read outside the identity fields"),
+            if at == 0 && size == 64 {
+                return Ok(&bytes[..64]);
             }
+            let start = at
+                .checked_sub(pe_offset)
+                .and_then(|at| 0x80usize.checked_add(at))
+                .ok_or("probe read outside the PE headers")?;
+            bytes[..0x1a0]
+                .get(start..start + size)
+                .ok_or("probe read outside the PE headers")
         });
         assert_eq!(probed, Ok(true));
-        assert_eq!(reads, [(0, 0x40), (pe_offset, 26)]);
+        assert_eq!(
+            reads,
+            [
+                (0, 64),
+                (pe_offset, 24),
+                (pe_offset, 24 + 224),
+                (pe_offset + 24 + 224, 40),
+            ]
+        );
     }
 
     fn minimal_pe_with_png_resource() -> Vec<u8> {
@@ -2999,6 +3016,7 @@ mod tests {
         bytes[0x80..0x84].copy_from_slice(PE_SIGNATURE);
         let coff = 0x84;
         bytes[coff..coff + 2].copy_from_slice(&(0x14cu16).to_le_bytes());
+        bytes[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
         bytes[coff + 16..coff + 18].copy_from_slice(&(0xe0u16).to_le_bytes());
         let optional = coff + 20;
         bytes[optional..optional + 2]
@@ -3284,6 +3302,88 @@ mod tests {
                 .iter()
                 .any(|error| error == "export_function_record_truncated")
         );
+    }
+
+    #[test]
+    fn import_mapping_extends_only_across_contiguous_raw_and_virtual_ranges() {
+        let first = PeSection {
+            virtual_address: 0x1000,
+            virtual_size: 0x100,
+            raw_offset: 0x200,
+            raw_size: 0x100,
+            ..PeSection::default()
+        };
+        for (rva, raw, expected_end) in [
+            (0x1100, 0x300, 0x310),
+            (0x1101, 0x300, 0x300),
+            (0x1100, 0x301, 0x300),
+        ] {
+            let sections = [
+                first.clone(),
+                PeSection {
+                    virtual_address: rva,
+                    raw_offset: raw,
+                    ..first.clone()
+                },
+            ];
+            let mut mapper = PeRvaMapper::new(&sections, 0x200, 0x500);
+            assert_eq!(
+                mapper.contiguous_prefix(0x10f0, 32),
+                Some(0x2f0..expected_end)
+            );
+        }
+    }
+
+    #[test]
+    fn import_hash_covers_adjacent_thunks_and_rejects_a_truncated_prefix() {
+        let mut bytes = [0; 0x300];
+        let section = PeSection {
+            virtual_address: 0x1000,
+            virtual_size: 0x100,
+            raw_offset: 0x100,
+            raw_size: 0x100,
+            ..PeSection::default()
+        };
+        bytes[0x100..0x104].copy_from_slice(&0x10fcu32.to_le_bytes());
+        bytes[0x10c..0x110].copy_from_slice(&0x1040u32.to_le_bytes());
+        bytes[0x140..0x149].copy_from_slice(b"demo.dll\0");
+        bytes[0x1fc..0x200].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+        bytes[0x200..0x204].copy_from_slice(&0x8000_0002u32.to_le_bytes());
+        let directory = PeDataDirectory {
+            index: 1,
+            name: "import",
+            rva: 0x1000,
+            size: 40,
+            file_offset: None,
+        };
+        let options = PeAnalysisOptions {
+            calculate_imphash: true,
+            ..PeAnalysisOptions::default()
+        };
+        for (second_rva, expected) in [
+            (
+                0x1100,
+                Some(hex_lower(&Md5::digest(b"demo.ord1,demo.ord2"))),
+            ),
+            (0x1101, None),
+        ] {
+            let mut analysis = PeAnalysis {
+                sections: vec![
+                    section.clone(),
+                    PeSection {
+                        virtual_address: second_rva,
+                        raw_offset: 0x200,
+                        ..section.clone()
+                    },
+                ],
+                ..PeAnalysis::default()
+            };
+            parse_imports(&bytes, &directory, false, &mut analysis, options);
+            assert_eq!(
+                analysis.import_hashes.and_then(|hash| hash.imphash),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -97,6 +97,7 @@ pub(crate) struct RebuildOptions {
     pub(crate) resource_rva: u32,
     pub(crate) resource_size: u32,
     pub(crate) section_alignment_override: Option<u32>,
+    pub(crate) legacy_image_size: bool,
 }
 
 impl RebuildOptions {
@@ -108,6 +109,15 @@ impl RebuildOptions {
             resource_rva: 0,
             resource_size: 0,
             section_alignment_override: None,
+            legacy_image_size: false,
+        }
+    }
+
+    /// Preserves the SizeOfImage field of scanner-generated ClamAV PE32 artifacts.
+    pub(crate) fn legacy_pe32(image_base: u32, entrypoint_rva: u32) -> Self {
+        Self {
+            legacy_image_size: true,
+            ..Self::pe32(image_base, entrypoint_rva)
         }
     }
 
@@ -119,6 +129,7 @@ impl RebuildOptions {
             resource_rva: 0,
             resource_size: 0,
             section_alignment_override: None,
+            legacy_image_size: false,
         }
     }
 }
@@ -264,7 +275,15 @@ fn rebuild_pe32_from_sections(
         raw_cursor = raw_cursor
             .checked_add(usize::try_from(raw_advance).map_err(|_| "pe_rebuild_size_overflow")?)
             .ok_or("pe_rebuild_size_overflow")?;
-        image_size = max_aligned_image_end(image_size, header_rva, header_vsize)?;
+        image_size = if options.legacy_image_size {
+            let size =
+                align_u32(header_vsize, SECTION_ALIGNMENT).ok_or("pe_rebuild_size_overflow")?;
+            image_size
+                .checked_add(size)
+                .ok_or("pe_rebuild_size_overflow")?
+        } else {
+            max_aligned_image_end(image_size, header_rva, header_vsize)?
+        };
     }
     write_u32_checked(&mut out, PE_OFFSET + 4 + 20 + 56, image_size)?;
     Ok(out)
@@ -664,6 +683,32 @@ mod tests {
         assert_eq!(read_u32_le(&rebuilt, 0x1f0 + 20), Some(0x600));
         assert_eq!(rebuilt.get(0x400..0x404), Some(&b"one!"[..]));
         assert_eq!(rebuilt.get(0x600..0x604), Some(&b"two!"[..]));
+    }
+
+    #[test]
+    fn legacy_pe32_size_of_image_sums_aligned_section_sizes() {
+        let sections = [
+            RebuildSection {
+                source_offset: 0,
+                rva: 0x1000,
+                virtual_size: 0x1000,
+                raw_size: 0x200,
+            },
+            RebuildSection {
+                source_offset: 0x200,
+                rva: 0x4000,
+                virtual_size: 0x1000,
+                raw_size: 0x200,
+            },
+        ];
+        let bytes = rebuild_pe_from_sections(
+            &[0; 0x400],
+            &sections,
+            RebuildOptions::legacy_pe32(0x400000, 0x1000),
+            UNLIMITED_UNPACK,
+        )
+        .expect("rebuilt PE32");
+        assert_eq!(read_u32_le(&bytes, PE_OFFSET + 4 + 20 + 56), Some(0x3000));
     }
 
     #[test]

@@ -579,6 +579,20 @@ fn validate_pe_size(bytes: &[u8]) -> Result<u64, &'static str> {
     if section_table > bytes.len() {
         return Err("pe_optional_header_truncated");
     }
+    if section_count == 0 || section_count > 96 {
+        return Err("pe_section_count_invalid");
+    }
+    let minimum_optional_size = match read_u16_le(bytes, optional) {
+        Some(0x10b) => 96,
+        Some(0x20b) => 112,
+        _ => return Err("pe_optional_header_magic_invalid"),
+    };
+    if optional_size < minimum_optional_size {
+        return Err("pe_optional_header_truncated");
+    }
+    let entrypoint = read_u32_le(bytes, optional + 16).ok_or("pe_entrypoint_missing")?;
+    let header_size = read_u32_le(bytes, optional + 60).ok_or("pe_header_size_missing")?;
+    let mut entrypoint_mapped = entrypoint == 0 || entrypoint < header_size;
     let mut end = section_table
         .checked_add(
             section_count
@@ -601,6 +615,10 @@ fn validate_pe_size(bytes: &[u8]) -> Result<u64, &'static str> {
         let raw_size = read_u32_le(bytes, section + 16).unwrap_or_default() as usize;
         let raw_offset = read_u32_le(bytes, section + 20).unwrap_or_default() as usize;
         if raw_size != 0 {
+            let rva = read_u32_le(bytes, section + 12).unwrap_or_default();
+            entrypoint_mapped |= entrypoint
+                .checked_sub(rva)
+                .is_some_and(|delta| (delta as usize) < raw_size);
             end = cmp::max(
                 end,
                 raw_offset
@@ -608,6 +626,9 @@ fn validate_pe_size(bytes: &[u8]) -> Result<u64, &'static str> {
                     .ok_or("pe_raw_size_overflow")?,
             );
         }
+    }
+    if !entrypoint_mapped {
+        return Err("pe_entrypoint_unmapped");
     }
     if let Some((cert_offset, cert_size)) = pe_certificate_directory(bytes, optional, optional_size)
         && cert_size != 0

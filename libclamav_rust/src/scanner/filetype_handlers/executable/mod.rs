@@ -2480,7 +2480,7 @@ fn parse_string_file_info(
         let Some(table_size) = read_u16_at(bytes, cursor).map(usize::from) else {
             break;
         };
-        if table_size > remaining || table_size <= 24 {
+        if table_size > remaining || table_size < 24 {
             break;
         }
         parse_string_table(bytes, cursor + 24, table_size - 24, offsets);
@@ -2500,7 +2500,7 @@ fn parse_string_table(
         let Some(string_size) = read_u16_at(bytes, cursor).map(usize::from) else {
             break;
         };
-        if string_size > remaining || string_size <= 16 {
+        if string_size > remaining || string_size < 6 {
             break;
         }
         let mut key_size = 6usize;
@@ -2630,7 +2630,7 @@ fn macho_entry_file_offset(file: &macho::MachoFile) -> Option<u32> {
         return Some(0);
     }
     // LC_MAIN reports a file offset. LC_THREAD and LC_UNIXTHREAD report a
-    // virtual address and must map into a file-backed section.
+    // virtual address and must map to bytes within the selected slice.
     if !file.thread_entrypoint {
         return (entrypoint < file.size)
             .then(|| u32::try_from(entrypoint).ok())
@@ -2647,6 +2647,18 @@ fn macho_entry_file_offset(file: &macho::MachoFile) -> Option<u32> {
                 .checked_add(delta)
                 .filter(|offset| *offset < file.size)?;
             u32::try_from(offset).ok()
+        })
+        .or_else(|| {
+            file.segments.iter().find_map(|segment| {
+                let delta = entrypoint.checked_sub(segment.virtual_address)?;
+                if delta >= segment.file_size.min(segment.virtual_size) {
+                    return None;
+                }
+                let offset = segment.file_offset.checked_add(delta)?;
+                (offset < file.size)
+                    .then(|| u32::try_from(offset).ok())
+                    .flatten()
+            })
         })
 }
 
@@ -2900,6 +2912,35 @@ mod tests {
         file.thread_entrypoint = true;
         assert_eq!(macho_entry_file_offset(&file), Some(0x210));
         file.entrypoint = Some(0x90);
+        assert_eq!(macho_entry_file_offset(&file), None);
+    }
+
+    #[test]
+    fn version_string_walk_continues_after_short_value() {
+        let bytes =
+            b"\x10\0\x02\0\x01\0A\0\0\0\0\0B\0\0\0\x16\0\x03\0\x01\0N\0a\0m\0e\0\0\0H\0i\0\0\0";
+        let mut offsets = Vec::new();
+        parse_string_table(bytes, 0, bytes.len(), &mut offsets);
+        assert_eq!(offsets, [6, 22]);
+    }
+
+    #[test]
+    fn macho_thread_entry_file_offset_maps_file_backed_segments_without_sections() {
+        let mut file = macho::MachoFile {
+            size: 0x500,
+            entrypoint: Some(0x1010),
+            thread_entrypoint: true,
+            segments: vec![macho::MachoSegment {
+                virtual_address: 0x1000,
+                virtual_size: 0x200,
+                file_offset: 0x200,
+                file_size: 0x100,
+                ..macho::MachoSegment::default()
+            }],
+            ..macho::MachoFile::default()
+        };
+        assert_eq!(macho_entry_file_offset(&file), Some(0x210));
+        file.entrypoint = Some(0x1100);
         assert_eq!(macho_entry_file_offset(&file), None);
     }
 

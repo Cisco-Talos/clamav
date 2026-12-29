@@ -96,7 +96,7 @@ pub(crate) fn unpack_pe(
             virtual_size: decoded.size,
             raw_size: decoded.size,
         }],
-        RebuildOptions::pe32(image_base, decoded.entrypoint_rva),
+        RebuildOptions::legacy_pe32(image_base, decoded.entrypoint_rva),
         limit,
     )?;
     Ok(UnpackedArtifact {

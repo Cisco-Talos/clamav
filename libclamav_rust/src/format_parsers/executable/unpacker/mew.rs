@@ -171,7 +171,7 @@ pub(crate) fn unpack_pe(
         }],
         RebuildOptions {
             section_alignment_override: Some(0x1000),
-            ..RebuildOptions::pe32(image_base, old_ep)
+            ..RebuildOptions::legacy_pe32(image_base, old_ep)
         },
         limit,
     )?;

@@ -76,7 +76,7 @@ pub(crate) fn unpack_pe(
     let bytes = rebuild::rebuild_pe_from_sections(
         &decoded.bytes,
         &decoded.sections,
-        RebuildOptions::pe32(0x0040_0000, 0x1000),
+        RebuildOptions::legacy_pe32(0x0040_0000, 0x1000),
         limit,
     )?;
     Ok(UnpackedArtifact {
@@ -285,7 +285,7 @@ fn unspin(
         }
         limit(output_size + decoded_limit)?;
         let decoded = if bitmap & 1 != 0 {
-            fsg::unfsg_to_vec(
+            fsg::unfsg_padded(
                 raw,
                 usize::try_from(section.virtual_size)
                     .map_err(|_| "pespin_section_size_overflow")?,

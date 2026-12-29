@@ -150,7 +150,7 @@ pub(crate) fn unpack_pe(
             virtual_size: analysis.sections[0].virtual_size,
             raw_size: u32::try_from(decoded.len()).map_err(|_| "nspack_output_size_overflow")?,
         }],
-        RebuildOptions::pe32(image_base, oep),
+        RebuildOptions::legacy_pe32(image_base, oep),
         limit,
     )?;
     Ok(UnpackedArtifact {

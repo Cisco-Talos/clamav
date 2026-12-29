@@ -216,7 +216,7 @@ fn unpack_200(
     let compressed_offset = usize::try_from(newesi - packed.virtual_address)
         .map_err(|_| "fsg_source_offset_overflow")?;
     limit(dsize as u64)?;
-    let decompressed = unfsg_to_vec(&source[compressed_offset..], dsize)?;
+    let decompressed = unfsg_padded(&source[compressed_offset..], dsize)?;
     let bytes = rebuild::rebuild_pe_from_sections(
         &decompressed,
         &[RebuildSection {
@@ -226,7 +226,7 @@ fn unpack_200(
             raw_size: u32::try_from(decompressed.len())
                 .map_err(|_| "fsg_unpacked_size_overflow")?,
         }],
-        RebuildOptions::pe32(image_base, old_ep),
+        RebuildOptions::legacy_pe32(image_base, old_ep),
         limit,
     )?;
     Ok(UnpackedArtifact {
@@ -391,9 +391,24 @@ fn unpack_131(
         return Err("fsg_section_table_terminator_missing");
     }
 
-    let old_ep = ep_rva
+    let packed_entry = ep_rva
         .checked_sub(packed.virtual_address)
+        .and_then(|offset| usize::try_from(offset).ok())
         .ok_or("fsg_old_entrypoint_invalid")?;
+    let jump_end = if ep.get(16) == Some(&0xe8) {
+        0xe6u32
+    } else {
+        0xe0
+    };
+    let displacement_offset =
+        usize::try_from(jump_end - 4).map_err(|_| "fsg_old_entrypoint_invalid")?;
+    let source = section_bytes(bytes, packed).ok_or("fsg_source_range_invalid")?;
+    let displacement = packed_entry
+        .checked_add(displacement_offset)
+        .and_then(|offset| read_i32_le(source, offset))
+        .ok_or("fsg_old_entrypoint_invalid")?;
+    let old_ep = u32::try_from(i64::from(ep_rva) + i64::from(jump_end) + i64::from(displacement))
+        .map_err(|_| "fsg_old_entrypoint_invalid")?;
     unpack_segments(
         bytes,
         image_base,
@@ -468,7 +483,7 @@ fn unpack_segments(
     let bytes = rebuild::rebuild_pe_from_sections(
         &dest,
         &rebuild_sections,
-        RebuildOptions::pe32(image_base, old_ep),
+        RebuildOptions::legacy_pe32(image_base, old_ep),
         limit,
     )?;
     Ok(UnpackedArtifact {
@@ -481,7 +496,7 @@ fn unpack_segments(
     })
 }
 
-pub(super) fn unfsg_to_vec(source: &[u8], dsize: usize) -> Result<Vec<u8>, &'static str> {
+pub(super) fn unfsg_padded(source: &[u8], dsize: usize) -> Result<Vec<u8>, &'static str> {
     if source.is_empty() || dsize == 0 {
         return Err("fsg_empty_stream");
     }
@@ -489,8 +504,7 @@ pub(super) fn unfsg_to_vec(source: &[u8], dsize: usize) -> Result<Vec<u8>, &'sta
         return Err("fsg_unpacked_size_limit_exceeded");
     }
     let mut dest = vec![0u8; dsize];
-    let (_, written) = unfsg_into(source, &mut dest)?;
-    dest.truncate(written.max(1));
+    unfsg_into(source, &mut dest)?;
     Ok(dest)
 }
 
@@ -814,19 +828,27 @@ mod tests {
                 bit_index += 1;
             }
         }
-        assert_eq!(unfsg_to_vec(&source, 16), Err("fsg_integer_overflow"));
+        assert_eq!(unfsg_padded(&source, 16), Err("fsg_integer_overflow"));
+    }
+
+    #[test]
+    fn padded_decode_retains_the_declared_section_size() {
+        let decoded = unfsg_padded(&[b'A', 0xc0, 0], 0x1000).expect("short FSG stream");
+        assert_eq!(decoded.len(), 0x1000);
+        assert_eq!(decoded[0], b'A');
+        assert!(decoded[1..].iter().all(|&byte| byte == 0));
     }
 
     #[test]
     fn unfsg_rejects_empty_inputs() {
-        assert_eq!(unfsg_to_vec(&[], 16), Err("fsg_empty_stream"));
-        assert_eq!(unfsg_to_vec(&[0], 0), Err("fsg_empty_stream"));
+        assert_eq!(unfsg_padded(&[], 16), Err("fsg_empty_stream"));
+        assert_eq!(unfsg_padded(&[0], 0), Err("fsg_empty_stream"));
     }
 
     #[test]
     fn unfsg_rejects_an_over_limit_output_before_allocating() {
         assert_eq!(
-            unfsg_to_vec(&[0], 129 * 1024 * 1024),
+            unfsg_padded(&[0], 129 * 1024 * 1024),
             Err("fsg_unpacked_size_limit_exceeded")
         );
     }

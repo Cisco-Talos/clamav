@@ -144,7 +144,7 @@ pub(crate) fn unpack_pe(
     let bytes = rebuild::rebuild_pe_from_sections(
         &image,
         &rebuild_sections,
-        RebuildOptions::pe32(image_base, oep),
+        RebuildOptions::legacy_pe32(image_base, oep),
         limit,
     )?;
     Ok(UnpackedArtifact {

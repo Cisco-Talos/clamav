@@ -140,7 +140,7 @@ pub(crate) fn unpack_pe(
         limit,
     )?;
     let source_size = bytes.len() as u64;
-    let mut options = RebuildOptions::pe32(image_base, decoded.entrypoint_rva);
+    let mut options = RebuildOptions::legacy_pe32(image_base, decoded.entrypoint_rva);
     if let Some(resource) = analysis
         .data_directories
         .iter()
@@ -230,6 +230,12 @@ fn inflate_petite(
             let mut rebuild_sections = Vec::with_capacity(usects.len());
             for section in &usects {
                 if section.rsz == 0 {
+                    rebuild_sections.push(RebuildSection {
+                        source_offset: 0,
+                        rva: section.rva,
+                        virtual_size: section.vsz,
+                        raw_size: 0,
+                    });
                     continue;
                 }
                 let start = rva_index(section.rva, min_rva, buf.len())?;
@@ -253,10 +259,27 @@ fn inflate_petite(
             if output.is_empty() || rebuild_sections.is_empty() {
                 return Err("petite_empty_output");
             }
-            let entrypoint_rva = if enc_ep != 0 && !mangled {
-                enc_ep.checked_sub(image_base).unwrap_or(pep)
+            let entrypoint_rva = if enc_ep == 0 {
+                0
+            } else if version == 2 {
+                let last_section_va = sections
+                    .last()
+                    .ok_or("petite_packed_section_missing")?
+                    .virtual_address
+                    .wrapping_add(image_base);
+                recover_v2_entrypoint(
+                    buf,
+                    min_rva,
+                    image_base,
+                    pep,
+                    last_section_va,
+                    irva,
+                    enc_ep,
+                    mangled,
+                )
+                .unwrap_or(usects[0].rva)
             } else {
-                pep
+                pep.wrapping_add(5).wrapping_add(enc_ep)
             };
             return Ok(PetiteDecoded {
                 bytes: output,
@@ -441,6 +464,56 @@ fn inflate_petite(
     }
 }
 
+/// Replays Petite 2.2's import-dependent adjustment of the entry displacement.
+/// The thunk and import tables may alias, so budget both walks against the
+/// mapped image size and use the legacy fallback on damaged tables.
+#[allow(clippy::too_many_arguments)]
+fn recover_v2_entrypoint(
+    buf: &[u8],
+    min_rva: u32,
+    image_base: u32,
+    pep: u32,
+    last_section_va: u32,
+    imports_rva: u32,
+    mut displacement: u32,
+    mangled: bool,
+) -> Option<u32> {
+    let mut thunk = rva_index(imports_rva, min_rva, buf.len()).ok()?;
+    let mut remaining = buf.len() / 4;
+    let mut virtual_address = pep.wrapping_add(5).wrapping_add(image_base);
+    let mut countdown = 0;
+    while remaining != 0 {
+        remaining -= 1;
+        let imports = read_u32_le(buf, thunk)?;
+        if imports == 0 {
+            return Some(pep.wrapping_add(5).wrapping_add(displacement));
+        }
+        thunk = thunk.checked_add(4)?;
+        let mut import = rva_index(imports, min_rva, buf.len()).ok()?;
+        loop {
+            remaining = remaining.checked_sub(1)?;
+            let value = read_u32_le(buf, import)?;
+            if value == 0 {
+                break;
+            }
+            import = import.checked_add(4)?;
+            let mut address = 0xbff0_1337;
+            if mangled && value & 0x8000_0000 == 0 {
+                countdown -= 1;
+                if countdown < 0 {
+                    address = virtual_address;
+                    virtual_address = virtual_address.wrapping_add(5);
+                    countdown = i32::try_from(virtual_address & 7).ok()?;
+                }
+            }
+            displacement = displacement.wrapping_sub(u32::from(last_section_va < address));
+            displacement = displacement.wrapping_sub(u32::from(address < virtual_address));
+            displacement = displacement.rotate_right(3);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_strip_petite_code(
     buf: &[u8],
@@ -479,6 +552,9 @@ fn maybe_strip_petite_code(
                 continue;
             };
             if code_offset >= 8
+                && code_offset
+                    .checked_add(0x1b5)
+                    .is_some_and(|end| end <= buf.len())
                 && read_u32_le(buf, code_offset - 8)
                     .zip(read_u32_le(buf, code_offset - 4))
                     .is_some_and(|(a, b)| {
