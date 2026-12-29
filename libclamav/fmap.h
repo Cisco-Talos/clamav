@@ -42,6 +42,8 @@
 struct cl_fmap;
 typedef cl_fmap_t fmap_t;
 
+struct fmap_page_cache;
+
 struct cl_fmap {
     /* handle interface */
     void *handle;
@@ -54,7 +56,6 @@ struct cl_fmap {
     uint64_t mtime;
     uint64_t pages;
     uint64_t pgsz;
-    uint64_t paged;
     bool aging;           /** Indicates if we should age off memory mapped pages */
     bool dont_cache_flag; /** Indicates if we should not cache scan results for this fmap. Used if limits exceeded */
     bool handle_is_fd;    /** Non-zero if `map->handle` is an fd. This is needed so that `fmap_fd()` knows if it can
@@ -96,7 +97,7 @@ struct cl_fmap {
     /* hash values */
     uint8_t hash[CLI_HASH_AVAIL_TYPES][CLI_HASHLEN_MAX];
 
-    uint64_t *bitmap;
+    struct fmap_page_cache *page_cache;
     char *name; /* name of the file, e.g. as recorded in a zip file entry record */
     char *path; /* path to the file/tempfile, if fmap was created from a file descriptor */
 };

@@ -26,6 +26,9 @@
 #include "others.h"
 #include "filetypes.h"
 
+/* Apply the executable heuristic policy for a structural Rust parser failure. */
+cl_error_t cli_report_broken_executable(cli_ctx *ctx, bool pe);
+
 /**
  * @brief Perform a magic scan of a file given a file descriptor.
  *

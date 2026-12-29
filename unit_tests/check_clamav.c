@@ -36,6 +36,7 @@
 #include "fpu.h"
 #include "entconv.h"
 #include "actions.h"
+#include "pe.h"
 
 #include "checks.h"
 
@@ -1082,6 +1083,114 @@ START_TEST(test_cl_scanmap_callback_mem_allscan)
 END_TEST
 #endif
 
+struct resource_visit_state {
+    unsigned int count;
+    uint32_t last_rva;
+    int stop;
+};
+
+static int visit_pe_resource(void *opaque, uint32_t type, uint32_t name, uint32_t language, uint32_t rva)
+{
+    struct resource_visit_state *state = opaque;
+    UNUSEDPARAM(type);
+    UNUSEDPARAM(name);
+    UNUSEDPARAM(language);
+    state->count++;
+    state->last_rva = rva;
+    return state->stop;
+}
+
+START_TEST(test_pe_resource_callback_stops_entire_lookup)
+{
+    uint8_t bytes[0x100] = {0};
+    struct cli_exe_info peinfo = {0};
+    struct resource_visit_state state;
+    cl_fmap_t *map;
+
+    peinfo.hdr_size = sizeof(bytes);
+    peinfo.ndatadirs = 3;
+    peinfo.dirs[2].VirtualAddress = 0x10;
+
+    /* One type directory, two entries for resource ID 7, and three leaves. */
+    bytes[0x1e] = 1;
+    cli_writeint32(bytes + 0x20, 3);
+    cli_writeint32(bytes + 0x24, 0x80000020);
+    bytes[0x3e] = 2;
+    cli_writeint32(bytes + 0x40, 7);
+    cli_writeint32(bytes + 0x44, 0x80000040);
+    cli_writeint32(bytes + 0x48, 7);
+    cli_writeint32(bytes + 0x4c, 0x80000060);
+    bytes[0x5e] = 2;
+    cli_writeint32(bytes + 0x64, 0x90);
+    cli_writeint32(bytes + 0x6c, 0xa0);
+    bytes[0x7e] = 1;
+    cli_writeint32(bytes + 0x84, 0xb0);
+
+    map = cl_fmap_open_memory(bytes, sizeof(bytes));
+    ck_assert_ptr_nonnull(map);
+
+    memset(&state, 0, sizeof(state));
+    state.stop = 1;
+    findres(3, 7, map, &peinfo, visit_pe_resource, &state);
+    ck_assert_uint_eq(state.count, 1);
+    ck_assert_uint_eq(state.last_rva, 0xa0);
+
+    memset(&state, 0, sizeof(state));
+    findres(3, 7, map, &peinfo, visit_pe_resource, &state);
+    ck_assert_uint_eq(state.count, 3);
+    ck_assert_uint_eq(state.last_rva, 0xc0);
+
+    /* A truncated first language directory also aborts the lookup. */
+    cli_writeint32(bytes + 0x44, 0x800000e8);
+    memset(&state, 0, sizeof(state));
+    findres(3, 7, map, &peinfo, visit_pe_resource, &state);
+    ck_assert_uint_eq(state.count, 0);
+
+    cl_fmap_close(map);
+}
+END_TEST
+
+static off_t pread_fmap_test_pattern(void *handle, void *buf, size_t count, off_t offset)
+{
+    UNUSEDPARAM(handle);
+    UNUSEDPARAM(offset);
+    memset(buf, 'x', count);
+    return (off_t)count;
+}
+
+START_TEST(test_fmap_duplicate_shares_backing_page_state)
+{
+    const size_t page_size = (size_t)cli_getpagesize();
+    fmap_t *map = cl_fmap_open_handle(NULL, 0, page_size + 32, pread_fmap_test_pattern, 0);
+    ck_assert_ptr_nonnull(map);
+    map->handle_is_fd = false;
+
+    fmap_t *child = fmap_duplicate(map, page_size, 16, NULL);
+    ck_assert_ptr_nonnull(child);
+    fmap_t *nested = fmap_duplicate(child, 7, 2, NULL);
+    ck_assert_ptr_nonnull(nested);
+
+    char byte = 0;
+    ck_assert_uint_eq(fmap_readn(nested, &byte, 0, 1), 1);
+    ck_assert_int_eq(byte, 'x');
+    ck_assert_ptr_eq(map->page_cache, child->page_cache);
+    ck_assert_ptr_eq(map->page_cache, nested->page_cache);
+    free_duplicate_fmap(nested);
+    free_duplicate_fmap(child);
+
+    /* The first read in the narrow view must have populated the complete
+     * backing page, including bytes exclusive to this sibling and the owner. */
+    fmap_t *sibling = fmap_duplicate(map, page_size + 16, 16, NULL);
+    ck_assert_ptr_nonnull(sibling);
+    ck_assert_uint_eq(fmap_readn(sibling, &byte, 15, 1), 1);
+    ck_assert_int_eq(byte, 'x');
+    free_duplicate_fmap(sibling);
+    ck_assert_uint_eq(fmap_readn(map, &byte, page_size + 31, 1), 1);
+    ck_assert_int_eq(byte, 'x');
+    cl_fmap_close(map);
+}
+END_TEST
+
 START_TEST(test_fmap_duplicate)
 {
     cl_fmap_t *map;
@@ -1608,8 +1717,11 @@ static Suite *test_cl_suite(void)
     Suite *s           = suite_create("cl_suite");
     TCase *tc_cl       = tcase_create("cl_api");
     TCase *tc_cl_scan  = tcase_create("cl_scan_api");
+    TCase *tc_fmap     = tcase_create("fmap backing");
     char *user_timeout = NULL;
     int expect         = expected_testfiles;
+    suite_add_tcase(s, tc_fmap);
+    tcase_add_test(tc_fmap, test_fmap_duplicate_shares_backing_page_state);
     suite_add_tcase(s, tc_cl);
     tcase_add_checked_fixture(tc_cl, cl_setup, cl_teardown);
     tcase_add_test(tc_cl, test_cl_free);
@@ -2394,6 +2506,7 @@ static Suite *test_cli_suite(void)
 
     suite_add_tcase(s, tc_cli_assorted);
     tcase_add_test(tc_cli_assorted, test_sanitize_path);
+    tcase_add_test(tc_cli_assorted, test_pe_resource_callback_stops_entire_lookup);
     tcase_add_test(tc_cli_assorted, test_cli_codepage_to_utf8_jis);
     tcase_add_test(tc_cli_assorted, test_cli_codepage_to_utf8_utf16be_null_term);
     tcase_add_test(tc_cli_assorted, test_cli_codepage_to_utf8_utf16be_no_null_term);
