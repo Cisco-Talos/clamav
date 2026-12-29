@@ -23,7 +23,7 @@ use super::super::UnpackLimit;
 use crate::format_parsers::executable::{
     UnpackedArtifact,
     pe::{
-        PeAnalysis, PeSection,
+        PeAnalysis,
         rebuild::{self, RebuildOptions, RebuildSection},
     },
 };
@@ -155,6 +155,9 @@ fn prepare_memory_image(
 ) -> Result<(Vec<u8>, u32, u32, u64), &'static str> {
     let s0 = &analysis.sections[0];
     let s1 = &analysis.sections[1];
+    let (raw1, size1) = s1
+        .declared_raw_range(bytes)
+        .ok_or("upack_section_copy_range_invalid")?;
     let (dsize, ssize, off, vma) = match kind {
         UpackKind::ThreeSection => {
             let s2 = analysis
@@ -166,9 +169,11 @@ fn prepare_memory_image(
                 .checked_add(s1.virtual_size)
                 .and_then(|value| value.checked_add(s2.virtual_size))
                 .ok_or("upack_destination_size_overflow")?;
-            let ssize = s0
-                .raw_size
-                .checked_add(s0.raw_offset)
+            let (raw0, size0) = s0
+                .declared_raw_range(bytes)
+                .ok_or("upack_section_copy_range_invalid")?;
+            let ssize = size0
+                .checked_add(raw0)
                 .ok_or("upack_source_size_overflow")?;
             let vma = image_base
                 .checked_add(s0.virtual_address)
@@ -181,10 +186,10 @@ fn prepare_memory_image(
                 .checked_add(s1.virtual_size)
                 .and_then(|value| value.checked_add(s1.virtual_address))
                 .ok_or("upack_destination_size_overflow")?;
-            let ssize = s1.raw_offset;
+            let ssize = raw1;
             let vma = s1
                 .virtual_address
-                .checked_sub(s1.raw_offset)
+                .checked_sub(raw1)
                 .ok_or("upack_vma_underflow")?;
             (dsize, ssize, 0, vma)
         }
@@ -196,7 +201,7 @@ fn prepare_memory_image(
         .virtual_address
         .checked_sub(off)
         .ok_or("upack_section_placement_invalid")?;
-    if !contains_u32(dsize, section1_start, s1.raw_size) {
+    if !contains_u32(dsize, section1_start, size1) {
         return Err("upack_section_placement_invalid");
     }
     let section2_start = if matches!(kind, UpackKind::ThreeSection) {
@@ -233,7 +238,12 @@ fn prepare_memory_image(
     }
     let section1_offset =
         usize::try_from(section1_start).map_err(|_| "upack_section_copy_offset_overflow")?;
-    let section1 = section_bytes(bytes, s1).ok_or("upack_section_copy_range_invalid")?;
+    let source = usize::try_from(raw1).map_err(|_| "upack_section_copy_range_invalid")?;
+    let section_len = usize::try_from(size1).map_err(|_| "upack_section_copy_range_invalid")?;
+    let section1 = source
+        .checked_add(section_len)
+        .and_then(|end| bytes.get(source..end))
+        .ok_or("upack_section_copy_range_invalid")?;
     let section1_end = section1_offset
         .checked_add(section1.len())
         .ok_or("upack_section_copy_out_of_bounds")?;
@@ -1118,12 +1128,6 @@ fn copy_backref(
     Ok(())
 }
 
-fn section_bytes<'a>(bytes: &'a [u8], section: &PeSection) -> Option<&'a [u8]> {
-    let start = usize::try_from(section.start).ok()?;
-    let size = usize::try_from(section.raw_size).ok()?;
-    bytes.get(start..start.checked_add(size)?)
-}
-
 fn offset_from_va(value: u32, base: u32) -> Result<usize, &'static str> {
     value
         .checked_sub(base)
@@ -1178,6 +1182,7 @@ fn write_u32_le(bytes: &mut [u8], offset: usize, value: u32) -> Result<(), &'sta
 
 #[cfg(test)]
 mod tests {
+    use crate::format_parsers::executable::pe::PeSection;
     use super::*;
 
     #[test]
@@ -1270,6 +1275,72 @@ mod tests {
         let mut image = [0x90, 0xe8, 0x7f, 0, 0, 0x10, 0x7f];
         apply_call_fixes(&mut image, 6, 1, 0).unwrap();
         assert_eq!(read_u32_le(&image, 2), Some(10));
+    }
+
+    #[test]
+    fn upack_preparation_uses_unaligned_raw_coordinates_in_both_layouts() {
+        let mut bytes = vec![0; 0x600];
+        bytes[0x254] = 0x77;
+        bytes[0x255] = 0x88;
+        bytes[0x400] = 0xff;
+        bytes[0x410..0x511].fill(0x41);
+        bytes[0x511] = 0xff;
+        let analysis = PeAnalysis {
+            sections: vec![
+                PeSection {
+                    virtual_address: 0x1000,
+                    virtual_size: 0x1000,
+                    raw_offset: 0x200,
+                    raw_size: 0x200,
+                    declared_raw_offset: 0x210,
+                    declared_raw_size: 0x45,
+                    ..PeSection::default()
+                },
+                PeSection {
+                    virtual_address: 0x2000,
+                    virtual_size: 0x1000,
+                    raw_offset: 0x400,
+                    raw_size: 0x200,
+                    declared_raw_offset: 0x410,
+                    declared_raw_size: 0x101,
+                    ..PeSection::default()
+                },
+                PeSection {
+                    virtual_address: 0x3000,
+                    virtual_size: 0x1000,
+                    ..PeSection::default()
+                },
+            ],
+            ..PeAnalysis::default()
+        };
+        let (image, vma, _, prefix) = prepare_memory_image(
+            &bytes,
+            &analysis,
+            UpackKind::TwoSection039,
+            0x0040_0000,
+            UNLIMITED_UNPACK,
+        )
+        .unwrap();
+        assert_eq!(
+            analysis.sections[1].declared_raw_range(&bytes[..0x480]),
+            Some((0x410, 0x70)),
+        );
+        assert_eq!((vma, prefix), (0x1bf0, 0x410));
+        assert_eq!(&image[0x2000..0x2101], &[0x41; 0x101]);
+        assert_eq!(image[0x2101], 0);
+
+        let (image, vma, _, prefix) = prepare_memory_image(
+            &bytes,
+            &analysis,
+            UpackKind::ThreeSection,
+            0x0040_0000,
+            UNLIMITED_UNPACK,
+        )
+        .unwrap();
+        assert_eq!((vma, prefix), (0x0040_1000, 0x255));
+        assert_eq!(&image[0x1000..0x1101], &[0x41; 0x101]);
+        assert_eq!(image[0x1101], 0);
+        assert_eq!(&image[0x2254..0x2256], &[0x77, 0]);
     }
 
     #[test]

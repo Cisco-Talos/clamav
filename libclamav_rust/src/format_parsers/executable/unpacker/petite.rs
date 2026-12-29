@@ -117,17 +117,20 @@ pub(crate) fn unpack_pe(
                 .ok_or("petite_section_rva_underflow")?,
         )
         .map_err(|_| "petite_section_rva_overflow")?;
-        let len = src.len().min(
-            usize::try_from(section.virtual_size.max(section.raw_size))
-                .map_err(|_| "petite_section_size_overflow")?,
-        );
+        // Petite copies from the mapped raw offset, using only the declared
+        // data length. Alignment padding must stay zero in the working image.
+        let (_, declared_size) = section
+            .declared_raw_range(bytes)
+            .ok_or("petite_section_range_invalid")?;
+        let len = usize::try_from(declared_size).map_err(|_| "petite_section_size_overflow")?;
+        let src = src.get(..len).ok_or("petite_section_range_invalid")?;
         let end = dst
             .checked_add(len)
             .ok_or("petite_mapped_section_range_invalid")?;
         mapped
             .get_mut(dst..end)
             .ok_or("petite_mapped_section_range_invalid")?
-            .copy_from_slice(&src[..len]);
+            .copy_from_slice(src);
     }
     let sect_count = analysis.sections.len() - usize::from(found == 1);
     let decoded = inflate_petite(

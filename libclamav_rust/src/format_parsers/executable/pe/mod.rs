@@ -283,6 +283,20 @@ pub(crate) struct PeSection {
     pub(crate) sha256: Option<String>,
 }
 
+impl PeSection {
+    /// The original PE raw offset and declared size clipped at the end of
+    /// the file. Legacy packers can use a different layout from the mapper.
+    pub(super) fn declared_raw_range(&self, bytes: &[u8]) -> Option<(u32, u32)> {
+        let offset = self.declared_raw_offset;
+        let size = self.declared_raw_size;
+        let available = (bytes.len() as u64).checked_sub(u64::from(offset))?;
+        Some((
+            offset,
+            size.min(u32::try_from(available).unwrap_or(u32::MAX)),
+        ))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PeDataDirectory {
     pub(crate) index: usize,
