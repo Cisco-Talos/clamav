@@ -68,7 +68,7 @@ pub(crate) fn unpack_pe(
     if decryptor_end > bytes.len() {
         return Err("yc_decryptor_range_invalid");
     }
-    let raw_size = usize::try_from(yc_section.raw_size).map_err(|_| "yc_raw_size_overflow")?;
+    let raw_size = yc_raw_size(yc_section_header(bytes, yc_section)?, bytes.len())?;
     let output_len = bytes
         .len()
         .checked_sub(raw_size)
@@ -84,6 +84,7 @@ pub(crate) fn unpack_pe(
     let mut fbuf = bytes[..working_len].to_vec();
     yc_decrypt(
         &mut fbuf,
+        bytes,
         &analysis.sections,
         last_index,
         ecx,
@@ -94,7 +95,7 @@ pub(crate) fn unpack_pe(
     Ok(UnpackedArtifact {
         bytes: fbuf,
         source_offset: yc_section.start,
-        source_size: u64::from(yc_section.raw_size),
+        source_size: raw_size as u64,
     })
 }
 
@@ -183,6 +184,7 @@ fn yc_working_len(
 
 fn yc_decrypt(
     fbuf: &mut [u8],
+    original: &[u8],
     sections: &[PeSection],
     last_index: usize,
     ecx: u32,
@@ -210,39 +212,25 @@ fn yc_decrypt(
     let section_decryptor = ycsect
         .checked_add(section_decryptor_delta)
         .ok_or("yc_offset_overflow")?;
-    let pe = read_u32_le(fbuf, 0x3c)
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or("yc_pe_offset_missing")?;
-    let section_table = pe
-        .checked_add(20)
-        .and_then(|offset| read_u16_le(fbuf, offset))
-        .and_then(|size| pe.checked_add(24)?.checked_add(usize::from(size)))
-        .ok_or("yc_section_table_invalid")?;
     for section in &sections[..last_index] {
         if section.raw_offset == 0 || section.raw_size == 0 {
             continue;
         }
-        let name_offset = section
-            .index
-            .checked_sub(1)
-            .and_then(|index| index.checked_mul(40))
-            .and_then(|relative| section_table.checked_add(relative))
-            .ok_or("yc_section_name_out_of_bounds")?;
-        let name = name_offset
-            .checked_add(4)
-            .and_then(|end| fbuf.get(name_offset..end))
-            .ok_or("yc_section_name_out_of_bounds")?;
-        if should_skip_section(name) {
+        let header = yc_section_header(original, section)?;
+        if should_skip_section(header) {
             continue;
         }
         let code = usize::try_from(section.raw_offset).map_err(|_| "yc_section_offset_overflow")?;
         let max_emu = output_len
             .checked_sub(code)
             .ok_or("yc_section_range_invalid")?;
-        let raw_size = usize::try_from(section.raw_size).map_err(|_| "yc_raw_size_overflow")?;
+        let raw_size = yc_raw_size(header, original.len())?;
         yc_poly_emulator(fbuf, section_decryptor, code, raw_size, max_emu)?;
     }
 
+    let pe = read_u32_le(original, 0x3c)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or("yc_pe_offset_missing")?;
     write_u16(
         fbuf,
         pe + 6,
@@ -386,6 +374,34 @@ fn yc_poly_emulator(
     Ok(())
 }
 
+fn yc_section_header<'a>(bytes: &'a [u8], section: &PeSection) -> Result<&'a [u8], &'static str> {
+    let offset = (|| {
+        let pe = usize::try_from(read_u32_le(bytes, 0x3c)?).ok()?;
+        let optional_size = read_u16_le(bytes, pe.checked_add(20)?)?;
+        let table = pe
+            .checked_add(24)?
+            .checked_add(usize::from(optional_size))?;
+        table.checked_add(section.index.checked_sub(1)?.checked_mul(40)?)
+    })()
+    .ok_or("yc_section_header_invalid")?;
+    offset
+        .checked_add(24)
+        .and_then(|end| bytes.get(offset..end))
+        .ok_or("yc_section_header_invalid")
+}
+
+/// yC derives its byte key from the unaligned on-disk length. Bound it
+/// against the declared raw offset, then use the aligned offset to decode.
+fn yc_raw_size(header: &[u8], file_len: usize) -> Result<usize, &'static str> {
+    let size = read_u32_le(header, 16)
+        .and_then(|size| usize::try_from(size).ok())
+        .ok_or("yc_raw_size_overflow")?;
+    let offset = read_u32_le(header, 20)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .ok_or("yc_section_offset_overflow")?;
+    Ok(size.min(file_len.saturating_sub(offset)))
+}
+
 fn should_skip_section(name: &[u8]) -> bool {
     // The original loader uses the first four on-disk bytes, without
     // normalizing case or trimming whitespace.
@@ -463,6 +479,22 @@ mod tests {
             unpack_pe(&[], &analysis, UNLIMITED_UNPACK).unwrap_err(),
             "yc_section_count_too_low"
         );
+    }
+
+    #[test]
+    fn section_decoder_uses_the_unaligned_length_for_its_key_and_end() {
+        let mut header = [0; 24];
+        header[16..20].copy_from_slice(&0x201u32.to_le_bytes());
+        header[20..24].copy_from_slice(&0x100u32.to_le_bytes());
+        let mut bytes = [0x90; 0x500];
+        bytes[..2].copy_from_slice(&[0x32, 0xc1]);
+        bytes[0x100..].fill(b'A');
+        let length = yc_raw_size(&header, bytes.len()).unwrap();
+        assert_eq!(length, 0x201);
+        assert_eq!(yc_raw_size(&header, 0x300).unwrap(), 0x200);
+        yc_poly_emulator(&mut bytes, 0, 0x100, length, 0x400).unwrap();
+        assert_eq!(bytes[0x100], b'A' ^ 1);
+        assert_eq!(bytes[0x301], b'A');
     }
 
     #[test]
