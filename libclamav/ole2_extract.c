@@ -2163,8 +2163,6 @@ static cl_error_t handler_otf(ole2_header_t *hdr, property_t *prop, const char *
         ret = cli_magic_scan_desc(ofd, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
     }
 
-    ret = ret == CL_VIRUS ? CL_VIRUS : CL_SUCCESS;
-
 done:
     CLI_FREE_AND_SET_NULL(name);
     if (-1 != ofd) {
@@ -2402,8 +2400,6 @@ static cl_error_t handler_otf_encrypted(ole2_header_t *hdr, property_t *prop, co
         /* Normal File Scan */
         ret = cli_magic_scan_desc(ofd, tempfile, ctx, NULL, LAYER_ATTRIBUTES_NONE);
     }
-
-    ret = ret == CL_VIRUS ? CL_VIRUS : CL_SUCCESS;
 
 done:
     CLI_FREE_AND_SET_NULL(name);
