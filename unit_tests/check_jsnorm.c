@@ -358,6 +358,30 @@ static const char jstest_buf14[] =
 static const char jstest_expected14[] =
     "<script>document.write(\"test test\")</script>";
 
+static const char jstest_buf15[] =
+    "var x='\\x41\\x42';";
+
+static const char jstest_expected15[] =
+    "<script>var n000=\"ab\";</script>";
+
+static const char jstest_buf16[] =
+    "var x='\\u0041\\u0042';";
+
+static const char jstest_expected16[] =
+    "<script>var n000=\"ab\";</script>";
+
+static const char jstest_buf17[] =
+    "var x='\\'bbbbb';";
+
+static const char jstest_expected17[] =
+    "<script>var n000=\"'bbbbb\";</script>";
+
+static const char jstest_buf18[] =
+    "var x='abc\\u12";
+
+static const char jstest_expected18[] =
+    "<script>var n000=\"abc\\12\"</script>";
+
 static struct {
     const char *in;
     const char *expected;
@@ -376,7 +400,20 @@ static struct {
     {jstest_buf11, jstest_expected11},
     {jstest_buf12, jstest_expected12},
     {jstest_buf13, jstest_expected13},
-    {jstest_buf14, jstest_expected14}};
+    {jstest_buf14, jstest_expected14},
+    {jstest_buf15, jstest_expected15},
+    {jstest_buf16, jstest_expected16},
+    {jstest_buf17, jstest_expected17},
+    {jstest_buf18, jstest_expected18}};
+
+static const struct {
+    const char *in;
+    const char *expected;
+} split_js_tests[] = {
+    {jstest_buf15, jstest_expected15},
+    {jstest_buf16, jstest_expected16},
+    {jstest_buf17, jstest_expected17},
+    {jstest_buf18, jstest_expected18}};
 
 START_TEST(tokenizer_basic)
 {
@@ -387,6 +424,43 @@ END_TEST
 START_TEST(tokenizer_split)
 {
     tokenizer_test(js_tests[_i].in, js_tests[_i].expected, 1);
+}
+END_TEST
+
+START_TEST(tokenizer_all_splits)
+{
+    const char *in       = split_js_tests[_i].in;
+    const char *expected = split_js_tests[_i].expected;
+    const size_t inlen   = strlen(in);
+    const size_t explen  = strlen(expected);
+    char filename[1024];
+    size_t k;
+
+    for (k = 1; k < inlen; k++) {
+        int fd;
+        jstest_teardown();
+        jstest_setup();
+        cli_js_process_buffer(state, in, k);
+        cli_js_process_buffer(state, in + k, inlen - k);
+        cli_js_parse_done(state);
+        cli_js_output(state, tmpdir);
+        snprintf(filename, 1023, "%s/javascript", tmpdir);
+        fd = open(filename, O_RDONLY | O_BINARY);
+        ck_assert_msg(fd >= 0, "failed to open output file: %s", filename);
+        diff_file_mem(fd, expected, explen);
+    }
+    jstest_teardown();
+    jstest_setup();
+    for (k = 0; k < inlen; k++)
+        cli_js_process_buffer(state, in + k, 1);
+    cli_js_parse_done(state);
+    cli_js_output(state, tmpdir);
+    snprintf(filename, 1023, "%s/javascript", tmpdir);
+    {
+        int fd = open(filename, O_RDONLY | O_BINARY);
+        ck_assert_msg(fd >= 0, "failed to open output file: %s", filename);
+        diff_file_mem(fd, expected, explen);
+    }
 }
 END_TEST
 
@@ -489,6 +563,7 @@ Suite *test_jsnorm_suite(void)
 
     tcase_add_loop_test(tc_jsnorm_tokenizer, tokenizer_basic, 0, sizeof(js_tests) / sizeof(js_tests[0]));
     tcase_add_loop_test(tc_jsnorm_tokenizer, tokenizer_split, 0, sizeof(js_tests) / sizeof(js_tests[0]));
+    tcase_add_loop_test(tc_jsnorm_tokenizer, tokenizer_all_splits, 0, sizeof(split_js_tests) / sizeof(split_js_tests[0]));
 
     tcase_add_test(tc_jsnorm_tokenizer, js_buffer);
 

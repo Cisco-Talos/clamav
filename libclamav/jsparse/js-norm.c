@@ -67,6 +67,8 @@ typedef struct scanner {
     size_t lastpos;
     enum tokenizer_state state;
     enum tokenizer_state last_state;
+    char pending_escape[6];
+    size_t pending_escape_len;
 } *yyscan_t;
 
 static int yylex(YYSTYPE *lvalp, yyscan_t);
@@ -75,6 +77,7 @@ static const char *yyget_text(yyscan_t scanner);
 static int yyget_leng(yyscan_t scanner);
 static int yylex_init(yyscan_t *ptr_yy_globals);
 static int yylex_destroy(yyscan_t yyscanner);
+static void flush_pending_escape(yyscan_t scanner);
 /* ----------- tokenizer end ---------------- */
 
 enum fsm_state {
@@ -913,6 +916,7 @@ void cli_js_parse_done(struct parser_state *state)
     YYSTYPE val;
 
     cli_dbgmsg(MODULE "in cli_js_parse_done()\n");
+    flush_pending_escape(state->scanner);
     /* close unfinished token */
     switch (state->scanner->state) {
         case DoubleQString:
@@ -1561,6 +1565,82 @@ static void textbuf_clean(struct text_buffer *buf)
     buf->pos = 0;
 }
 
+static int escape_needs_more(const char *escape, size_t len)
+{
+    if (len < 2)
+        return 1;
+    if (escape[1] == 'x')
+        return len < 4;
+    if (escape[1] == 'u')
+        return len < 6;
+    return 0;
+}
+
+static int find_incomplete_escape(const char *str, size_t len, size_t *cut)
+{
+    size_t i = 0;
+    while (i < len) {
+        if (str[i] != '\\') {
+            i++;
+            continue;
+        }
+        if (i + 1 >= len) {
+            *cut = i;
+            return 1;
+        }
+        if (str[i + 1] == 'x') {
+            if (i + 3 >= len) {
+                *cut = i;
+                return 1;
+            }
+            i += 4;
+            continue;
+        }
+        if (str[i + 1] == 'u') {
+            if (i + 5 >= len) {
+                *cut = i;
+                return 1;
+            }
+            i += 6;
+            continue;
+        }
+        i += 2;
+    }
+    *cut = len;
+    return 0;
+}
+
+static void flush_pending_escape(yyscan_t scanner)
+{
+    if (scanner->pending_escape_len > 0) {
+        cli_textbuffer_append_normalize(&scanner->buf, scanner->pending_escape, scanner->pending_escape_len);
+        scanner->pending_escape_len = 0;
+    }
+}
+
+static void append_normalized(yyscan_t scanner, const char *str, size_t len)
+{
+    size_t pos = 0, cut;
+
+    while (scanner->pending_escape_len > 0 && pos < len) {
+        scanner->pending_escape[scanner->pending_escape_len++] = str[pos++];
+        if (!escape_needs_more(scanner->pending_escape, scanner->pending_escape_len))
+            flush_pending_escape(scanner);
+    }
+    if (scanner->pending_escape_len > 0)
+        return;
+    if (pos >= len)
+        return;
+    if (find_incomplete_escape(str + pos, len - pos, &cut)) {
+        if (cut > 0)
+            cli_textbuffer_append_normalize(&scanner->buf, str + pos, cut);
+        scanner->pending_escape_len = len - pos - cut;
+        memcpy(scanner->pending_escape, str + pos + cut, scanner->pending_escape_len);
+    } else {
+        cli_textbuffer_append_normalize(&scanner->buf, str + pos, len - pos);
+    }
+}
+
 static inline int parseString(YYSTYPE *lvalp, yyscan_t scanner, const char q,
                               enum tokenizer_state tostate)
 {
@@ -1570,6 +1650,10 @@ static inline int parseString(YYSTYPE *lvalp, yyscan_t scanner, const char q,
     do {
         const size_t siz = &scanner->in[scanner->insize] - end;
         end              = memchr(end, q, siz);
+        if (end == start && scanner->pending_escape_len == 1 && scanner->pending_escape[0] == '\\') {
+            ++end;
+            continue;
+        }
         if (end && end > start && end[-1] == '\\') {
             ++end;
             continue;
@@ -1580,10 +1664,11 @@ static inline int parseString(YYSTYPE *lvalp, yyscan_t scanner, const char q,
         len = end - start;
     else
         len = scanner->insize - scanner->pos;
-    cli_textbuffer_append_normalize(&scanner->buf, start, len);
+    append_normalized(scanner, start, len);
     if (end) {
         char *str;
         /* skip over end quote */
+        flush_pending_escape(scanner);
         scanner->pos += len + 1;
         textbuffer_putc(&scanner->buf, '\0');
         str = textbuffer_done(scanner);
